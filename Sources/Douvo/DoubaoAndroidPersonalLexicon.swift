@@ -77,6 +77,78 @@ enum DoubaoAndroidPersonalLexicon {
 actor DoubaoAndroidPersonalLexiconSynchronizer {
     static let shared = DoubaoAndroidPersonalLexiconSynchronizer()
 
+    private struct ClientKey: Equatable {
+        let deviceID: String
+        let cdid: String
+    }
+
+    private var cachedClient: DoubaoAndroidPersonalLexiconClient?
+    private var cachedClientKey: ClientKey?
+    private var isBackgroundSyncRunning = false
+    private var pendingBackgroundRequest: (vocabulary: String, credentials: DoubaoAndroidCredentials)?
+
+    /// Checks whether personal lexicon should be enabled for this recording without blocking
+    /// recording start on network RTTs. When uncached words exist, triggers a serialized
+    /// background sync using the persistent client.
+    nonisolated func prepareForRecording(
+        vocabulary: String,
+        credentials: DoubaoAndroidCredentials,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let words = DoubaoAndroidPersonalLexicon.words(from: vocabulary)
+        guard !words.isEmpty else { return false }
+        let missing = DoubaoAndroidPersonalLexicon.missingWords(
+            words: words,
+            deviceID: credentials.deviceId,
+            defaults: defaults
+        )
+        if !missing.isEmpty {
+            Task.detached(priority: .utility) { [self] in
+                await self.enqueueBackgroundSync(vocabulary: vocabulary, credentials: credentials)
+            }
+        }
+        return true
+    }
+
+    private func enqueueBackgroundSync(
+        vocabulary: String,
+        credentials: DoubaoAndroidCredentials
+    ) async {
+        if isBackgroundSyncRunning {
+            pendingBackgroundRequest = (vocabulary, credentials)
+            return
+        }
+        isBackgroundSyncRunning = true
+        var current: (vocabulary: String, credentials: DoubaoAndroidCredentials)? = (vocabulary, credentials)
+        while let request = current {
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            do {
+                let result = try await sync(
+                    vocabulary: request.vocabulary,
+                    credentials: request.credentials
+                )
+                let duration = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+                AppLog.info("Android personal lexicon background sync ready words=\(result.wordCount) uploaded=\(result.uploaded) durationMs=\(duration)")
+            } catch {
+                AppLog.error("Android personal lexicon background sync failed error=\(error.localizedDescription)")
+            }
+            current = pendingBackgroundRequest
+            pendingBackgroundRequest = nil
+        }
+        isBackgroundSyncRunning = false
+    }
+
+    private func client(for credentials: DoubaoAndroidCredentials) -> DoubaoAndroidPersonalLexiconClient {
+        let key = ClientKey(deviceID: credentials.deviceId, cdid: credentials.cdid)
+        if let cachedClient, cachedClientKey == key {
+            return cachedClient
+        }
+        let client = DoubaoAndroidPersonalLexiconClient(credentials: credentials)
+        cachedClient = client
+        cachedClientKey = key
+        return client
+    }
+
     func sync(
         vocabulary: String,
         credentials: DoubaoAndroidCredentials
@@ -96,7 +168,7 @@ actor DoubaoAndroidPersonalLexiconSynchronizer {
             )
         }
 
-        let client = DoubaoAndroidPersonalLexiconClient(credentials: credentials)
+        let client = client(for: credentials)
         try await client.report(words: wordsToUpload)
         DoubaoAndroidPersonalLexicon.markUploaded(
             words: wordsToUpload,
@@ -183,23 +255,29 @@ actor DoubaoAndroidPersonalLexiconClient {
         request.httpBody = sealed.body
 
         let (data, response) = try await urlSession.data(for: request)
-        try Self.validate(response, operation: "Personal lexicon upload")
-        let responsePayload: Data
-        let responseEncrypted: Bool
-        if let http = response as? HTTPURLResponse,
-           let encodedNonce = http.value(forHTTPHeaderField: "x-tt-e-p"),
-           let nonce = Data(base64Encoded: encodedNonce),
-           !data.isEmpty {
-            responsePayload = try await wave.open(data, nonce: nonce)
-            responseEncrypted = true
-        } else {
-            responsePayload = data
-            responseEncrypted = false
+        do {
+            try Self.validate(response, operation: "Personal lexicon upload")
+            let responsePayload: Data
+            let responseEncrypted: Bool
+            if let http = response as? HTTPURLResponse,
+               let encodedNonce = http.value(forHTTPHeaderField: "x-tt-e-p"),
+               let nonce = Data(base64Encoded: encodedNonce),
+               !data.isEmpty {
+                responsePayload = try await wave.open(data, nonce: nonce)
+                responseEncrypted = true
+            } else {
+                responsePayload = data
+                responseEncrypted = false
+            }
+            let responseKeys = try Self.validateServicePayload(responsePayload)
+            AppLog.info(
+                "Android personal lexicon upload accepted words=\(words.count) responseBytes=\(responsePayload.count) encryptedResponse=\(responseEncrypted) responseKeys=\(responseKeys.joined(separator: ","))"
+            )
+        } catch {
+            // Invalidate cached samiToken on server/auth rejection so the next upload refreshes it.
+            samiToken = ""
+            throw error
         }
-        let responseKeys = try Self.validateServicePayload(responsePayload)
-        AppLog.info(
-            "Android personal lexicon upload accepted words=\(words.count) responseBytes=\(responsePayload.count) encryptedResponse=\(responseEncrypted) responseKeys=\(responseKeys.joined(separator: ","))"
-        )
     }
 
     private func ensureSamiToken() async throws -> String {

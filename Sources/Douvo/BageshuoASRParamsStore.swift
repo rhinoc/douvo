@@ -97,6 +97,15 @@ enum BageshuoInstalledAppCredentialImporter {
 
     private static let accountPollURL = URL(string: "https://dict.youdao.com/login/acc/poll")!
     private static let rehydrateTimeout: TimeInterval = 8
+    private static let rehydrateSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.waitsForConnectivity = false
+        configuration.timeoutIntervalForRequest = rehydrateTimeout
+        configuration.timeoutIntervalForResource = rehydrateTimeout
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        return URLSession(configuration: configuration)
+    }()
 
     static var binaryCookiesURL: URL {
         FileManager.default
@@ -147,15 +156,8 @@ enum BageshuoInstalledAppCredentialImporter {
         }
         request.httpBody = body
 
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForRequest = rehydrateTimeout
-        configuration.timeoutIntervalForResource = rehydrateTimeout
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
-
         do {
-            let (responseData, response) = try await session.data(for: request)
+            let (responseData, response) = try await rehydrateSession.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse,
                   (200..<300).contains(httpResponse.statusCode) else {
                 let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -440,10 +442,78 @@ private enum BageshuoBinaryCookies {
     }
 }
 
+struct FileContentStamp: Equatable, Sendable {
+    let exists: Bool
+    let modificationDate: Date?
+    let fileSize: UInt64?
+
+    static func forURL(_ url: URL) -> FileContentStamp {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return FileContentStamp(exists: false, modificationDate: nil, fileSize: nil)
+        }
+        let mtime = attributes[.modificationDate] as? Date
+        let size = (attributes[.size] as? NSNumber)?.uint64Value
+        return FileContentStamp(exists: true, modificationDate: mtime, fileSize: size)
+    }
+}
+
+final class BageshuoParamsMemoryCache: @unchecked Sendable {
+    struct Key: Equatable {
+        let storedFileStamp: FileContentStamp
+        let installedStoreStamp: FileContentStamp
+        let binaryCookiesStamp: FileContentStamp
+        let credentialSourceRawValue: String?
+        let completedInitialImport: Bool
+    }
+
+    private let lock = NSLock()
+    private var cachedKey: Key?
+    private var cachedParams: BageshuoASRParams?
+    private var hasCachedValue = false
+
+    func load(
+        key: Key,
+        now: Date = Date(),
+        loader: () -> BageshuoASRParams?
+    ) -> BageshuoASRParams? {
+        lock.lock()
+        if hasCachedValue, cachedKey == key {
+            if let params = cachedParams {
+                if params.hasRequiredAuthCookies(at: now) {
+                    lock.unlock()
+                    return params
+                }
+            } else {
+                lock.unlock()
+                return nil
+            }
+        }
+        lock.unlock()
+
+        let loaded = loader()
+
+        lock.lock()
+        cachedKey = key
+        cachedParams = loaded
+        hasCachedValue = true
+        lock.unlock()
+        return loaded
+    }
+
+    func invalidate() {
+        lock.lock()
+        cachedKey = nil
+        cachedParams = nil
+        hasCachedValue = false
+        lock.unlock()
+    }
+}
+
 enum BageshuoASRParamsStore {
     private static let installedAppImportCompleteKey = "bageshuoInstalledAppImportComplete"
     private static let installedAppImportedFingerprintKey = "bageshuoInstalledAppImportedFingerprint"
     private static let credentialSourceKey = "bageshuoCredentialSource"
+    private static let memoryCache = BageshuoParamsMemoryCache()
 
     private static var fileURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -452,7 +522,24 @@ enum BageshuoASRParamsStore {
         return directory.appendingPathComponent("bageshuo_asr_params.json")
     }
 
+    static func invalidateCache() {
+        memoryCache.invalidate()
+    }
+
     static func load() -> BageshuoASRParams? {
+        let key = BageshuoParamsMemoryCache.Key(
+            storedFileStamp: FileContentStamp.forURL(fileURL),
+            installedStoreStamp: FileContentStamp.forURL(BageshuoInstalledAppCredentialImporter.storeURL),
+            binaryCookiesStamp: FileContentStamp.forURL(BageshuoInstalledAppCredentialImporter.binaryCookiesURL),
+            credentialSourceRawValue: UserDefaults.standard.string(forKey: credentialSourceKey),
+            completedInitialImport: UserDefaults.standard.bool(forKey: installedAppImportCompleteKey)
+        )
+        return memoryCache.load(key: key) {
+            loadUncached()
+        }
+    }
+
+    private static func loadUncached() -> BageshuoASRParams? {
         let storedParams = loadStoredParams()
         guard let installedParams = BageshuoInstalledAppCredentialImporter.load() else {
             if let storedParams { return storedParams }
@@ -549,7 +636,14 @@ enum BageshuoASRParamsStore {
         persist(params)
         UserDefaults.standard.set(BageshuoASRParamsSource.douvoWebView.rawValue, forKey: credentialSourceKey)
         UserDefaults.standard.set(true, forKey: installedAppImportCompleteKey)
+        memoryCache.invalidate()
         AppLog.info("Bage Shuo params saved cookieCount=\(params.cookies.count) cookieNames=\(params.cookieNamesForLog)")
+    }
+
+    static func updateRehydratedInstalledParams(_ params: BageshuoASRParams) {
+        guard credentialSource == .installedApp else { return }
+        persist(params)
+        memoryCache.invalidate()
     }
 
     private static func saveImported(_ params: BageshuoASRParams, fingerprint: String) {
@@ -557,6 +651,7 @@ enum BageshuoASRParamsStore {
         UserDefaults.standard.set(BageshuoASRParamsSource.installedApp.rawValue, forKey: credentialSourceKey)
         UserDefaults.standard.set(fingerprint, forKey: installedAppImportedFingerprintKey)
         UserDefaults.standard.set(true, forKey: installedAppImportCompleteKey)
+        memoryCache.invalidate()
     }
 
     private static func persist(_ params: BageshuoASRParams) {
@@ -569,6 +664,7 @@ enum BageshuoASRParamsStore {
         UserDefaults.standard.set(true, forKey: installedAppImportCompleteKey)
         UserDefaults.standard.removeObject(forKey: credentialSourceKey)
         UserDefaults.standard.removeObject(forKey: installedAppImportedFingerprintKey)
+        memoryCache.invalidate()
         AppLog.info("Bage Shuo params cleared path=\(fileURL.path)")
     }
 

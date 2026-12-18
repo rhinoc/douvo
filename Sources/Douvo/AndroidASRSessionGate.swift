@@ -44,37 +44,88 @@ final class AndroidASRSessionGate: @unchecked Sendable {
         fileprivate let id: UUID
     }
 
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Lease, Error>
+    }
+
     static let shared = AndroidASRSessionGate()
     static let busyErrorCode = 4
 
     private let lock = NSLock()
     private var activeLeaseID: UUID?
     private var isClosing = false
+    private var waiters: [Waiter] = []
 
     func acquire() async throws -> Lease {
-        while true {
-            try Task.checkCancellation()
-            let attempt = lock.withLock { () -> (lease: Lease?, shouldWait: Bool) in
-                if activeLeaseID == nil {
-                    let lease = Lease(id: UUID())
-                    activeLeaseID = lease.id
-                    isClosing = false
-                    return (lease, false)
-                }
-                return (nil, isClosing)
-            }
-            if let lease = attempt.lease { return lease }
+        try Task.checkCancellation()
 
-            guard attempt.shouldWait else {
-                throw NSError(
-                    domain: "Douvo.AndroidASR",
-                    code: Self.busyErrorCode,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "Another Android recognition session is still active"
-                    ]
-                )
+        enum FastPathResult {
+            case acquired(Lease)
+            case busy
+            case wait
+        }
+
+        let fastPath: FastPathResult = lock.withLock {
+            if activeLeaseID == nil {
+                let lease = Lease(id: UUID())
+                activeLeaseID = lease.id
+                isClosing = false
+                return .acquired(lease)
             }
-            try await Task.sleep(for: .milliseconds(20))
+            return isClosing ? .wait : .busy
+        }
+
+        switch fastPath {
+        case .acquired(let lease):
+            return lease
+        case .busy:
+            throw Self.busyError()
+        case .wait:
+            let waiterID = UUID()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    enum WaitDecision {
+                        case resumeLease(Lease)
+                        case resumeError(Error)
+                        case enqueued
+                    }
+
+                    let decision: WaitDecision = lock.withLock {
+                        if Task.isCancelled {
+                            return .resumeError(CancellationError())
+                        }
+                        if activeLeaseID == nil {
+                            let lease = Lease(id: UUID())
+                            activeLeaseID = lease.id
+                            isClosing = false
+                            return .resumeLease(lease)
+                        }
+                        guard isClosing else {
+                            return .resumeError(Self.busyError())
+                        }
+                        waiters.append(Waiter(id: waiterID, continuation: continuation))
+                        return .enqueued
+                    }
+
+                    switch decision {
+                    case .resumeLease(let lease):
+                        continuation.resume(returning: lease)
+                    case .resumeError(let error):
+                        continuation.resume(throwing: error)
+                    case .enqueued:
+                        break
+                    }
+                }
+            } onCancel: {
+                let cancelledWaiter: Waiter? = lock.withLock {
+                    guard let index = waiters.firstIndex(where: { $0.id == waiterID }) else {
+                        return nil
+                    }
+                    return waiters.remove(at: index)
+                }
+                cancelledWaiter?.continuation.resume(throwing: CancellationError())
+            }
         }
     }
 
@@ -86,18 +137,56 @@ final class AndroidASRSessionGate: @unchecked Sendable {
     }
 
     func resumeAfterClose(_ lease: Lease) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard activeLeaseID == lease.id else { return }
-        isClosing = false
+        let rejectedWaiters: [Waiter] = lock.withLock {
+            guard activeLeaseID == lease.id else { return [] }
+            isClosing = false
+            let pending = waiters
+            waiters.removeAll(keepingCapacity: true)
+            return pending
+        }
+        guard !rejectedWaiters.isEmpty else { return }
+        let error = Self.busyError()
+        for waiter in rejectedWaiters {
+            waiter.continuation.resume(throwing: error)
+        }
     }
 
     func release(_ lease: Lease) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard activeLeaseID == lease.id else { return }
-        activeLeaseID = nil
-        isClosing = false
+        let outcome: (winner: (Waiter, Lease)?, rejected: [Waiter]) = lock.withLock {
+            guard activeLeaseID == lease.id else { return (nil, []) }
+            if !waiters.isEmpty {
+                let winner = waiters.removeFirst()
+                let nextLease = Lease(id: UUID())
+                activeLeaseID = nextLease.id
+                isClosing = false
+                let rejected = waiters
+                waiters.removeAll(keepingCapacity: true)
+                return ((winner, nextLease), rejected)
+            }
+            activeLeaseID = nil
+            isClosing = false
+            return (nil, [])
+        }
+
+        if let (winner, nextLease) = outcome.winner {
+            winner.continuation.resume(returning: nextLease)
+        }
+        if !outcome.rejected.isEmpty {
+            let error = Self.busyError()
+            for waiter in outcome.rejected {
+                waiter.continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private static func busyError() -> NSError {
+        NSError(
+            domain: "Douvo.AndroidASR",
+            code: Self.busyErrorCode,
+            userInfo: [
+                NSLocalizedDescriptionKey: "Another Android recognition session is still active"
+            ]
+        )
     }
 }
 

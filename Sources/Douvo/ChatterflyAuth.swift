@@ -72,8 +72,104 @@ struct ChatterflyAuthToken: Codable, Equatable, Sendable {
     }
 }
 
+/// In-memory file-mtime cache for Chatterfly's installed `accs.dat` credentials,
+/// avoiding repeated file reads, AES decryption, and `NSKeyedUnarchiver` decoding
+/// on every recording start.
+enum ChatterflyNativeIdentityCache {
+    private static let accsRelativePath = "Library/Application Support/Chatterfly/InputMethod/ChatterflyPY.users/accs.dat"
+
+    private struct Entry: Sendable {
+        let stamp: FileContentStamp
+        let accessToken: String?
+        let userID: String?
+    }
+
+    private final class Storage: @unchecked Sendable {
+        let lock = NSLock()
+        var entriesByPath: [String: Entry] = [:]
+        var missCount = 0
+    }
+
+    private static let storage = Storage()
+
+    static func defaultAccsURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory.appendingPathComponent(accsRelativePath)
+    }
+
+    static func currentAccessToken(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String? {
+        currentAccessToken(at: defaultAccsURL(homeDirectory: homeDirectory))
+    }
+
+    static func currentAccessToken(at url: URL) -> String? {
+        entry(at: url).accessToken
+    }
+
+    static func currentUserID(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String? {
+        currentUserID(at: defaultAccsURL(homeDirectory: homeDirectory))
+    }
+
+    static func currentUserID(at url: URL) -> String? {
+        entry(at: url).userID
+    }
+
+    static func invalidate() {
+        storage.lock.lock()
+        storage.entriesByPath.removeAll()
+        storage.lock.unlock()
+    }
+
+    static var cacheMissCountForTesting: Int {
+        storage.lock.lock()
+        defer { storage.lock.unlock() }
+        return storage.missCount
+    }
+
+    private static func entry(at url: URL) -> Entry {
+        let path = url.path
+        let stamp = FileContentStamp.forURL(url)
+        storage.lock.lock()
+        if let cached = storage.entriesByPath[path], cached.stamp == stamp {
+            storage.lock.unlock()
+            return cached
+        }
+        storage.lock.unlock()
+
+        let loaded: Entry
+        if stamp.exists {
+            loaded = Entry(
+                stamp: stamp,
+                accessToken: ChatterflyNativeIdentityStore.currentAccessToken(at: url),
+                userID: ChatterflyNativeIdentityStore.currentUserID(at: url)
+            )
+        } else {
+            loaded = Entry(stamp: stamp, accessToken: nil, userID: nil)
+        }
+
+        storage.lock.lock()
+        storage.entriesByPath[path] = loaded
+        storage.missCount += 1
+        storage.lock.unlock()
+        return loaded
+    }
+}
+
 enum ChatterflyAuthTokenStore {
     private static let nativeIdentityDisabledKey = "chatterflyNativeIdentityDisabled"
+
+    private final class TokenCache: @unchecked Sendable {
+        let lock = NSLock()
+        var cachedStamp: FileContentStamp?
+        var cachedToken: ChatterflyAuthToken?
+        var hasCachedValue = false
+    }
+
+    private static let tokenCache = TokenCache()
 
     private static var fileURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -89,7 +185,7 @@ enum ChatterflyAuthTokenStore {
         guard !UserDefaults.standard.bool(forKey: nativeIdentityDisabledKey) else {
             return nil
         }
-        return ChatterflyNativeIdentityStore.currentAccessToken()
+        return ChatterflyNativeIdentityCache.currentAccessToken()
     }
 
     static var hasUsableCredentials: Bool {
@@ -97,21 +193,51 @@ enum ChatterflyAuthTokenStore {
     }
 
     static func load() -> ChatterflyAuthToken? {
-        guard let data = try? Data(contentsOf: fileURL) else {
-            return nil
+        let url = fileURL
+        let stamp = FileContentStamp.forURL(url)
+        tokenCache.lock.lock()
+        if tokenCache.hasCachedValue, tokenCache.cachedStamp == stamp {
+            let cached = tokenCache.cachedToken
+            tokenCache.lock.unlock()
+            return cached
         }
-        return try? JSONDecoder().decode(ChatterflyAuthToken.self, from: data)
+        tokenCache.lock.unlock()
+
+        let decoded: ChatterflyAuthToken?
+        if stamp.exists, let data = try? Data(contentsOf: url) {
+            decoded = try? JSONDecoder().decode(ChatterflyAuthToken.self, from: data)
+        } else {
+            decoded = nil
+        }
+
+        tokenCache.lock.lock()
+        tokenCache.cachedStamp = stamp
+        tokenCache.cachedToken = decoded
+        tokenCache.hasCachedValue = true
+        tokenCache.lock.unlock()
+        return decoded
     }
 
     static func save(_ token: ChatterflyAuthToken) {
         guard let data = try? JSONEncoder().encode(token) else { return }
         UserDefaults.standard.set(false, forKey: nativeIdentityDisabledKey)
         try? data.write(to: fileURL, options: [.atomic])
+        invalidateCaches()
     }
 
     static func clear() {
         UserDefaults.standard.set(true, forKey: nativeIdentityDisabledKey)
         try? FileManager.default.removeItem(at: fileURL)
+        invalidateCaches()
+    }
+
+    static func invalidateCaches() {
+        tokenCache.lock.lock()
+        tokenCache.cachedStamp = nil
+        tokenCache.cachedToken = nil
+        tokenCache.hasCachedValue = false
+        tokenCache.lock.unlock()
+        ChatterflyNativeIdentityCache.invalidate()
     }
 
     static func debugInfo() -> String {
@@ -119,7 +245,7 @@ enum ChatterflyAuthTokenStore {
             return token.debugInfo
         }
         if !UserDefaults.standard.bool(forKey: nativeIdentityDisabledKey),
-           ChatterflyNativeIdentityStore.currentAccessToken() != nil {
+           ChatterflyNativeIdentityCache.currentAccessToken() != nil {
             return "Chatterfly: using installed input method credentials"
         }
         return "Chatterfly: not logged in"
