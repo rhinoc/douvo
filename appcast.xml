@@ -7,6 +7,22 @@
     <language>en</language>
 
     <item>
+      <title>Version 0.1.43</title>
+      <sparkle:version>0.1.43</sparkle:version>
+      <pubDate>Fri, 18 Dec 2026 08:34:19 +0000</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="markdown">
+## Fixed
+
+- Keep Android ASR clients retained until WebSocket close completes and mark the session gate closing on graceful shutdown so back-to-back or cancelled recordings never get stuck with an active-session error.
+      </description>
+      <enclosure
+        url="https://github.com/rhinoc/douvo/releases/download/v0.1.43/douvo-0.1.43-macos.dmg"
+        sparkle:edSignature="SavBcL3ZwS3JTVJBfWFUbXddx1uEJ1cAKDSczBdkwITKQYyfE3ySb5x2CDLw/JIP3Xhr+JBbJ0vAg5Qipw90Dw==" length="19109937"
+        type="application/octet-stream"/>
+    </item>
+
+    <item>
       <title>Version 0.1.42</title>
       <sparkle:version>0.1.42</sparkle:version>
       <pubDate>Fri, 18 Dec 2026 07:47:10 +0000</pubDate>
