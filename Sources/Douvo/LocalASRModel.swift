@@ -3,10 +3,79 @@ import Foundation
 import HuggingFace
 import MLX
 
-// MARK: - Local ASR Model Catalog
+// MARK: - Unified Local ASR Output Alias
+
+typealias LocalASRTranscriptionOutput = Qwen3ASRTranscriptionOutput
+
+extension Qwen3ASRTranscriptionOutput {
+    init(
+        text: String,
+        audioDurationSeconds: Double,
+        inferenceDurationMs: Int,
+        tokenCount: Int,
+        usedTwoPass: Bool = false,
+        recalledColdTailCount: Int = 0,
+        pass2DurationMs: Int = 0
+    ) {
+        _ = audioDurationSeconds
+        _ = pass2DurationMs
+        self.init(
+            text: text,
+            language: nil,
+            promptTokens: 0,
+            generationTokens: tokenCount,
+            durationMilliseconds: inferenceDurationMs,
+            usedTwoPass: usedTwoPass,
+            recalledHotwords: recalledColdTailCount > 0 ? Array(repeating: "", count: recalledColdTailCount) : [],
+            cachedWindowHits: 0
+        )
+    }
+}
+
+// MARK: - Local ASR Engine Kind & Model Catalog
+
+enum LocalASREngineKind: String, Codable, Hashable, Sendable {
+    case appleSpeechAnalyzer
+    case qwen3ASR
+    case cohereTranscribe
+    case mossTranscribeDiarize
+
+    var badgeText: String {
+        switch self {
+        case .appleSpeechAnalyzer:
+            "Apple"
+        case .qwen3ASR:
+            "Qwen3"
+        case .cohereTranscribe:
+            "Cohere 2.0"
+        case .mossTranscribeDiarize:
+            "MOSS TD"
+        }
+    }
+
+    static func detect(in directory: URL) -> LocalASREngineKind? {
+        let configURL = directory.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let modelType = (object["model_type"] as? String)?.lowercased() else {
+            return nil
+        }
+        if modelType.contains("qwen3_asr") {
+            return .qwen3ASR
+        }
+        if modelType == "cohere_asr_v2" || modelType.contains("cohere_asr") {
+            return .cohereTranscribe
+        }
+        if modelType == "moss_transcribe_diarize" || modelType.contains("moss_transcribe") {
+            return .mossTranscribeDiarize
+        }
+        return nil
+    }
+}
 
 struct LocalASRModel: Hashable, Identifiable, Sendable {
     enum Source: Hashable, Sendable {
+        case systemAppleSpeech
         case huggingFace(repositoryID: String)
         case localDirectory(path: String)
     }
@@ -15,9 +84,15 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     let displayName: String
     let detailText: String
     let downloadSizeText: String
+    let engineKind: LocalASREngineKind
     let source: Source
 
     var id: String { rawValue }
+
+    var isSystemModel: Bool {
+        if case .systemAppleSpeech = source { return true }
+        return false
+    }
 
     var isHuggingFaceModel: Bool {
         if case .huggingFace = source { return true }
@@ -31,6 +106,8 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
 
     var repositoryID: String {
         switch source {
+        case .systemAppleSpeech:
+            "apple:SpeechAnalyzer"
         case .huggingFace(let repositoryID):
             repositoryID
         case .localDirectory(let path):
@@ -52,6 +129,8 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
 
     var resolvedDirectoryURL: URL? {
         switch source {
+        case .systemAppleSpeech:
+            return nil
         case .localDirectory(let path):
             let url = URL(fileURLWithPath: path, isDirectory: true)
             return Self.isValidModelDirectory(url) ? url : nil
@@ -62,41 +141,114 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     }
 
     var isDownloaded: Bool {
-        resolvedDirectoryURL != nil
+        switch source {
+        case .systemAppleSpeech:
+            return AppleSpeechAnalyzerSupport.isSupportedOS
+        case .huggingFace, .localDirectory:
+            return resolvedDirectoryURL != nil
+        }
     }
+
+    static let appleSpeechAnalyzer = LocalASRModel(
+        rawValue: "appleSpeechAnalyzer",
+        displayName: "Apple SpeechAnalyzer (macOS 26+)",
+        detailText: "System native · streaming · contextual hotwords",
+        downloadSizeText: "Built-in",
+        engineKind: .appleSpeechAnalyzer,
+        source: .systemAppleSpeech
+    )
 
     static let qwen3ASR06B8Bit = LocalASRModel(
         rawValue: "qwen3ASR06B8Bit",
         displayName: "Qwen3-ASR 0.6B 8bit",
-        detailText: "Fastest · low memory",
+        detailText: "Fastest · ZH/EN + Two-Pass hotwords",
         downloadSizeText: "950 MB",
+        engineKind: .qwen3ASR,
         source: .huggingFace(repositoryID: "mlx-community/Qwen3-ASR-0.6B-8bit")
     )
 
     static let qwen3ASR17B4Bit = LocalASRModel(
         rawValue: "qwen3ASR17B4Bit",
         displayName: "Qwen3-ASR 1.7B 4bit",
-        detailText: "Recommended · best balance",
+        detailText: "Recommended · ZH/EN + Two-Pass hotwords",
         downloadSizeText: "1.4 GB",
+        engineKind: .qwen3ASR,
         source: .huggingFace(repositoryID: "mlx-community/Qwen3-ASR-1.7B-4bit")
     )
 
     static let qwen3ASR17B8Bit = LocalASRModel(
         rawValue: "qwen3ASR17B8Bit",
         displayName: "Qwen3-ASR 1.7B 8bit",
-        detailText: "Highest accuracy",
+        detailText: "Highest Qwen3 accuracy",
         downloadSizeText: "2.4 GB",
+        engineKind: .qwen3ASR,
         source: .huggingFace(repositoryID: "mlx-community/Qwen3-ASR-1.7B-8bit")
     )
 
-    static let builtInCases: [LocalASRModel] = [
-        .qwen3ASR06B8Bit,
-        .qwen3ASR17B4Bit,
-        .qwen3ASR17B8Bit
-    ]
+    static let cohereTranscribe2Nano8Bit = LocalASRModel(
+        rawValue: "cohereTranscribe2Nano8Bit",
+        displayName: "Cohere Transcribe 2.0 Nano 8bit",
+        detailText: "Ultra-fast 0.45B · clean/verbatim · 0 hallucination",
+        downloadSizeText: "560 MB",
+        engineKind: .cohereTranscribe,
+        source: .huggingFace(repositoryID: "mlx-community/cohere-transcribe-2.0-nano-8bit")
+    )
 
-    private static let builtInCasesByRawValue: [String: LocalASRModel] = Dictionary(
-        uniqueKeysWithValues: builtInCases.map { ($0.rawValue, $0) }
+    static let cohereTranscribe28Bit = LocalASRModel(
+        rawValue: "cohereTranscribe28Bit",
+        displayName: "Cohere Transcribe 2.0 8bit",
+        detailText: "2B multilingual SOTA · clean/verbatim",
+        downloadSizeText: "2.3 GB",
+        engineKind: .cohereTranscribe,
+        source: .huggingFace(repositoryID: "mlx-community/cohere-transcribe-2.0-8bit")
+    )
+
+    static let mossTranscribeDiarize8Bit = LocalASRModel(
+        rawValue: "mossTranscribeDiarize8Bit",
+        displayName: "MOSS-Transcribe-Diarize 0.9B 8bit",
+        detailText: "Hotwords · 90m long-form · speaker diarization",
+        downloadSizeText: "1.0 GB",
+        engineKind: .mossTranscribeDiarize,
+        source: .huggingFace(repositoryID: "vanch007/mlx-MOSS-Transcribe-Diarize-8bit")
+    )
+
+    static let mossTranscribeDiarizeBF16 = LocalASRModel(
+        rawValue: "mossTranscribeDiarizeBF16",
+        displayName: "MOSS-Transcribe-Diarize 0.9B BF16",
+        detailText: "Official OpenMOSS weights · hotwords & diarization",
+        downloadSizeText: "1.8 GB",
+        engineKind: .mossTranscribeDiarize,
+        source: .huggingFace(repositoryID: "OpenMOSS-Team/MOSS-Transcribe-Diarize")
+    )
+
+    static var builtInCases: [LocalASRModel] {
+        var list: [LocalASRModel] = []
+        if AppleSpeechAnalyzerSupport.isSupportedOS {
+            list.append(.appleSpeechAnalyzer)
+        }
+        list.append(contentsOf: [
+            .qwen3ASR06B8Bit,
+            .qwen3ASR17B4Bit,
+            .qwen3ASR17B8Bit,
+            .cohereTranscribe2Nano8Bit,
+            .cohereTranscribe28Bit,
+            .mossTranscribeDiarize8Bit,
+            .mossTranscribeDiarizeBF16
+        ])
+        return list
+    }
+
+    private static let allKnownBuiltInsByRawValue: [String: LocalASRModel] = Dictionary(
+        uniqueKeysWithValues: [
+            LocalASRModel.appleSpeechAnalyzer,
+            .qwen3ASR06B8Bit,
+            .qwen3ASR17B4Bit,
+            .qwen3ASR17B8Bit,
+            .cohereTranscribe2Nano8Bit,
+            .cohereTranscribe28Bit,
+            .mossTranscribeDiarize8Bit,
+            .mossTranscribeDiarizeBF16
+        ].map { ($0.rawValue, $0) }
     )
 
     static var allCases: [LocalASRModel] {
@@ -109,17 +261,22 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
         displayName: String,
         detailText: String,
         downloadSizeText: String,
+        engineKind: LocalASREngineKind = .qwen3ASR,
         source: Source
     ) {
         self.rawValue = rawValue
         self.displayName = displayName
         self.detailText = detailText
         self.downloadSizeText = downloadSizeText
+        self.engineKind = engineKind
         self.source = source
     }
 
     init?(rawValue: String) {
-        if let builtIn = Self.builtInCasesByRawValue[rawValue] {
+        if let builtIn = Self.allKnownBuiltInsByRawValue[rawValue] {
+            if builtIn.isSystemModel && !AppleSpeechAnalyzerSupport.isSupportedOS {
+                return nil
+            }
             self = builtIn
             return
         }
@@ -130,11 +287,14 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     }
 
     static func localDirectory(id: String, displayName: String, path: String) -> LocalASRModel {
-        LocalASRModel(
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        let detected = LocalASREngineKind.detect(in: url) ?? .qwen3ASR
+        return LocalASRModel(
             rawValue: id,
             displayName: displayName,
-            detailText: "Local Qwen3-ASR folder",
+            detailText: "Local \(detected.badgeText) folder",
             downloadSizeText: "Local Folder",
+            engineKind: detected,
             source: .localDirectory(path: path)
         )
     }
@@ -142,6 +302,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     static let downloadSnapshotFilePatterns = [
         "*.safetensors",
         "*.json",
+        "*.jinja",
         "merges.txt",
         "vocab.txt",
         "*.txt",
@@ -165,14 +326,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
         guard hasConfig && hasWeights && hasTokenizer else {
             return false
         }
-        // Verify this is actually a Qwen3-ASR checkpoint rather than an arbitrary LLM folder.
-        let configURL = directory.appendingPathComponent("config.json")
-        if let data = try? Data(contentsOf: configURL),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let modelType = object["model_type"] as? String {
-            return modelType.lowercased().contains("qwen3_asr")
-        }
-        return false
+        return LocalASREngineKind.detect(in: directory) != nil
     }
 
     static func resolveSnapshotDirectory(in cacheURL: URL) -> URL? {
@@ -231,8 +385,11 @@ enum LocalASRSettingsStore {
                let stored = LocalASRModel(rawValue: rawValue) {
                 return stored
             }
-            if let downloaded = LocalASRModel.allCases.first(where: \.isDownloaded) {
-                return downloaded
+            if let downloadedMLX = LocalASRModel.allCases.first(where: { !$0.isSystemModel && $0.isDownloaded }) {
+                return downloadedMLX
+            }
+            if let ready = LocalASRModel.allCases.first(where: \.isDownloaded) {
+                return ready
             }
             return .qwen3ASR17B4Bit
         }
@@ -272,8 +429,8 @@ enum LocalASRSettingsStore {
                 domain: "Douvo.LocalASR",
                 code: 20,
                 userInfo: [NSLocalizedDescriptionKey: L10n.text(
-                    en: "Folder does not contain a valid Qwen3-ASR MLX model (requires config.json with model_type qwen3_asr, .safetensors weights, and vocab.json/tokenizer.json).",
-                    zh: "该文件夹不是有效的 Qwen3-ASR MLX 模型目录（需要包含 model_type 为 qwen3_asr 的 config.json、.safetensors 权重和 vocab.json/tokenizer.json）。"
+                    en: "Folder does not contain a supported local ASR model (supports Qwen3-ASR, Cohere Transcribe 2.0, and MOSS-Transcribe-Diarize with config.json, .safetensors, and tokenizer files).",
+                    zh: "该文件夹不是受支持的本地识别模型目录（支持 Qwen3-ASR、Cohere Transcribe 2.0、MOSS-Transcribe-Diarize，需包含 config.json、.safetensors 权重和分词器文件）。"
                 )]
             )
         }
@@ -488,7 +645,9 @@ final class LocalASRDownloadManager: ObservableObject, @unchecked Sendable {
                     }
                 }
             }
-            _ = try? Qwen3ASRModel.ensureTokenizerDirectory(for: targetSnapshot)
+            if model.engineKind == .qwen3ASR || model.engineKind == .mossTranscribeDiarize {
+                _ = try? Qwen3ASRModel.ensureTokenizerDirectory(for: targetSnapshot)
+            }
         }
 
         onProgress(1.0)
@@ -510,18 +669,24 @@ private final class AtomicCancelFlag: @unchecked Sendable {
     }
 }
 
+private enum LoadedLocalASRBackend: @unchecked Sendable {
+    case qwen3(Qwen3ASRModel)
+    case cohere(CohereTranscribeModel)
+    case moss(MossTranscribeDiarizeModel)
+}
+
 actor LocalASREngine {
     static let shared = LocalASREngine()
 
     private static let defaultIdleUnloadSeconds: UInt64 = 300
 
     private var loadedModelID: String?
-    private var loadedModel: Qwen3ASRModel?
-    private var inFlightLoad: (modelID: String, task: Task<Qwen3ASRModel, Error>)?
+    private var loadedModel: LoadedLocalASRBackend?
+    private var inFlightLoad: (modelID: String, task: Task<LoadedLocalASRBackend, Error>)?
     private var idleUnloadTask: Task<Void, Never>?
     private var activePreviewCancel: AtomicCancelFlag?
 
-    func ensureLoaded(model: LocalASRModel) async throws -> Qwen3ASRModel {
+    private func ensureLoaded(model: LocalASRModel) async throws -> LoadedLocalASRBackend {
         cancelIdleUnload()
         if loadedModelID == model.rawValue, let loadedModel {
             scheduleIdleUnload()
@@ -545,6 +710,8 @@ actor LocalASREngine {
             )
         }
 
+        let resolvedKind = LocalASREngineKind.detect(in: modelDir) ?? model.engineKind
+
         // Unload previous model before loading a new one to keep memory footprint bounded.
         if loadedModel != nil {
             loadedModel = nil
@@ -552,12 +719,26 @@ actor LocalASREngine {
             Memory.clearCache()
         }
 
-        let loadTask = Task<Qwen3ASRModel, Error> {
+        let loadTask = Task<LoadedLocalASRBackend, Error> {
             let startedAt = ProcessInfo.processInfo.systemUptime
-            AppLog.info("Local ASR loading model=\(model.repositoryID) path=\(modelDir.path)")
-            let instance = try await Qwen3ASRModel.load(from: modelDir)
+            AppLog.info("Local ASR loading engine=\(resolvedKind.rawValue) model=\(model.repositoryID) path=\(modelDir.path)")
+            let instance: LoadedLocalASRBackend
+            switch resolvedKind {
+            case .qwen3ASR:
+                instance = .qwen3(try await Qwen3ASRModel.load(from: modelDir))
+            case .cohereTranscribe:
+                instance = .cohere(try await CohereTranscribeModel.load(from: modelDir))
+            case .mossTranscribeDiarize:
+                instance = .moss(try await MossTranscribeDiarizeModel.load(from: modelDir))
+            case .appleSpeechAnalyzer:
+                throw NSError(
+                    domain: "Douvo.LocalASR",
+                    code: 42,
+                    userInfo: [NSLocalizedDescriptionKey: "Apple SpeechAnalyzer does not load MLX weights."]
+                )
+            }
             let loadMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
-            AppLog.info("Local ASR model ready model=\(model.repositoryID) loadMs=\(loadMs)")
+            AppLog.info("Local ASR model ready engine=\(resolvedKind.rawValue) model=\(model.repositoryID) loadMs=\(loadMs)")
             return instance
         }
         inFlightLoad = (model.rawValue, loadTask)
@@ -580,6 +761,7 @@ actor LocalASREngine {
     }
 
     func prewarm(model: LocalASRModel) async {
+        guard !model.isSystemModel else { return }
         if loadedModelID == model.rawValue, loadedModel != nil {
             scheduleIdleUnload()
             return
@@ -604,6 +786,9 @@ actor LocalASREngine {
         hasWeakTrailingAudio: Bool,
         windowCache: Qwen3ASRWindowFeatureCache? = nil
     ) async throws -> Qwen3ASRTranscriptionOutput {
+        guard !model.isSystemModel else {
+            throw CancellationError()
+        }
         let cancelFlag = AtomicCancelFlag()
         activePreviewCancel?.cancel()
         activePreviewCancel = cancelFlag
@@ -618,14 +803,30 @@ actor LocalASREngine {
             throw CancellationError()
         }
 
-        let output = try instance.transcribe(
-            samples: samples,
-            hotwords: hotwords,
-            previousTranscript: previousTranscript,
-            hasWeakTrailingAudio: hasWeakTrailingAudio,
-            windowCache: windowCache,
-            shouldCancel: { cancelFlag.isCancelled }
-        )
+        let output: Qwen3ASRTranscriptionOutput
+        switch instance {
+        case .qwen3(let qwen3):
+            output = try qwen3.transcribe(
+                samples: samples,
+                hotwords: hotwords,
+                previousTranscript: previousTranscript,
+                hasWeakTrailingAudio: hasWeakTrailingAudio,
+                windowCache: windowCache,
+                shouldCancel: { cancelFlag.isCancelled }
+            )
+        case .cohere(let cohere):
+            output = cohere.transcribe(
+                samples: samples,
+                cleanMode: LocalLLMSettingsStore.removeFillerWords,
+                isCancelled: { cancelFlag.isCancelled }
+            )
+        case .moss(let moss):
+            output = moss.transcribe(
+                samples: samples,
+                hotwords: hotwords,
+                isCancelled: { cancelFlag.isCancelled }
+            )
+        }
         scheduleIdleUnload()
         return output
     }
@@ -637,18 +838,41 @@ actor LocalASREngine {
         previousTranscript: String,
         hasWeakTrailingAudio: Bool,
         windowCache: Qwen3ASRWindowFeatureCache? = nil,
-        coldTailRecall: (@Sendable (String) -> [String])? = nil
+        coldTailRecall: (@Sendable (String) -> [String])? = nil,
+        appleLocaleIdentifier: String? = nil
     ) async throws -> Qwen3ASRTranscriptionOutput {
         activePreviewCancel?.cancel()
+        if model.engineKind == .appleSpeechAnalyzer {
+            return try await AppleSpeechAnalyzerSupport.transcribeBatch(
+                samples: samples,
+                hotwords: hotwords,
+                localeIdentifier: appleLocaleIdentifier
+            )
+        }
         let instance = try await ensureLoaded(model: model)
-        let output = try instance.transcribe(
-            samples: samples,
-            hotwords: hotwords,
-            previousTranscript: previousTranscript,
-            hasWeakTrailingAudio: hasWeakTrailingAudio,
-            windowCache: windowCache,
-            coldTailRecall: coldTailRecall
-        )
+        let output: Qwen3ASRTranscriptionOutput
+        switch instance {
+        case .qwen3(let qwen3):
+            output = try qwen3.transcribe(
+                samples: samples,
+                hotwords: hotwords,
+                previousTranscript: previousTranscript,
+                hasWeakTrailingAudio: hasWeakTrailingAudio,
+                windowCache: windowCache,
+                coldTailRecall: coldTailRecall
+            )
+        case .cohere(let cohere):
+            output = cohere.transcribe(
+                samples: samples,
+                cleanMode: LocalLLMSettingsStore.removeFillerWords
+            )
+        case .moss(let moss):
+            output = moss.transcribe(
+                samples: samples,
+                hotwords: hotwords,
+                coldTailRecall: coldTailRecall
+            )
+        }
         scheduleIdleUnload()
         return output
     }
@@ -931,13 +1155,15 @@ final class LocalASRClient: @unchecked Sendable {
     private var segmentCommitTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var finalTask: Task<Void, Never>?
+    private var appleStreamingClient: AnyObject?
 
     func connect(
         model: LocalASRModel = LocalASRSettingsStore.model,
         vocabulary: String = LocalLLMSettingsStore.effectiveVocabulary,
         activeAppBundleID: String = "",
         contextText: String = "",
-        livePreviewEnabled: Bool = LocalASRSettingsStore.livePreviewEnabled
+        livePreviewEnabled: Bool = LocalASRSettingsStore.livePreviewEnabled,
+        appleLocaleIdentifier: String? = nil
     ) {
         let rankedHotwords = VocabularyLexicon.rankedASRHotwords(
             from: vocabulary,
@@ -946,7 +1172,43 @@ final class LocalASRClient: @unchecked Sendable {
             limit: 80
         )
 
+        if model.engineKind == .appleSpeechAnalyzer {
+            guard #available(macOS 26.0, *) else {
+                let error = NSError(
+                    domain: "Douvo.AppleSpeech",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: L10n.text(
+                        en: "Apple SpeechAnalyzer requires macOS 26 or later.",
+                        zh: "Apple SpeechAnalyzer 需要 macOS 26 及以上系统。"
+                    )]
+                )
+                onError?(error)
+                return
+            }
+
+            let client = AppleSpeechAnalyzerStreamingClient()
+            client.onOpen = { [weak self] in self?.onOpen?() }
+            client.onResult = { [weak self] result in self?.onResult?(result) }
+            client.onFinish = { [weak self] in self?.onFinish?() }
+            client.onError = { [weak self] error in self?.onError?(error) }
+
+            lock.withLock {
+                self.isActive = true
+                self.isDisconnected = false
+                self.model = model
+                self.appleStreamingClient = client
+            }
+            AppLog.info("Local ASR connect ready engine=appleSpeechAnalyzer hotwords=\(rankedHotwords.count) livePreview=\(livePreviewEnabled)")
+            client.connect(
+                hotwords: rankedHotwords,
+                livePreviewEnabled: livePreviewEnabled,
+                localeIdentifier: appleLocaleIdentifier
+            )
+            return
+        }
+
         lock.withLock {
+            self.appleStreamingClient = nil
             self.isActive = true
             self.isDisconnected = false
             self.didTriggerPrewarm = false
@@ -986,6 +1248,12 @@ final class LocalASRClient: @unchecked Sendable {
 
     func sendAudio(_ chunk: [Float]) {
         guard !chunk.isEmpty else { return }
+
+        if #available(macOS 26.0, *),
+           let appleClient = lock.withLock({ self.appleStreamingClient as? AppleSpeechAnalyzerStreamingClient }) {
+            appleClient.sendAudio(chunk)
+            return
+        }
 
         var shouldPrewarmModel: LocalASRModel?
         var segmentToCommit: (
@@ -1184,6 +1452,12 @@ final class LocalASRClient: @unchecked Sendable {
     }
 
     func finishSending() {
+        if #available(macOS 26.0, *),
+           let appleClient = lock.withLock({ self.appleStreamingClient as? AppleSpeechAnalyzerStreamingClient }) {
+            appleClient.finishSending()
+            return
+        }
+
         let inFlightSegmentTask: Task<Void, Never>? = lock.withLock {
             guard isActive, !isDisconnected else { return nil }
             isActive = false
@@ -1277,9 +1551,11 @@ final class LocalASRClient: @unchecked Sendable {
     }
 
     func disconnect() {
-        lock.withLock {
+        let existingAppleClient: AnyObject? = lock.withLock {
             isActive = false
             isDisconnected = true
+            let apple = appleStreamingClient
+            appleStreamingClient = nil
             previewTask?.cancel()
             previewTask = nil
             segmentCommitTask?.cancel()
@@ -1289,6 +1565,11 @@ final class LocalASRClient: @unchecked Sendable {
             activeWindowCache.clear()
             samples.removeAll(keepingCapacity: false)
             committedSegments.removeAll(keepingCapacity: false)
+            return apple
+        }
+        if #available(macOS 26.0, *),
+           let appleClient = existingAppleClient as? AppleSpeechAnalyzerStreamingClient {
+            appleClient.disconnect()
         }
         Task.detached(priority: .utility) {
             await LocalASREngine.shared.cancelActivePreview()

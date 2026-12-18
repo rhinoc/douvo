@@ -367,4 +367,84 @@ final class LocalQwen3ASRTests: XCTestCase {
             Qwen3ASRWindowFeatureCache.fingerprint(for: b[...])
         )
     }
+
+    func testMultiEngineLocalASRModelCatalogAndDirectoryDetection() throws {
+        let builtIns = LocalASRModel.builtInCases
+        XCTAssertTrue(builtIns.contains(.qwen3ASR06B8Bit))
+        XCTAssertTrue(builtIns.contains(.cohereTranscribe2Nano8Bit))
+        XCTAssertTrue(builtIns.contains(.cohereTranscribe28Bit))
+        XCTAssertTrue(builtIns.contains(.mossTranscribeDiarize8Bit))
+        XCTAssertTrue(builtIns.contains(.mossTranscribeDiarizeBF16))
+        if AppleSpeechAnalyzerSupport.isSupportedOS {
+            XCTAssertTrue(builtIns.contains(.appleSpeechAnalyzer))
+            XCTAssertTrue(LocalASRModel.appleSpeechAnalyzer.isDownloaded)
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DouvoMultiEngineTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        func makeFakeModelDir(_ name: String, modelType: String) throws -> URL {
+            let dir = tmpRoot.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try "{\"model_type\": \"\(modelType)\"}".write(
+                to: dir.appendingPathComponent("config.json"),
+                atomically: true,
+                encoding: .utf8
+            )
+            try Data().write(to: dir.appendingPathComponent("model.safetensors"))
+            try "{}".write(to: dir.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+            return dir
+        }
+
+        let qwenDir = try makeFakeModelDir("qwen", modelType: "qwen3_asr")
+        let cohereDir = try makeFakeModelDir("cohere", modelType: "cohere_asr_v2")
+        let mossDir = try makeFakeModelDir("moss", modelType: "moss_transcribe_diarize")
+        let invalidDir = try makeFakeModelDir("llm", modelType: "qwen3")
+
+        XCTAssertEqual(LocalASREngineKind.detect(in: qwenDir), .qwen3ASR)
+        XCTAssertEqual(LocalASREngineKind.detect(in: cohereDir), .cohereTranscribe)
+        XCTAssertEqual(LocalASREngineKind.detect(in: mossDir), .mossTranscribeDiarize)
+        XCTAssertNil(LocalASREngineKind.detect(in: invalidDir))
+
+        XCTAssertTrue(LocalASRModel.isValidModelDirectory(qwenDir))
+        XCTAssertTrue(LocalASRModel.isValidModelDirectory(cohereDir))
+        XCTAssertTrue(LocalASRModel.isValidModelDirectory(mossDir))
+        XCTAssertFalse(LocalASRModel.isValidModelDirectory(invalidDir))
+    }
+
+    func testMossTranscriptFormatterParsesSegmentsAndStripsTagsForDictation() {
+        let raw = "[0.11][S01]繁齐，我们一起用 Douvo 测试本地语音识别。[3.42]\n[3.50][S02]顺便准备一下 pre。[5.10]"
+        let segments = MossTranscriptFormatter.parseSegments(from: raw)
+        XCTAssertEqual(segments.count, 2)
+        XCTAssertEqual(segments[0].speaker, "S01")
+        XCTAssertEqual(segments[0].startSeconds ?? -1, 0.11, accuracy: 1e-3)
+        XCTAssertEqual(segments[0].endSeconds ?? -1, 3.42, accuracy: 1e-3)
+        XCTAssertEqual(segments[0].text, "繁齐，我们一起用 Douvo 测试本地语音识别。")
+        XCTAssertEqual(segments[1].speaker, "S02")
+        XCTAssertEqual(segments[1].text, "顺便准备一下 pre。")
+
+        let dictation = MossTranscriptFormatter.extractDictationText(from: "<think>hidden</think>\n" + raw)
+        XCTAssertEqual(dictation, "繁齐，我们一起用 Douvo 测试本地语音识别。顺便准备一下 pre。")
+    }
+
+    func testCohereTextCleanerAndASRLabLocalModelFlags() throws {
+        XCTAssertEqual(
+            CohereTranscribeModel.cleanDecodedText("<|pnc|><|clean|>Hello world!<|endoftext|>"),
+            "Hello world!"
+        )
+
+        let parsed = try ASRLabCommand.options(from: [
+            "Douvo",
+            "--asr-lab", "/tmp/demo.wav",
+            "--providers", "local",
+            "--local-model", "cohereTranscribe2Nano8Bit",
+            "--locale", "zh-Hans-CN",
+            "--vocabulary", "Douvo, 繁齐"
+        ])
+        XCTAssertEqual(parsed.localModelID, "cohereTranscribe2Nano8Bit")
+        XCTAssertEqual(parsed.appleLocale, "zh-Hans-CN")
+        XCTAssertEqual(parsed.selection, ASRProviderSelection(.local))
+    }
 }

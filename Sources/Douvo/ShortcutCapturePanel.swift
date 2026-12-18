@@ -4287,7 +4287,7 @@ private struct LocalASRSettingsSectionView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(L10n.text(en: "Local ASR Model (Qwen3-ASR MLX)", zh: "本地识别模型 (Qwen3-ASR MLX)"))
+                    Text(L10n.text(en: "Local ASR Model", zh: "本地识别模型"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.secondary)
 
@@ -4330,9 +4330,20 @@ private struct LocalASRSettingsSectionView: View {
                         .foregroundColor(isSelected ? .accentColor : .secondary)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(model.displayName)
-                            .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
-                            .foregroundColor(.primary)
+                        HStack(spacing: 6) {
+                            Text(model.displayName)
+                                .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                                .foregroundColor(.primary)
+                            Text(model.engineKind.badgeText)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    Color.primary.opacity(0.07),
+                                    in: Capsule()
+                                )
+                        }
                         Text("\(model.detailText) · \(model.downloadSizeText)")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
@@ -4358,6 +4369,15 @@ private struct LocalASRSettingsSectionView: View {
                     }
                     .controlSize(.small)
                     .focusable(false)
+                }
+            } else if model.isSystemModel {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.green)
+                    Text(L10n.text(en: "Ready", zh: "就绪"))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
                 }
             } else if isDownloaded {
                 HStack(spacing: 6) {

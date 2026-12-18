@@ -99,7 +99,7 @@ This project depends on observed Doubao, Youdao Bage Shuo, and Chatterfly client
 
 ## How it works
 
-Douvo supports five ASR paths: Doubao **Web**, Doubao **Android**, Youdao **Bage Shuo**, **Chatterfly**, and on-device **Local (Qwen3-ASR)** via MLX. Select one or more paths in Settings; multiple paths run in parallel and their results are merged with AI post-processing. The default is **Web**. The Android, Bage Shuo, and Chatterfly paths follow observed client behavior. See **[ASR Providers](./docs/asr-providers.md)** for the protocol details.
+Douvo supports five ASR paths: Doubao **Web**, Doubao **Android**, Youdao **Bage Shuo**, **Chatterfly**, and on-device **Local** (Apple SpeechAnalyzer on macOS 26+, MLX Qwen3-ASR, MLX Cohere Transcribe 2.0, and MLX MOSS-Transcribe-Diarize). Select one or more paths in Settings; multiple paths run in parallel and their results are merged with AI post-processing. The default is **Web**. The Android, Bage Shuo, and Chatterfly paths follow observed client behavior. See **[ASR Providers](./docs/asr-providers.md)** for the protocol details.
 
 ```mermaid
 flowchart TD
@@ -112,7 +112,7 @@ flowchart TD
     E -- Multiple --> H[Send each selected audio format to its ASR path in parallel]
     E -- Bage Shuo --> I[Request a signed ticket and stream 16 kHz PCM to Youdao]
     E -- Chatterfly --> J[Stream framed 16 kHz Opus to Chatterfly]
-    E -- Local --> L0[Run on-device MLX Qwen3-ASR with hotword context]
+    E -- Local --> L0[Run on-device Apple SpeechAnalyzer or MLX ASR with hotword context]
     F --> K[Show partial transcript in the floating overlay]
     G --> K
     H --> K
@@ -187,7 +187,7 @@ Local AI post-processing runs on device. Remote AI post-processing sends transcr
 ## Usage
 
 1. Open the menu bar item and choose **Settings... -> Account -> Recognition**.
-2. Choose one or more providers. **Local (Qwen3-ASR)** runs fully offline on Apple Silicon via MLX (`Qwen3-ASR 0.6B 8bit`, `Qwen3-ASR 1.7B 4bit`, `Qwen3-ASR 1.7B 8bit`, or a local model folder) with hotword context injection, live preview, and long-utterance silence-boundary pre-transcription. Bage Shuo imports the installed Bage Shuo app's cookies when needed; Chatterfly uses the installed input method's login when available, or opens its login page in Douvo. Web still uses the Doubao login popup.
+2. Choose one or more providers. **Local** runs fully offline on Apple Silicon with four built-in engine families: **Apple SpeechAnalyzer** (`DictationTranscriber`, macOS 26+, zero download), **Qwen3-ASR** (`0.6B 8bit`, `1.7B 4bit`, `1.7B 8bit`), **Cohere Transcribe 2.0** (`Nano 8bit`, `2.0 8bit`), and **MOSS-Transcribe-Diarize** (`0.9B 8bit`, `0.9B BF16`), plus custom local folders—supporting contextual hotwords, Two-Pass cold-tail hotword re-decoding, live preview, and long-utterance silence-boundary pre-transcription. Bage Shuo imports the installed Bage Shuo app's cookies when needed; Chatterfly uses the installed input method's login when available, or opens its login page in Douvo. Web still uses the Doubao login popup.
 3. Place your cursor in any text field.
 4. Press the trigger key to start recording, or hold the hold-to-talk key if configured.
 5. Speak.

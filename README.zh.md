@@ -99,7 +99,7 @@ Douvo 保留豆包 ASR 路径，但把它包装成一个不绑定具体应用的
 
 ## 大概原理
 
-Douvo 支持五种 ASR 路径：豆包 **Web**、豆包 **Android**、网易 **叭哥说**、**Chatterfly** 以及基于 MLX 的端侧 **本地 (Qwen3-ASR)**。可以在设置里选择一个或多个路径；多选时会并行运行各路识别，再用 AI 后处理合并结果。默认是 **Web**。Android、叭哥说和 Chatterfly 路径参考观察到的客户端行为。协议细节见 **[ASR Providers](./docs/asr-providers.md)**。
+Douvo 支持五种 ASR 路径：豆包 **Web**、豆包 **Android**、网易 **叭哥说**、**Chatterfly** 以及端侧 **本地识别**（macOS 26+ Apple SpeechAnalyzer、MLX Qwen3-ASR、MLX Cohere Transcribe 2.0、MLX MOSS-Transcribe-Diarize）。可以在设置里选择一个或多个路径；多选时会并行运行各路识别，再用 AI 后处理合并结果。默认是 **Web**。Android、叭哥说和 Chatterfly 路径参考观察到的客户端行为。协议细节见 **[ASR Providers](./docs/asr-providers.md)**。
 
 ```mermaid
 flowchart TD
@@ -112,7 +112,7 @@ flowchart TD
     E -- 多选 --> H[把各路所需音频格式并行发送到对应 ASR]
     E -- 叭哥说 --> I[请求签名 ticket 并向网易流式发送 16 kHz PCM]
     E -- Chatterfly --> I2[向 Chatterfly 流式发送带长度帧的 16 kHz Opus]
-    E -- 本地 --> I3[使用本地 MLX Qwen3-ASR + 热词上下文离线识别]
+    E -- 本地 --> I3[使用端侧 Apple SpeechAnalyzer 或 MLX 本地模型离线识别]
     F --> J[悬浮窗显示实时识别结果]
     G --> J
     H --> J
@@ -187,7 +187,7 @@ open /Applications/Douvo.app
 ## 使用方式
 
 1. 点击菜单栏图标，打开 **Settings... -> Account -> Recognition**。
-2. 选择一个或多个识别 provider。**本地 (Qwen3-ASR)** 基于 Apple Silicon MLX 完全离线运行（内置 `Qwen3-ASR 0.6B 8bit`、`Qwen3-ASR 1.7B 4bit`、`Qwen3-ASR 1.7B 8bit` 及本地模型目录），支持热词上下文注入、实时预览、长句静音切段预转写与句尾词典回显过滤；叭哥说会在需要时导入本机客户端 Cookie；Chatterfly 会优先使用已安装输入法的登录态，也可以在 Douvo 弹窗里的 Chatterfly 页面登录；Web 仍需完成豆包登录。
+2. 选择一个或多个识别 provider。**本地识别**完全离线运行，内置四套引擎：**Apple SpeechAnalyzer**（`DictationTranscriber`，macOS 26+ 系统自带 0 下载）、**Qwen3-ASR**（`0.6B 8bit`、`1.7B 4bit`、`1.7B 8bit`）、**Cohere Transcribe 2.0**（`Nano 8bit`、`2.0 8bit`）与 **MOSS-Transcribe-Diarize**（`0.9B 8bit`、`0.9B BF16`），也支持自定义本地模型目录；支持热词上下文注入、Two-Pass 冷尾音近召回重解码、实时预览与长句静音切段预转写。叭哥说会在需要时导入本机客户端 Cookie；Chatterfly 会优先使用已安装输入法的登录态，也可以在 Douvo 弹窗里的 Chatterfly 页面登录；Web 仍需完成豆包登录。
 3. 把光标放到任意文本输入框。
 4. 按触发键开始录音；如果配置了按住说话，也可以按住对应按键。
 5. 说话。

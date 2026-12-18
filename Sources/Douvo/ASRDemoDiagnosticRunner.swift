@@ -47,7 +47,9 @@ enum ASRDemoDiagnosticRunner {
         selection: ASRProviderSelection,
         audioURL: URL,
         androidContext: String = "",
-        androidVocabulary: String = ""
+        androidVocabulary: String = "",
+        localModel: LocalASRModel? = nil,
+        appleLocaleIdentifier: String? = nil
     ) async throws -> ASRDemoDiagnosticResult {
         let packets = try DemoASRAudioPipeline.packets(from: audioURL, selection: selection)
         AppLog.info("ASR demo diagnostic audio prepared providers=\(selection.storageValue) path=\(audioURL.path) samples=\(packets.sampleCount) webPackets=\(packets.webPCM.count) bageshuoPackets=\(packets.bageshuoPCM.count) androidPackets=\(packets.androidOpus.count)")
@@ -92,11 +94,12 @@ enum ASRDemoDiagnosticRunner {
             )
         }
 
-        if selection.usesLocalASR, !LocalASRSettingsStore.model.isDownloaded {
+        let resolvedLocalModel = localModel ?? LocalASRSettingsStore.model
+        if selection.usesLocalASR, !resolvedLocalModel.isDownloaded {
             throw NSError(
                 domain: "Douvo.ASRDemo",
                 code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "Local ASR model \(LocalASRSettingsStore.model.displayName) is not downloaded"]
+                userInfo: [NSLocalizedDescriptionKey: "Local ASR model \(resolvedLocalModel.displayName) is not downloaded"]
             )
         }
 
@@ -112,6 +115,8 @@ enum ASRDemoDiagnosticRunner {
             androidContext: androidContext,
             usePersonalLexicon: usePersonalLexicon,
             localVocabulary: localVocabulary,
+            localModel: resolvedLocalModel,
+            appleLocaleIdentifier: appleLocaleIdentifier,
             packets: packets
         )
     }
@@ -160,6 +165,8 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         androidContext: String,
         usePersonalLexicon: Bool,
         localVocabulary: String = "",
+        localModel: LocalASRModel = LocalASRSettingsStore.model,
+        appleLocaleIdentifier: String? = nil,
         packets: DemoASRAudioPackets
     ) async throws -> ASRDemoDiagnosticResult {
         configureClients()
@@ -171,7 +178,9 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
                 androidCredentials: androidCredentials,
                 androidContext: androidContext,
                 usePersonalLexicon: usePersonalLexicon,
-                localVocabulary: localVocabulary
+                localVocabulary: localVocabulary,
+                localModel: localModel,
+                appleLocaleIdentifier: appleLocaleIdentifier
             )
             try await waitForOpen()
             try await sendPackets(packets)
@@ -274,7 +283,9 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         androidCredentials: DoubaoAndroidCredentials?,
         androidContext: String,
         usePersonalLexicon: Bool,
-        localVocabulary: String = ""
+        localVocabulary: String = "",
+        localModel: LocalASRModel = LocalASRSettingsStore.model,
+        appleLocaleIdentifier: String? = nil
     ) async throws {
         if let webParams {
             webClient?.connect(params: webParams)
@@ -294,9 +305,11 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         }
         if selection.usesLocalASR {
             localClient?.connect(
+                model: localModel,
                 vocabulary: localVocabulary,
                 contextText: androidContext,
-                livePreviewEnabled: false
+                livePreviewEnabled: false,
+                appleLocaleIdentifier: appleLocaleIdentifier
             )
         }
     }

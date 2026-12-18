@@ -20,7 +20,7 @@ enum ASRProvider: String, CaseIterable, Identifiable, Codable, Hashable {
         case .chatterfly:
             "Chatterfly"
         case .local:
-            L10n.text(en: "Local (Qwen3-ASR)", zh: "本地 (Qwen3-ASR)")
+            L10n.text(en: "Local", zh: "本地识别")
         }
     }
 
@@ -35,7 +35,7 @@ enum ASRProvider: String, CaseIterable, Identifiable, Codable, Hashable {
         case .chatterfly:
             L10n.text(en: "Chatterfly realtime recognition", zh: "Chatterfly 实时语音识别")
         case .local:
-            L10n.text(en: "On-device MLX Qwen3-ASR", zh: "端侧 MLX Qwen3-ASR 离线识别")
+            L10n.text(en: "On-device ASR (Apple / Qwen3 / Cohere / MOSS)", zh: "端侧离线识别（Apple / Qwen3 / Cohere / MOSS）")
         }
     }
 
