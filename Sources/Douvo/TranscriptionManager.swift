@@ -876,10 +876,21 @@ final class TranscriptionManager {
                 let localVocabulary = selection.usesLocalASR
                     ? LocalLLMSettingsStore.effectiveVocabulary
                     : ""
+                let localContextText = selection.usesLocalASR
+                    ? [
+                        contextSnapshot.environmentContext,
+                        self.selectionEditTarget ?? "",
+                        contextSnapshot.recentDictationContext
+                    ]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                    : ""
                 if selection.usesLocalASR {
                     let localHotwordCount = VocabularyLexicon.rankedASRHotwords(
                         from: localVocabulary,
                         activeAppBundleID: contextSnapshot.activeAppBundleID,
+                        contextText: localContextText,
                         limit: 80
                     ).count
                     self.transcriptionTrace?.set("asr.local.model", LocalASRSettingsStore.model.repositoryID)
@@ -891,7 +902,8 @@ final class TranscriptionManager {
                     androidContext: androidContext,
                     androidVocabulary: androidVocabulary,
                     localVocabulary: localVocabulary,
-                    activeAppBundleID: contextSnapshot.activeAppBundleID
+                    activeAppBundleID: contextSnapshot.activeAppBundleID,
+                    localContextText: localContextText
                 )
                 let isMultiRoute = selection.requiresAICorrection
                 let selectedTarget = self.selectionEditTarget

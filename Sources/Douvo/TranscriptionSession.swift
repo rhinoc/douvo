@@ -311,7 +311,8 @@ actor TranscriptionSession {
         androidContext: String = "",
         androidVocabulary: String = "",
         localVocabulary: String = "",
-        activeAppBundleID: String = ""
+        activeAppBundleID: String = "",
+        localContextText: String = ""
     ) async throws {
         audioStartTask?.cancel()
         audioStartTask = nil
@@ -372,7 +373,8 @@ actor TranscriptionSession {
         if selection.usesLocalASR, let localASRClient {
             localASRClient.connect(
                 vocabulary: localVocabulary,
-                activeAppBundleID: activeAppBundleID
+                activeAppBundleID: activeAppBundleID,
+                contextText: localContextText
             )
         }
         if selection.usesAndroidASR {

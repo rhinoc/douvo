@@ -175,4 +175,87 @@ final class VocabularyLexiconTests: XCTestCase {
         let reloaded = VocabularyUsageStore(defaults: defaults, storageKey: "test.stats")
         XCTAssertEqual(reloaded.stat(for: "pre")?.hitCount, 2)
     }
+
+    func testContextMatchAndNewTermWarmupPreventStarvationBeyond80Words() {
+        var lines = (1...95).map { "老词\($0)" }
+        lines.append("繁齐") // #96: appears in active window title
+        lines.append("新加术语") // #97: newly added within 7 days, 0 hits
+        let vocab = lines.joined(separator: "\n")
+
+        let now: TimeInterval = 1_000_000
+        var stats: [String: VocabularyUsageStat] = [:]
+        for i in 1...85 {
+            stats["老词\(i)"] = VocabularyUsageStat(hitCount: 10, lastUsedAt: now - 3600, firstSeenAt: now - 30 * 86_400)
+        }
+        stats["新加术语"] = VocabularyUsageStat(hitCount: 0, lastUsedAt: 0, firstSeenAt: now - 600)
+
+        let top80 = VocabularyLexicon.rankedASRHotwords(
+            from: vocab,
+            activeAppBundleID: "com.tencent.xinWeChat",
+            contextText: "微信聊天窗口 - 繁齐",
+            usageStats: stats,
+            limit: 80,
+            now: now
+        )
+        XCTAssertEqual(top80.count, 80)
+        XCTAssertEqual(top80.first, "繁齐", "Window-title context match must jump to #1")
+        XCTAssertTrue(top80.contains("新加术语"), "Newly added term must get a reserved warmup slot inside Top-80")
+    }
+
+    func testColdTailRetrieverRecallsUnseenWordsBeyondTop80() {
+        var lines = (1...90).map { "常见词\($0)" }
+        lines.append(contentsOf: ["繁齐", "Qwen3-ASR", "Douvo", "pre"])
+        let vocab = lines.joined(separator: "\n")
+        let pass1Top80 = (1...80).map { "常见词\($0)" }
+
+        let recalled = VocabularyLexicon.retrieveColdTailHotwords(
+            from: "凡奇，我们一起用刀V测试混三ASR，顺便准备一下pray。",
+            vocabulary: vocab,
+            alreadySentHotwords: pass1Top80,
+            limit: 12
+        )
+
+        XCTAssertTrue(recalled.contains("繁齐"), "Near-pinyin CJK cold-tail word must be recalled (got \(recalled))")
+        XCTAssertTrue(recalled.contains("Qwen3-ASR"), "Mixed CJK-digit-Latin cold-tail word must be recalled (got \(recalled))")
+        XCTAssertTrue(recalled.contains("pre"), "Short Latin phonetic match ('pray' -> 'pre') must be recalled (got \(recalled))")
+        XCTAssertTrue(recalled.contains("Douvo"), "Mixed spoken brand ('刀V' -> 'Douvo') must be recalled (got \(recalled))")
+
+        let recalledEnglish = VocabularyLexicon.retrieveColdTailHotwords(
+            from: "Dalvo demo recognition test. One two three.",
+            vocabulary: vocab,
+            alreadySentHotwords: pass1Top80,
+            limit: 12
+        )
+        XCTAssertTrue(recalledEnglish.contains("Douvo"), "Near-spelling English cold-tail word ('Dalvo' -> 'Douvo') must be recalled")
+    }
+
+    func testLargeVocabularyInjectsColdTailRecallIntoUserPromptWithoutBreakingStaticReferenceRule() {
+        var lines = (1...85).map { "词条\($0)" }
+        lines.append("Qwen3-ASR")
+        let vocab = lines.joined(separator: "\n")
+
+        let config = LocalLLMPromptConfiguration(
+            systemPromptTemplate: LocalLLMSettingsStore.defaultSystemPrompt,
+            userPromptTemplate: LocalLLMSettingsStore.defaultUserPromptTemplate,
+            vocabulary: vocab,
+            punctuationStyle: .complete,
+            removeFillerWords: false,
+            softenEmotionalLanguage: false,
+            outputStyle: .original,
+            outputStyleStrength: .medium,
+            customOutputStyleInstruction: "",
+            environmentContext: "",
+            activeAppBundleID: "",
+            userIdentity: "",
+            selectedText: "",
+            translationLanguage: ""
+        )
+
+        let bundle = LocalLLMPostProcessor.buildCorrectionPrompts(
+            for: "今天测试一下 Qwen 三 ASR 的效果",
+            configuration: config
+        )
+        XCTAssertFalse(bundle.instructions.contains("用户词库完整列表"))
+        XCTAssertTrue(bundle.userPrompt.contains("Qwen3-ASR"))
+    }
 }

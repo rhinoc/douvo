@@ -308,4 +308,63 @@ final class LocalQwen3ASRTests: XCTestCase {
         )
         XCTAssertFalse(LocalASRModel.isValidModelDirectory(dir))
     }
+
+    func testSoftLimiterPreservesNormalSpeechAndCompressesTransientPeaks() {
+        let normal: [Float] = [-0.5, -0.1, 0.0, 0.25, 0.84]
+        XCTAssertEqual(Qwen3ASRAudioFrontend.applySoftLimiter(normal), normal)
+
+        let spiky: [Float] = [0.2, 0.95, 1.8, -1.5, -0.4]
+        let limited = Qwen3ASRAudioFrontend.applySoftLimiter(spiky)
+        XCTAssertEqual(limited[0], 0.2, accuracy: 1e-6)
+        XCTAssertEqual(limited[4], -0.4, accuracy: 1e-6)
+        XCTAssertGreaterThan(limited[1], 0.85)
+        XCTAssertLessThan(limited[1], 0.95)
+        XCTAssertGreaterThan(limited[2], 0.85)
+        XCTAssertLessThan(limited[2], 1.0)
+        XCTAssertLessThan(limited[3], -0.85)
+        XCTAssertGreaterThan(limited[3], -1.0)
+    }
+
+    func testAdaptiveVADHandlesQuietMicAndRejectsFlatSteadyNoise() {
+        // Low-gain mic: 0.3s near-zero floor + 0.4s quiet speech (0.0036 RMS) + 0.3s floor.
+        var quietMic = [Float](repeating: 0.0002, count: 4_800)
+        quietMic.append(contentsOf: repeatElement(Float(0.0036), count: 6_400))
+        quietMic.append(contentsOf: repeatElement(Float(0.0002), count: 4_800))
+        let quietResult = LocalASRAudioSegmenter.trimSilence(quietMic)
+        XCTAssertTrue(quietResult.hasSpeech, "Adaptive VAD should preserve quiet low-gain speech")
+
+        // Steady flat fan noise (0.015 constant amplitude, SNR ~ 1.0): must be rejected as non-speech.
+        let steadyNoise = [Float](repeating: 0.015, count: 16_000)
+        let noiseResult = LocalASRAudioSegmenter.trimSilence(steadyNoise)
+        XCTAssertFalse(noiseResult.hasSpeech, "Adaptive VAD should reject steady background noise")
+    }
+
+    func testLongAudioSplitsAtLowEnergyValleyUnder30Seconds() {
+        // 36 seconds total with a clear 0.5s silence valley at 23.0s.
+        var audio = [Float](repeating: 0.2, count: 36 * 16_000)
+        for i in (23 * 16_000)..<(23 * 16_000 + 8_000) {
+            audio[i] = 0.0
+        }
+        let chunks = Qwen3ASRModel.splitLongAudio(audio, maxChunkSeconds: 25.0, searchExpandSeconds: 4.0)
+        XCTAssertEqual(chunks.count, 2)
+        // Cut should land right inside the 23.0s..23.5s silence valley.
+        let firstSeconds = Double(chunks[0].count) / 16_000.0
+        XCTAssertGreaterThanOrEqual(firstSeconds, 22.9)
+        XCTAssertLessThanOrEqual(firstSeconds, 23.6)
+        XCTAssertEqual(chunks[0].count + chunks[1].count, audio.count)
+    }
+
+    func testWindowFeatureCacheFingerprintDetectsChanges() {
+        let a = [Float](repeating: 0.1, count: 1024)
+        var b = a
+        b[512] = 0.25
+        XCTAssertEqual(
+            Qwen3ASRWindowFeatureCache.fingerprint(for: a[...]),
+            Qwen3ASRWindowFeatureCache.fingerprint(for: a[...])
+        )
+        XCTAssertNotEqual(
+            Qwen3ASRWindowFeatureCache.fingerprint(for: a[...]),
+            Qwen3ASRWindowFeatureCache.fingerprint(for: b[...])
+        )
+    }
 }

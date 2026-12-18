@@ -2886,6 +2886,10 @@ private struct SettingsPanelView: View {
         }
 
         setVocabularyPhrases(phrases)
+        let addedTargets = VocabularyLexicon.targetWords(from: newPhrases.joined(separator: "\n"))
+        if !addedTargets.isEmpty {
+            VocabularyUsageStore.shared.registerAddedTerms(addedTargets)
+        }
         vocabularyDraft = ""
     }
 

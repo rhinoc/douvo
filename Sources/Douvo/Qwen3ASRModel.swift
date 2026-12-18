@@ -348,6 +348,35 @@ final class Qwen3ASRAudioFrontend: @unchecked Sendable {
         return arr[MLXArray(indices)]
     }
 
+    /// Applies a smooth soft-knee limiter above `threshold` (0.85) so transient microphone pops
+    /// or keystrokes do not inflate `melSpec.max()` and darken normal speech under Whisper's
+    /// `maxVal - 8.0` dynamic range clamp. Samples within `[-threshold, threshold]` are untouched.
+    static func applySoftLimiter(_ samples: [Float], threshold: Float = 0.85) -> [Float] {
+        guard !samples.isEmpty else { return samples }
+        var needsLimiting = false
+        for s in samples {
+            if abs(s) > threshold {
+                needsLimiting = true
+                break
+            }
+        }
+        guard needsLimiting else { return samples }
+
+        let headroom = max(0.01, 1.0 - threshold)
+        var out = [Float](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let s = samples[i]
+            let a = abs(s)
+            if a <= threshold {
+                out[i] = s
+            } else {
+                let limited = threshold + headroom * tanhf((a - threshold) / headroom)
+                out[i] = s >= 0 ? limited : -limited
+            }
+        }
+        return out
+    }
+
     /// Computes Whisper-compatible Slaney log-mel spectrogram `[numFrames, nMels]` from 1D 16 kHz audio.
     func computeLogMelSpectrogram(_ rawAudio: MLXArray) -> MLXArray {
         let padding = Self.nFft / 2
@@ -495,6 +524,63 @@ private final class Qwen3ASRAudioEncoderLayer: Module {
     }
 }
 
+/// Caches post-projection Audio Encoder features for completed 8-second (`nWindowInfer = 800` frames)
+/// encoder windows. Because Qwen3-ASR encoder attention is strictly intra-window (no cross-window
+/// attention) and `ln_post/proj1/proj2` are pointwise per-token, completed leading windows can be
+/// reused directly across live previews and finalization.
+final class Qwen3ASRWindowFeatureCache: @unchecked Sendable {
+    private struct Entry {
+        let fingerprint: UInt64
+        let features: MLXArray
+    }
+
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+
+    func features(forWindowIndex index: Int, fingerprint: UInt64) -> MLXArray? {
+        lock.withLock {
+            guard let entry = entries[index], entry.fingerprint == fingerprint else {
+                return nil
+            }
+            return entry.features
+        }
+    }
+
+    func store(_ features: MLXArray, forWindowIndex index: Int, fingerprint: UInt64) {
+        lock.withLock {
+            entries[index] = Entry(fingerprint: fingerprint, features: features)
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            entries.removeAll()
+        }
+    }
+
+    var cachedWindowCount: Int {
+        lock.withLock { entries.count }
+    }
+
+    /// Fast deterministic fingerprint for a slice of 16 kHz audio corresponding to one 8-second window.
+    static func fingerprint(for samples: ArraySlice<Float>) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        hash ^= UInt64(samples.count)
+        hash &*= 1_099_511_628_211
+        guard !samples.isEmpty else { return hash }
+        let step = max(1, samples.count / 256)
+        var idx = samples.startIndex
+        while idx < samples.endIndex {
+            // Quantize to 1e-4 to ignore trivial float rounding while catching any real waveform change.
+            let quantized = Int32((samples[idx] * 10_000).rounded())
+            hash ^= UInt64(bitPattern: Int64(quantized))
+            hash &*= 1_099_511_628_211
+            idx = samples.index(idx, offsetBy: step, limitedBy: samples.endIndex) ?? samples.endIndex
+        }
+        return hash
+    }
+}
+
 private final class Qwen3ASRAudioEncoder: Module {
     let config: Qwen3AudioEncoderConfig
     let nWindow: Int
@@ -558,121 +644,145 @@ private final class Qwen3ASRAudioEncoder: Module {
     }
 
     func callAsFunction(_ inputFeatures: MLXArray) -> MLXArray {
-        // inputFeatures shape: [1, nMels, nFrames]
+        encode(inputFeatures, windowFingerprints: nil, windowCache: nil).features
+    }
+
+    /// Encodes `[1, nMels, nFrames]`, optionally reusing cached post-projection features for
+    /// completed `nWindowInfer` (800-frame / 8-second) leading windows.
+    func encode(
+        _ inputFeatures: MLXArray,
+        windowFingerprints: [UInt64]?,
+        windowCache: Qwen3ASRWindowFeatureCache?
+    ) -> (features: MLXArray, cacheHits: Int) {
         let feat = inputFeatures[0] // [nMels, nFrames]
         let featLen = feat.dim(1)
-        let chunkSize = nWindow * 2
-        let numChunks = max(1, Int(ceil(Double(featLen) / Double(chunkSize))))
+        let chunkSize = nWindow * 2 // 100 frames
+        let windowFrames = max(chunkSize, (nWindowInfer / chunkSize) * chunkSize) // 800 frames
 
-        var paddedChunks: [MLXArray] = []
-        var chunkLengths: [Int] = []
-        paddedChunks.reserveCapacity(numChunks)
-        chunkLengths.reserveCapacity(numChunks)
+        let totalWindows = max(1, Int(ceil(Double(featLen) / Double(windowFrames))))
+        var outputByWindow = [MLXArray?](repeating: nil, count: totalWindows)
+        var uncachedWindows: [(index: Int, startFrame: Int, endFrame: Int, isFull: Bool, fingerprint: UInt64?)] = []
+        var cacheHits = 0
 
-        var pos = 0
-        for j in 0..<numChunks {
-            let clen: Int
-            if j == numChunks - 1 {
-                let remainder = featLen % chunkSize
-                clen = remainder == 0 ? chunkSize : remainder
+        for winIdx in 0..<totalWindows {
+            let startFrame = winIdx * windowFrames
+            let endFrame = min(startFrame + windowFrames, featLen)
+            let isFull = (endFrame - startFrame) == windowFrames
+            let fp: UInt64? = (isFull && windowFingerprints != nil && winIdx < windowFingerprints!.count)
+                ? windowFingerprints![winIdx]
+                : nil
+
+            if isFull, let fp, let cached = windowCache?.features(forWindowIndex: winIdx, fingerprint: fp) {
+                outputByWindow[winIdx] = cached
+                cacheHits += 1
             } else {
-                clen = chunkSize
-            }
-            let chunk = feat[0..., pos..<(pos + clen)]
-            if clen < chunkSize {
-                let padded = MLX.padded(chunk, widths: [IntOrPair((0, 0)), IntOrPair((0, chunkSize - clen))])
-                paddedChunks.append(padded)
-            } else {
-                paddedChunks.append(chunk)
-            }
-            chunkLengths.append(clen)
-            pos += clen
-        }
-
-        let featureLensAfterCNN = chunkLengths.map(qwen3FeatureLengthAfterConvStem)
-        let convBatchSize = 128
-        var hiddenList: [MLXArray] = []
-        hiddenList.reserveCapacity(numChunks)
-        var chunkIdx = 0
-
-        for batchStart in stride(from: 0, to: paddedChunks.count, by: convBatchSize) {
-            let batchEnd = min(batchStart + convBatchSize, paddedChunks.count)
-            let batchSlice = Array(paddedChunks[batchStart..<batchEnd])
-            let batchLen = batchSlice.count
-
-            var x = MLX.stacked(batchSlice, axis: 0).expandedDimensions(axis: -1)
-            x = gelu(conv2d1(x))
-            x = gelu(conv2d2(x))
-            x = gelu(conv2d3(x))
-
-            let f = x.dim(1)
-            let t = x.dim(2)
-            let c = x.dim(3)
-            x = x.transposed(0, 2, 3, 1).reshaped(batchLen, t, c * f)
-            x = convOut(x)
-            x = x + positionalEmbedding(x.dim(1)).expandedDimensions(axis: 0)
-            eval(x)
-
-            for i in 0..<batchLen {
-                let validLen = featureLensAfterCNN[chunkIdx]
-                hiddenList.append(x[i, 0..<validLen])
-                chunkIdx += 1
+                uncachedWindows.append((winIdx, startFrame, endFrame, isFull, fp))
             }
         }
 
-        var hiddenStates = MLX.concatenated(hiddenList, axis: 0) // [totalValidLen, dModel]
+        if !uncachedWindows.isEmpty {
+            // Encode uncached windows through Conv2d stem + intra-window Transformer + projection.
+            var paddedChunks: [MLXArray] = []
+            var chunkLengths: [Int] = []
+            var chunkCountsPerWindow: [Int] = []
 
-        let chunksPerWindow = max(1, nWindowInfer / chunkSize)
-        var windowLengths: [Int] = []
-        var offset = 0
-        while offset < featureLensAfterCNN.count {
-            let end = min(offset + chunksPerWindow, featureLensAfterCNN.count)
-            let len = featureLensAfterCNN[offset..<end].reduce(0, +)
-            if len > 0 {
-                windowLengths.append(len)
-            }
-            offset = end
-        }
+            for item in uncachedWindows {
+                let winLen = item.endFrame - item.startFrame
+                let numChunks = max(1, Int(ceil(Double(winLen) / Double(chunkSize))))
+                chunkCountsPerWindow.append(numChunks)
 
-        let seqLen = hiddenStates.dim(0)
-        var windowsByLen: [Int: [(index: Int, data: MLXArray)]] = [:]
-        var windowOffset = 0
-        for (windowIndex, winLen) in windowLengths.enumerated() {
-            let end = min(windowOffset + winLen, seqLen)
-            guard windowOffset < end else { continue }
-            let actualLen = end - windowOffset
-            windowsByLen[actualLen, default: []].append((index: windowIndex, data: hiddenStates[windowOffset..<end]))
-            windowOffset = end
-        }
-        if windowOffset < seqLen {
-            windowsByLen[seqLen - windowOffset, default: []].append(
-                (index: windowLengths.count, data: hiddenStates[windowOffset..<seqLen])
-            )
-        }
-
-        var processedWindows: [(index: Int, data: MLXArray)] = []
-        let encoderBatchSize = 256
-        for (_, group) in windowsByLen {
-            for bStart in stride(from: 0, to: group.count, by: encoderBatchSize) {
-                let bEnd = min(bStart + encoderBatchSize, group.count)
-                let items = Array(group[bStart..<bEnd])
-                var batch = MLX.stacked(items.map(\.data), axis: 0)
-                for layer in layers {
-                    batch = layer(batch)
-                }
-                eval(batch)
-                for (j, item) in items.enumerated() {
-                    processedWindows.append((index: item.index, data: batch[j]))
+                var pos = item.startFrame
+                for j in 0..<numChunks {
+                    let clen: Int
+                    if j == numChunks - 1 {
+                        let rem = winLen % chunkSize
+                        clen = rem == 0 ? chunkSize : rem
+                    } else {
+                        clen = chunkSize
+                    }
+                    let chunk = feat[0..., pos..<(pos + clen)]
+                    if clen < chunkSize {
+                        paddedChunks.append(
+                            MLX.padded(chunk, widths: [IntOrPair((0, 0)), IntOrPair((0, chunkSize - clen))])
+                        )
+                    } else {
+                        paddedChunks.append(chunk)
+                    }
+                    chunkLengths.append(clen)
+                    pos += clen
                 }
             }
+
+            let featureLensAfterCNN = chunkLengths.map(qwen3FeatureLengthAfterConvStem)
+            let convBatchSize = 128
+            var hiddenChunks: [MLXArray] = []
+            hiddenChunks.reserveCapacity(paddedChunks.count)
+            var chunkIdx = 0
+
+            for batchStart in stride(from: 0, to: paddedChunks.count, by: convBatchSize) {
+                let batchEnd = min(batchStart + convBatchSize, paddedChunks.count)
+                let batchSlice = Array(paddedChunks[batchStart..<batchEnd])
+                let batchLen = batchSlice.count
+
+                var x = MLX.stacked(batchSlice, axis: 0).expandedDimensions(axis: -1)
+                x = gelu(conv2d1(x))
+                x = gelu(conv2d2(x))
+                x = gelu(conv2d3(x))
+
+                let f = x.dim(1)
+                let t = x.dim(2)
+                let c = x.dim(3)
+                x = x.transposed(0, 2, 3, 1).reshaped(batchLen, t, c * f)
+                x = convOut(x)
+                x = x + positionalEmbedding(x.dim(1)).expandedDimensions(axis: 0)
+                eval(x)
+
+                for i in 0..<batchLen {
+                    let validLen = featureLensAfterCNN[chunkIdx]
+                    hiddenChunks.append(x[i, 0..<validLen])
+                    chunkIdx += 1
+                }
+            }
+
+            // Reassemble per-window sequences and batch by sequence length.
+            var windowsByLen: [Int: [(uncachedPos: Int, data: MLXArray)]] = [:]
+            var chunkOffset = 0
+            for (uPos, chunkCount) in chunkCountsPerWindow.enumerated() {
+                let slice = Array(hiddenChunks[chunkOffset..<(chunkOffset + chunkCount)])
+                chunkOffset += chunkCount
+                let winSeq = slice.count == 1 ? slice[0] : MLX.concatenated(slice, axis: 0)
+                windowsByLen[winSeq.dim(0), default: []].append((uPos, winSeq))
+            }
+
+            let encoderBatchSize = 256
+            for (_, group) in windowsByLen {
+                for bStart in stride(from: 0, to: group.count, by: encoderBatchSize) {
+                    let bEnd = min(bStart + encoderBatchSize, group.count)
+                    let items = Array(group[bStart..<bEnd])
+                    var batch = MLX.stacked(items.map(\.data), axis: 0)
+                    for layer in layers {
+                        batch = layer(batch)
+                    }
+                    batch = lnPost(batch)
+                    batch = gelu(proj1(batch))
+                    batch = proj2(batch)
+                    eval(batch)
+
+                    for (j, item) in items.enumerated() {
+                        let winInfo = uncachedWindows[item.uncachedPos]
+                        let projected = batch[j]
+                        outputByWindow[winInfo.index] = projected
+                        if winInfo.isFull, let fp = winInfo.fingerprint {
+                            windowCache?.store(projected, forWindowIndex: winInfo.index, fingerprint: fp)
+                        }
+                    }
+                }
+            }
         }
 
-        processedWindows.sort { $0.index < $1.index }
-        hiddenStates = MLX.concatenated(processedWindows.map(\.data), axis: 0)
-        hiddenStates = lnPost(hiddenStates)
-        hiddenStates = gelu(proj1(hiddenStates))
-        hiddenStates = proj2(hiddenStates)
-        return hiddenStates
+        let ordered = outputByWindow.compactMap { $0 }
+        let combined = ordered.count == 1 ? ordered[0] : MLX.concatenated(ordered, axis: 0)
+        return (combined, cacheHits)
     }
 }
 
@@ -961,6 +1071,29 @@ struct Qwen3ASRTranscriptionOutput: Sendable, Equatable {
     let promptTokens: Int
     let generationTokens: Int
     let durationMilliseconds: Int
+    let usedTwoPass: Bool
+    let recalledHotwords: [String]
+    let cachedWindowHits: Int
+
+    init(
+        text: String,
+        language: String?,
+        promptTokens: Int,
+        generationTokens: Int,
+        durationMilliseconds: Int,
+        usedTwoPass: Bool = false,
+        recalledHotwords: [String] = [],
+        cachedWindowHits: Int = 0
+    ) {
+        self.text = text
+        self.language = language
+        self.promptTokens = promptTokens
+        self.generationTokens = generationTokens
+        self.durationMilliseconds = durationMilliseconds
+        self.usedTwoPass = usedTwoPass
+        self.recalledHotwords = recalledHotwords
+        self.cachedWindowHits = cachedWindowHits
+    }
 }
 
 final class Qwen3ASRModel: Module, @unchecked Sendable {
@@ -1412,16 +1545,56 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         return MLX.concatenated(parts, axis: 0).reshaped(batchSize, seqLen, hiddenDim)
     }
 
+    /// Splits audio exceeding `maxChunkSeconds` (default 25s, safely under Qwen3-ASR's 30s
+    /// `max_source_positions = 1500` envelope) at lowest-energy valleys within ±`searchExpandSeconds`.
+    static func splitLongAudio(
+        _ samples: [Float],
+        maxChunkSeconds: Double = 25.0,
+        searchExpandSeconds: Double = 4.0
+    ) -> [[Float]] {
+        let maxChunkSamples = max(sampleRate * 5, Int(maxChunkSeconds * Double(sampleRate)))
+        guard samples.count > maxChunkSamples else {
+            return samples.isEmpty ? [] : [samples]
+        }
+
+        let searchSamples = Int(searchExpandSeconds * Double(sampleRate))
+        var chunks: [[Float]] = []
+        var start = 0
+        while start < samples.count {
+            let targetEnd = min(start + maxChunkSamples, samples.count)
+            if targetEnd >= samples.count {
+                chunks.append(Array(samples[start..<samples.count]))
+                break
+            }
+            let minCut = max(start + sampleRate * 2, targetEnd - searchSamples)
+            let maxCut = min(samples.count, targetEnd + searchSamples)
+            let cut = LocalASRAudioSegmenter.findLowEnergyCutIndex(
+                in: samples,
+                minCut: minCut,
+                maxCut: maxCut,
+                windowMs: 120
+            )
+            let safeCut = max(start + sampleRate, min(cut, samples.count))
+            chunks.append(Array(samples[start..<safeCut]))
+            start = safeCut
+        }
+        return chunks
+    }
+
     func transcribe(
         samples: [Float],
         hotwords: [String] = [],
         previousTranscript: String = "",
         language: String? = nil,
         maxTokens: Int? = nil,
+        repetitionPenalty: Float = 1.05,
+        repetitionContextSize: Int = 32,
         hasWeakTrailingAudio: Bool = false,
+        windowCache: Qwen3ASRWindowFeatureCache? = nil,
+        coldTailRecall: (@Sendable (String) -> [String])? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> Qwen3ASRTranscriptionOutput {
-        guard let tokenizer else {
+        guard tokenizer != nil else {
             throw NSError(
                 domain: "Douvo.LocalASR",
                 code: 3,
@@ -1438,22 +1611,243 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             )
         }
 
+        let chunks = Self.splitLongAudio(samples)
+        if chunks.count == 1 {
+            return try transcribeSingleChunk(
+                samples: chunks[0],
+                hotwords: hotwords,
+                previousTranscript: previousTranscript,
+                language: language,
+                maxTokens: maxTokens,
+                repetitionPenalty: repetitionPenalty,
+                repetitionContextSize: repetitionContextSize,
+                hasWeakTrailingAudio: hasWeakTrailingAudio,
+                windowCache: windowCache,
+                coldTailRecall: coldTailRecall,
+                shouldCancel: shouldCancel
+            )
+        }
+
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var runningPrefix = previousTranscript
+        var chunkTexts: [String] = []
+        var detectedLanguage: String? = language
+        var totalPromptTokens = 0
+        var totalGenTokens = 0
+        var anyTwoPass = false
+        var allRecalled: [String] = []
+        var totalCacheHits = 0
+
+        for (idx, chunk) in chunks.enumerated() {
+            if shouldCancel?() == true || Task.isCancelled {
+                throw CancellationError()
+            }
+            let isLast = idx == chunks.count - 1
+            let chunkOut = try transcribeSingleChunk(
+                samples: chunk,
+                hotwords: hotwords,
+                previousTranscript: runningPrefix,
+                language: language,
+                maxTokens: maxTokens,
+                repetitionPenalty: repetitionPenalty,
+                repetitionContextSize: repetitionContextSize,
+                hasWeakTrailingAudio: isLast ? hasWeakTrailingAudio : false,
+                windowCache: nil,
+                coldTailRecall: coldTailRecall,
+                shouldCancel: shouldCancel
+            )
+            if !chunkOut.text.isEmpty {
+                chunkTexts.append(chunkOut.text)
+                runningPrefix = LocalASRAudioSegmenter.joinSegments([runningPrefix, chunkOut.text])
+            }
+            if detectedLanguage == nil {
+                detectedLanguage = chunkOut.language
+            }
+            totalPromptTokens += chunkOut.promptTokens
+            totalGenTokens += chunkOut.generationTokens
+            anyTwoPass = anyTwoPass || chunkOut.usedTwoPass
+            allRecalled.append(contentsOf: chunkOut.recalledHotwords)
+            totalCacheHits += chunkOut.cachedWindowHits
+        }
+
+        let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+        return Qwen3ASRTranscriptionOutput(
+            text: LocalASRAudioSegmenter.joinSegments(chunkTexts),
+            language: detectedLanguage,
+            promptTokens: totalPromptTokens,
+            generationTokens: totalGenTokens,
+            durationMilliseconds: durationMs,
+            usedTwoPass: anyTwoPass,
+            recalledHotwords: Array(NSOrderedSet(array: allRecalled)) as? [String] ?? allRecalled,
+            cachedWindowHits: totalCacheHits
+        )
+    }
+
+    private func transcribeSingleChunk(
+        samples: [Float],
+        hotwords: [String],
+        previousTranscript: String,
+        language: String?,
+        maxTokens: Int?,
+        repetitionPenalty: Float,
+        repetitionContextSize: Int,
+        hasWeakTrailingAudio: Bool,
+        windowCache: Qwen3ASRWindowFeatureCache?,
+        coldTailRecall: (@Sendable (String) -> [String])?,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> Qwen3ASRTranscriptionOutput {
         let startedAt = ProcessInfo.processInfo.systemUptime
         let audioSeconds = Double(samples.count) / Double(Self.sampleRate)
         let effectiveMaxTokens = maxTokens ?? Self.recommendedMaxTokens(forAudioDurationSeconds: audioSeconds)
 
-        // Pad very short clips (< 0.5s) slightly with silence so CNN + mel framing stay stable.
-        var paddedSamples = samples
+        // Apply soft limiter before Mel so mic pops/keystrokes don't darken speech under maxVal - 8.0.
+        var conditionedSamples = Qwen3ASRAudioFrontend.applySoftLimiter(samples)
         let minSamples = Self.sampleRate / 2
-        if paddedSamples.count < minSamples {
-            paddedSamples.append(contentsOf: repeatElement(Float(0), count: minSamples - paddedSamples.count))
+        if conditionedSamples.count < minSamples {
+            conditionedSamples.append(contentsOf: repeatElement(Float(0), count: minSamples - conditionedSamples.count))
         }
 
-        let audioArray = MLXArray(paddedSamples)
+        // Compute per-8s-window audio fingerprints for Audio Encoder window feature caching.
+        let chunkSizeFrames = config.audioConfig.nWindow * 2
+        let windowFrames = max(chunkSizeFrames, (config.audioConfig.nWindowInfer / chunkSizeFrames) * chunkSizeFrames)
+        let samplesPerWindow = windowFrames * Qwen3ASRAudioFrontend.hopLength // 800 * 160 = 128,000 samples (8.0s)
+        var windowFingerprints: [UInt64]? = nil
+        if windowCache != nil, conditionedSamples.count >= samplesPerWindow {
+            let fullWindowCount = conditionedSamples.count / samplesPerWindow
+            var fps: [UInt64] = []
+            fps.reserveCapacity(fullWindowCount)
+            for w in 0..<fullWindowCount {
+                let s0 = w * samplesPerWindow
+                let s1 = s0 + samplesPerWindow
+                fps.append(Qwen3ASRWindowFeatureCache.fingerprint(for: conditionedSamples[s0..<s1]))
+            }
+            windowFingerprints = fps
+        }
+
+        let audioArray = MLXArray(conditionedSamples)
         let melSpec = frontend.computeLogMelSpectrogram(audioArray) // [numFrames, nMels]
         let numFrames = melSpec.dim(0)
         let inputFeatures = melSpec.transposed(1, 0).expandedDimensions(axis: 0) // [1, nMels, numFrames]
         let numAudioTokens = qwen3ASRFeatureOutputLength(forFrameCount: numFrames)
+
+        if shouldCancel?() == true || Task.isCancelled {
+            throw CancellationError()
+        }
+
+        // Encode audio ONCE (reusing any cached 8-second leading windows).
+        let encoded = audioTower.encode(
+            inputFeatures,
+            windowFingerprints: windowFingerprints,
+            windowCache: windowCache
+        )
+        let audioFeatures = encoded.features
+        eval(audioFeatures)
+
+        if shouldCancel?() == true || Task.isCancelled {
+            throw CancellationError()
+        }
+
+        // Pass 1 decode.
+        let pass1 = try decodeFromAudioFeatures(
+            audioFeatures: audioFeatures,
+            numAudioTokens: numAudioTokens,
+            hotwords: hotwords,
+            previousTranscript: previousTranscript,
+            language: language,
+            maxTokens: effectiveMaxTokens,
+            repetitionPenalty: repetitionPenalty,
+            repetitionContextSize: repetitionContextSize,
+            hasWeakTrailingAudio: hasWeakTrailingAudio,
+            shouldCancel: shouldCancel
+        )
+
+        // Optional Two-Pass: if full-vocabulary phonetic recall finds cold-tail targets NOT in Pass 1
+        // hotwords, reuse the already-computed `audioFeatures` (skipping Mel + Audio Encoder) and
+        // run a lightweight focused Text Decoder pass (~80-150ms on 0.6B).
+        if let coldTailRecall, !pass1.text.isEmpty {
+            let recalled = coldTailRecall(pass1.text)
+            if !recalled.isEmpty, shouldCancel?() != true, !Task.isCancelled {
+                // Keep Pass 2 context ultra-focused & zero-distractor: only recalled cold-tail targets
+                // plus any Pass-1 hotwords that actually appeared in Pass 1 output.
+                var focusedHotwords: [String] = []
+                var seen = Set<String>()
+                for word in recalled {
+                    let key = word.lowercased()
+                    if seen.insert(key).inserted {
+                        focusedHotwords.append(word)
+                    }
+                }
+                let lowerPass1 = pass1.text.lowercased()
+                for word in hotwords where focusedHotwords.count < 24 {
+                    let key = word.lowercased()
+                    if lowerPass1.contains(key), seen.insert(key).inserted {
+                        focusedHotwords.append(word)
+                    }
+                }
+
+                let pass2Start = ProcessInfo.processInfo.systemUptime
+                let pass2 = try decodeFromAudioFeatures(
+                    audioFeatures: audioFeatures,
+                    numAudioTokens: numAudioTokens,
+                    hotwords: focusedHotwords,
+                    previousTranscript: previousTranscript,
+                    language: language,
+                    maxTokens: effectiveMaxTokens,
+                    repetitionPenalty: repetitionPenalty,
+                    repetitionContextSize: repetitionContextSize,
+                    hasWeakTrailingAudio: hasWeakTrailingAudio,
+                    shouldCancel: shouldCancel
+                )
+                let pass2Ms = Int((ProcessInfo.processInfo.systemUptime - pass2Start) * 1_000)
+                let totalDurationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+                AppLog.info("Local ASR two-pass cold-tail redecode recalled=\(recalled.count) pass2Ms=\(pass2Ms) totalMs=\(totalDurationMs)")
+
+                let chosenText = pass2.text.isEmpty ? pass1.text : pass2.text
+                return Qwen3ASRTranscriptionOutput(
+                    text: chosenText,
+                    language: pass2.language ?? pass1.language,
+                    promptTokens: pass1.promptTokens + pass2.promptTokens,
+                    generationTokens: pass1.generationTokens + pass2.generationTokens,
+                    durationMilliseconds: totalDurationMs,
+                    usedTwoPass: true,
+                    recalledHotwords: recalled,
+                    cachedWindowHits: encoded.cacheHits
+                )
+            }
+        }
+
+        let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+        return Qwen3ASRTranscriptionOutput(
+            text: pass1.text,
+            language: pass1.language,
+            promptTokens: pass1.promptTokens,
+            generationTokens: pass1.generationTokens,
+            durationMilliseconds: durationMs,
+            usedTwoPass: false,
+            recalledHotwords: [],
+            cachedWindowHits: encoded.cacheHits
+        )
+    }
+
+    private func decodeFromAudioFeatures(
+        audioFeatures: MLXArray,
+        numAudioTokens: Int,
+        hotwords: [String],
+        previousTranscript: String,
+        language: String?,
+        maxTokens: Int,
+        repetitionPenalty: Float,
+        repetitionContextSize: Int,
+        hasWeakTrailingAudio: Bool,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> (text: String, language: String?, promptTokens: Int, generationTokens: Int) {
+        guard let tokenizer else {
+            throw NSError(
+                domain: "Douvo.LocalASR",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Qwen3-ASR tokenizer is not loaded"]
+            )
+        }
 
         let systemContext = Self.buildSystemContext(
             hotwords: hotwords,
@@ -1469,17 +1863,6 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         let inputIds = MLXArray(tokenIds.map { Int32($0) }).expandedDimensions(axis: 0)
         let promptTokenCount = inputIds.dim(1)
 
-        if shouldCancel?() == true || Task.isCancelled {
-            throw CancellationError()
-        }
-
-        let audioFeatures = audioTower(inputFeatures)
-        eval(audioFeatures)
-
-        if shouldCancel?() == true || Task.isCancelled {
-            throw CancellationError()
-        }
-
         let textEmbeds = model.embedTokens(inputIds)
         let mergedEmbeds = mergeAudioFeatures(
             inputsEmbeds: textEmbeds,
@@ -1491,7 +1874,6 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             KVCacheSimple()
         }
 
-        // Chunked prefill to keep peak GPU memory bounded.
         let prefillStepSize = 1024
         let totalTokens = inputIds.dim(1)
         var processedTokens = 0
@@ -1515,9 +1897,11 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         asyncEval(nextTokenArray)
 
         var generatedTokens: [Int] = []
-        generatedTokens.reserveCapacity(min(effectiveMaxTokens, 256))
+        generatedTokens.reserveCapacity(min(maxTokens, 256))
+        let applyRepPenalty = repetitionPenalty > 1.0001
+        let penaltyArray = MLXArray(repetitionPenalty)
 
-        for step in 0..<effectiveMaxTokens {
+        for step in 0..<maxTokens {
             if shouldCancel?() == true || Task.isCancelled {
                 throw CancellationError()
             }
@@ -1527,7 +1911,7 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             }
             generatedTokens.append(tokenID)
 
-            // Repetition loop backstop (identical to mlx-audio-swift).
+            // Hard repetition backstop (safety net even with repetition penalty).
             if generatedTokens.count >= 24 {
                 let tail = generatedTokens.suffix(24)
                 if Set(tail).count <= 3 {
@@ -1535,13 +1919,25 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
                 }
             }
 
-            if step == effectiveMaxTokens - 1 {
+            if step == maxTokens - 1 {
                 break
             }
 
             let stepInput = MLXArray([Int32(tokenID)]).expandedDimensions(axis: 0)
             let stepLogits = decodeStep(inputIds: stepInput, cache: cache)
-            nextTokenArray = stepLogits[0..., -1, 0...].argMax(axis: -1)
+            let lastLogits = stepLogits[0..., -1, 0...]
+            if applyRepPenalty && !generatedTokens.isEmpty {
+                let recent = Array(generatedTokens.suffix(max(1, repetitionContextSize))).map { Int32($0) }
+                let recentArr = MLXArray(recent)
+                let recentLogits = lastLogits[0..., recentArr]
+                let penalized = MLX.where(
+                    recentLogits .> 0,
+                    recentLogits / penaltyArray,
+                    recentLogits * penaltyArray
+                )
+                lastLogits[0..., recentArr] = penalized
+            }
+            nextTokenArray = lastLogits.argMax(axis: -1)
             asyncEval(nextTokenArray)
         }
 
@@ -1556,14 +1952,6 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             hotwords: hotwords,
             hasWeakTrailingAudio: hasWeakTrailingAudio
         )
-        let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
-
-        return Qwen3ASRTranscriptionOutput(
-            text: filteredText,
-            language: parsed.language,
-            promptTokens: promptTokenCount,
-            generationTokens: generatedTokens.count,
-            durationMilliseconds: durationMs
-        )
+        return (filteredText, parsed.language, promptTokenCount, generatedTokens.count)
     }
 }

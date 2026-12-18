@@ -601,7 +601,8 @@ actor LocalASREngine {
         samples: [Float],
         hotwords: [String],
         previousTranscript: String,
-        hasWeakTrailingAudio: Bool
+        hasWeakTrailingAudio: Bool,
+        windowCache: Qwen3ASRWindowFeatureCache? = nil
     ) async throws -> Qwen3ASRTranscriptionOutput {
         let cancelFlag = AtomicCancelFlag()
         activePreviewCancel?.cancel()
@@ -622,6 +623,7 @@ actor LocalASREngine {
             hotwords: hotwords,
             previousTranscript: previousTranscript,
             hasWeakTrailingAudio: hasWeakTrailingAudio,
+            windowCache: windowCache,
             shouldCancel: { cancelFlag.isCancelled }
         )
         scheduleIdleUnload()
@@ -633,7 +635,9 @@ actor LocalASREngine {
         samples: [Float],
         hotwords: [String],
         previousTranscript: String,
-        hasWeakTrailingAudio: Bool
+        hasWeakTrailingAudio: Bool,
+        windowCache: Qwen3ASRWindowFeatureCache? = nil,
+        coldTailRecall: (@Sendable (String) -> [String])? = nil
     ) async throws -> Qwen3ASRTranscriptionOutput {
         activePreviewCancel?.cancel()
         let instance = try await ensureLoaded(model: model)
@@ -641,7 +645,9 @@ actor LocalASREngine {
             samples: samples,
             hotwords: hotwords,
             previousTranscript: previousTranscript,
-            hasWeakTrailingAudio: hasWeakTrailingAudio
+            hasWeakTrailingAudio: hasWeakTrailingAudio,
+            windowCache: windowCache,
+            coldTailRecall: coldTailRecall
         )
         scheduleIdleUnload()
         return output
@@ -681,8 +687,16 @@ actor LocalASREngine {
 
 enum LocalASRAudioSegmenter {
     static let sampleRate = 16_000
-    static let voiceRMSThreshold: Float = 0.0045
-    static let pauseRMSThreshold: Float = 0.011
+    static let minimumVoiceRMSThreshold: Float = 0.0028
+    static let minimumPauseRMSThreshold: Float = 0.0045
+
+    struct AdaptiveEnergyThresholds: Equatable, Sendable {
+        let noiseFloor: Float
+        let speechPeak: Float
+        let startThreshold: Float
+        let sustainThreshold: Float
+        let pauseThreshold: Float
+    }
 
     /// Computes RMS energy of a slice.
     static func rms(_ samples: ArraySlice<Float>) -> Float {
@@ -694,14 +708,69 @@ enum LocalASRAudioSegmenter {
         return sqrtf(sumSquares / Float(samples.count))
     }
 
-    /// Trims leading and trailing near-silence while keeping a short acoustic margin (`marginMs`)
-    /// so consonants and trailing syllables stay intact. Also reports whether the trailing audio
-    /// window was very quiet (used to tighten Qwen3-ASR echo filtering).
+    /// Estimates adaptive noise floor (P15) and hysteresis voice thresholds from 20ms frame RMS values.
+    /// Handles both low-gain microphones (quiet speech against low floor) and noisy rooms (high steady floor).
+    static func adaptiveThresholds(fromFrameEnergies energies: [Float]) -> AdaptiveEnergyThresholds {
+        guard !energies.isEmpty else {
+            return AdaptiveEnergyThresholds(
+                noiseFloor: 0,
+                speechPeak: 0,
+                startThreshold: minimumVoiceRMSThreshold,
+                sustainThreshold: 0.0018,
+                pauseThreshold: minimumPauseRMSThreshold
+            )
+        }
+
+        let sorted = energies.sorted()
+        let p15Index = min(sorted.count - 1, max(0, Int(Float(sorted.count - 1) * 0.15)))
+        let p95Index = min(sorted.count - 1, max(0, Int(Float(sorted.count - 1) * 0.95)))
+        let rawFloor = sorted[p15Index]
+        let speechPeak = sorted[p95Index]
+
+        let clampedFloor = min(0.03, max(0.0005, rawFloor))
+        let startThreshold = max(minimumVoiceRMSThreshold, min(0.028, clampedFloor * 2.6))
+        let sustainThreshold = max(0.0018, startThreshold * 0.65)
+        let pauseThreshold = max(minimumPauseRMSThreshold, min(0.025, clampedFloor * 2.2))
+
+        return AdaptiveEnergyThresholds(
+            noiseFloor: rawFloor,
+            speechPeak: speechPeak,
+            startThreshold: startThreshold,
+            sustainThreshold: sustainThreshold,
+            pauseThreshold: pauseThreshold
+        )
+    }
+
+    /// Detects whether the trailing `pauseWindowMs` slice has dropped into a relative low-energy
+    /// pause compared to the utterance's own adaptive noise floor.
+    static func isTrailingPause(
+        in samples: [Float],
+        pauseWindowMs: Int = 350,
+        frameMs: Int = 20
+    ) -> Bool {
+        let pauseSamples = (sampleRate * pauseWindowMs) / 1000
+        guard samples.count >= pauseSamples else { return false }
+
+        let frameSize = max(1, (sampleRate * frameMs) / 1000)
+        var energies: [Float] = []
+        energies.reserveCapacity(samples.count / frameSize + 1)
+        var offset = 0
+        while offset < samples.count {
+            let end = min(offset + frameSize, samples.count)
+            energies.append(rms(samples[offset..<end]))
+            offset = end
+        }
+        let thresholds = adaptiveThresholds(fromFrameEnergies: energies)
+        let trailingEnergy = rms(samples[(samples.count - pauseSamples)..<samples.count])
+        return trailingEnergy < thresholds.pauseThreshold
+    }
+
+    /// Trims leading and trailing near-silence using adaptive noise-floor hysteresis while keeping
+    /// a short acoustic margin (`marginMs`). Rejects steady background noise with insufficient SNR.
     static func trimSilence(
         _ samples: [Float],
         marginMs: Int = 160,
-        frameMs: Int = 20,
-        threshold: Float = voiceRMSThreshold
+        frameMs: Int = 20
     ) -> (trimmed: [Float], hasSpeech: Bool, hasWeakTrailingAudio: Bool) {
         guard !samples.isEmpty else {
             return ([], false, true)
@@ -709,30 +778,55 @@ enum LocalASRAudioSegmenter {
         let frameSize = max(1, (sampleRate * frameMs) / 1000)
         let marginSamples = (sampleRate * marginMs) / 1000
 
-        var firstVoiceFrame: Int?
-        var lastVoiceFrame: Int?
-        var frameIndex = 0
+        var frameEnergies: [Float] = []
+        frameEnergies.reserveCapacity(samples.count / frameSize + 1)
         var offset = 0
         while offset < samples.count {
             let end = min(offset + frameSize, samples.count)
-            let energy = rms(samples[offset..<end])
-            if energy >= threshold {
-                if firstVoiceFrame == nil {
-                    firstVoiceFrame = frameIndex
-                }
-                lastVoiceFrame = frameIndex
-            }
+            frameEnergies.append(rms(samples[offset..<end]))
             offset = end
-            frameIndex += 1
         }
 
-        guard let first = firstVoiceFrame, let last = lastVoiceFrame else {
+        let thresholds = adaptiveThresholds(fromFrameEnergies: frameEnergies)
+
+        // Reject pure digital silence or flat steady background noise (low SNR).
+        let requiredPeak = max(minimumVoiceRMSThreshold, thresholds.noiseFloor * 1.6)
+        guard thresholds.speechPeak >= requiredPeak else {
             return ([], false, true)
+        }
+
+        let minConsecutiveHighFrames = frameEnergies.count >= 12 ? 2 : 1
+        var firstVoiceFrame: Int?
+        var lastVoiceFrame: Int?
+        var run = 0
+        for (idx, energy) in frameEnergies.enumerated() {
+            if energy >= thresholds.startThreshold {
+                run += 1
+                if run >= minConsecutiveHighFrames {
+                    if firstVoiceFrame == nil {
+                        firstVoiceFrame = idx - run + 1
+                    }
+                    lastVoiceFrame = idx
+                }
+            } else {
+                run = 0
+            }
+        }
+
+        guard var first = firstVoiceFrame, var last = lastVoiceFrame else {
+            return ([], false, true)
+        }
+
+        // Hysteresis expansion: include softer onset/offset consonants above sustainThreshold.
+        while first > 0 && frameEnergies[first - 1] >= thresholds.sustainThreshold {
+            first -= 1
+        }
+        while last + 1 < frameEnergies.count && frameEnergies[last + 1] >= thresholds.sustainThreshold {
+            last += 1
         }
 
         let voiceEndSample = min(samples.count, (last + 1) * frameSize)
         let trailingSilenceSamples = samples.count - voiceEndSample
-        // Trailing >= 450ms of silence is the classic condition where LLM-ASR can echo dictionary words.
         let hasWeakTrailing = trailingSilenceSamples >= (sampleRate * 450) / 1000
 
         let startSample = max(0, first * frameSize - marginSamples)
@@ -822,7 +916,10 @@ final class LocalASRClient: @unchecked Sendable {
     private var didTriggerPrewarm = false
     private var model: LocalASRModel = .qwen3ASR17B4Bit
     private var hotwords: [String] = []
+    private var fullVocabulary: String = ""
+    private var activeAppBundleID: String = ""
     private var livePreviewEnabled = true
+    private var activeWindowCache = Qwen3ASRWindowFeatureCache()
 
     private var samples: [Float] = []
     private var committedSampleOffset = 0
@@ -839,11 +936,13 @@ final class LocalASRClient: @unchecked Sendable {
         model: LocalASRModel = LocalASRSettingsStore.model,
         vocabulary: String = LocalLLMSettingsStore.effectiveVocabulary,
         activeAppBundleID: String = "",
+        contextText: String = "",
         livePreviewEnabled: Bool = LocalASRSettingsStore.livePreviewEnabled
     ) {
         let rankedHotwords = VocabularyLexicon.rankedASRHotwords(
             from: vocabulary,
             activeAppBundleID: activeAppBundleID,
+            contextText: contextText,
             limit: 80
         )
 
@@ -853,7 +952,10 @@ final class LocalASRClient: @unchecked Sendable {
             self.didTriggerPrewarm = false
             self.model = model
             self.hotwords = rankedHotwords
+            self.fullVocabulary = vocabulary
+            self.activeAppBundleID = activeAppBundleID
             self.livePreviewEnabled = livePreviewEnabled
+            self.activeWindowCache = Qwen3ASRWindowFeatureCache()
             self.samples.removeAll(keepingCapacity: true)
             self.samples.reserveCapacity(16_000 * 16)
             self.committedSampleOffset = 0
@@ -886,8 +988,24 @@ final class LocalASRClient: @unchecked Sendable {
         guard !chunk.isEmpty else { return }
 
         var shouldPrewarmModel: LocalASRModel?
-        var segmentToCommit: (slice: [Float], newOffset: Int, model: LocalASRModel, hotwords: [String], prevText: String)?
-        var previewPayload: (slice: [Float], model: LocalASRModel, hotwords: [String], prevText: String, committedPrefix: String)?
+        var segmentToCommit: (
+            slice: [Float],
+            newOffset: Int,
+            model: LocalASRModel,
+            hotwords: [String],
+            fullVocabulary: String,
+            activeAppBundleID: String,
+            prevText: String,
+            windowCache: Qwen3ASRWindowFeatureCache
+        )?
+        var previewPayload: (
+            slice: [Float],
+            model: LocalASRModel,
+            hotwords: [String],
+            prevText: String,
+            committedPrefix: String,
+            windowCache: Qwen3ASRWindowFeatureCache
+        )?
 
         let now = ProcessInfo.processInfo.systemUptime
 
@@ -903,13 +1021,11 @@ final class LocalASRClient: @unchecked Sendable {
 
             let uncommittedCount = samples.count - committedSampleOffset
 
-            // 1. Long-utterance silence-boundary segment pre-transcription so stop latency stays low.
+            // 1. Long-utterance adaptive silence-boundary segment pre-transcription so stop latency stays low.
             if !isSegmentCommitInFlight, uncommittedCount >= Self.softSegmentThresholdSamples {
                 let reachedHardCap = uncommittedCount >= Self.hardSegmentCapSamples
-                let hasPause = samples.count >= Self.trailingPauseWindowSamples
-                    && LocalASRAudioSegmenter.rms(
-                        samples[(samples.count - Self.trailingPauseWindowSamples)..<samples.count]
-                    ) < LocalASRAudioSegmenter.pauseRMSThreshold
+                let uncommittedSlice = Array(samples[committedSampleOffset..<samples.count])
+                let hasPause = LocalASRAudioSegmenter.isTrailingPause(in: uncommittedSlice)
 
                 if hasPause || reachedHardCap {
                     let cutIndex: Int
@@ -926,13 +1042,24 @@ final class LocalASRClient: @unchecked Sendable {
                     if cutIndex > committedSampleOffset + Self.sampleRate {
                         let slice = Array(samples[committedSampleOffset..<cutIndex])
                         let prevText = LocalASRAudioSegmenter.joinSegments(committedSegments)
+                        let currentCache = activeWindowCache
+                        activeWindowCache = Qwen3ASRWindowFeatureCache()
                         isSegmentCommitInFlight = true
-                        segmentToCommit = (slice, cutIndex, model, hotwords, prevText)
+                        segmentToCommit = (
+                            slice,
+                            cutIndex,
+                            model,
+                            hotwords,
+                            fullVocabulary,
+                            activeAppBundleID,
+                            prevText,
+                            currentCache
+                        )
                     }
                 }
             }
 
-            // 2. Optional live preview during recording when GPU is idle.
+            // 2. Optional live preview during recording when GPU is idle (reuses 8s full-window cache).
             if livePreviewEnabled,
                segmentToCommit == nil,
                !isSegmentCommitInFlight,
@@ -945,7 +1072,7 @@ final class LocalASRClient: @unchecked Sendable {
                 isPreviewInFlight = true
                 lastPreviewSampleCount = samples.count
                 lastPreviewAt = now
-                previewPayload = (slice, model, hotwords, committedPrefix, committedPrefix)
+                previewPayload = (slice, model, hotwords, committedPrefix, committedPrefix, activeWindowCache)
             }
         }
 
@@ -963,6 +1090,11 @@ final class LocalASRClient: @unchecked Sendable {
             segmentCommitTask = Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
                 let trimmed = LocalASRAudioSegmenter.trimSilence(segment.slice)
+                let coldTailRecall = Self.makeColdTailRecall(
+                    fullVocabulary: segment.fullVocabulary,
+                    activeAppBundleID: segment.activeAppBundleID,
+                    pass1Hotwords: segment.hotwords
+                )
                 do {
                     let segmentText: String
                     if trimmed.hasSpeech {
@@ -971,12 +1103,15 @@ final class LocalASRClient: @unchecked Sendable {
                             samples: trimmed.trimmed,
                             hotwords: segment.hotwords,
                             previousTranscript: segment.prevText,
-                            hasWeakTrailingAudio: trimmed.hasWeakTrailingAudio
+                            hasWeakTrailingAudio: trimmed.hasWeakTrailingAudio,
+                            windowCache: segment.windowCache,
+                            coldTailRecall: coldTailRecall
                         )
                         segmentText = output.text
                     } else {
                         segmentText = ""
                     }
+                    segment.windowCache.clear()
 
                     let combinedPreview: String? = self.lock.withLock {
                         self.isSegmentCommitInFlight = false
@@ -992,6 +1127,7 @@ final class LocalASRClient: @unchecked Sendable {
                         self.onResult?(.local(combinedPreview, isFinal: false, kind: "segment"))
                     }
                 } catch {
+                    segment.windowCache.clear()
                     self.lock.withLock {
                         self.isSegmentCommitInFlight = false
                     }
@@ -1004,15 +1140,18 @@ final class LocalASRClient: @unchecked Sendable {
                 defer {
                     self.lock.withLock { self.isPreviewInFlight = false }
                 }
-                let trimmed = LocalASRAudioSegmenter.trimSilence(preview.slice)
-                guard trimmed.hasSpeech else { return }
+                // Keep leading audio intact for preview so 8s windowCache fingerprints stay stable.
+                let trailingWeak = LocalASRAudioSegmenter.isTrailingPause(in: preview.slice)
+                let quickCheck = LocalASRAudioSegmenter.trimSilence(preview.slice)
+                guard quickCheck.hasSpeech else { return }
                 do {
                     let output = try await LocalASREngine.shared.transcribePreview(
                         model: preview.model,
-                        samples: trimmed.trimmed,
+                        samples: preview.slice,
                         hotwords: preview.hotwords,
                         previousTranscript: preview.prevText,
-                        hasWeakTrailingAudio: trimmed.hasWeakTrailingAudio
+                        hasWeakTrailingAudio: trailingWeak,
+                        windowCache: preview.windowCache
                     )
                     let shouldEmit = self.lock.withLock { self.isActive && !self.isDisconnected }
                     guard shouldEmit, !output.text.isEmpty else { return }
@@ -1024,6 +1163,23 @@ final class LocalASRClient: @unchecked Sendable {
                     AppLog.info("Local ASR preview skipped error=\(error.localizedDescription)")
                 }
             }
+        }
+    }
+
+    private static func makeColdTailRecall(
+        fullVocabulary: String,
+        activeAppBundleID: String,
+        pass1Hotwords: [String]
+    ) -> (@Sendable (String) -> [String])? {
+        guard !fullVocabulary.isEmpty else { return nil }
+        return { pass1Text in
+            VocabularyLexicon.retrieveColdTailHotwords(
+                from: pass1Text,
+                vocabulary: fullVocabulary,
+                activeAppBundleID: activeAppBundleID,
+                alreadySentHotwords: pass1Hotwords,
+                limit: 12
+            )
         }
     }
 
@@ -1046,6 +1202,9 @@ final class LocalASRClient: @unchecked Sendable {
                 committedSegments: [String],
                 model: LocalASRModel,
                 hotwords: [String],
+                fullVocabulary: String,
+                activeAppBundleID: String,
+                windowCache: Qwen3ASRWindowFeatureCache,
                 disconnected: Bool
             ) = self.lock.withLock {
                 let tail: [Float]
@@ -1054,8 +1213,18 @@ final class LocalASRClient: @unchecked Sendable {
                 } else {
                     tail = []
                 }
-                return (tail, self.committedSegments, self.model, self.hotwords, self.isDisconnected)
+                return (
+                    tail,
+                    self.committedSegments,
+                    self.model,
+                    self.hotwords,
+                    self.fullVocabulary,
+                    self.activeAppBundleID,
+                    self.activeWindowCache,
+                    self.isDisconnected
+                )
             }
+            defer { snapshot.windowCache.clear() }
 
             guard !snapshot.disconnected else { return }
 
@@ -1064,15 +1233,26 @@ final class LocalASRClient: @unchecked Sendable {
                 let trimmed = LocalASRAudioSegmenter.trimSilence(snapshot.remainingSamples)
                 let tailText: String
                 if trimmed.hasSpeech {
+                    // Reuse 8s windowCache if the cache already holds leading windows for this untrimmed prefix;
+                    // otherwise feed the trimmed slice for cleanest acoustic bounds.
+                    let useCacheAlignedInput = snapshot.windowCache.cachedWindowCount > 0
+                    let audioForDecode = useCacheAlignedInput ? snapshot.remainingSamples : trimmed.trimmed
+                    let coldTailRecall = Self.makeColdTailRecall(
+                        fullVocabulary: snapshot.fullVocabulary,
+                        activeAppBundleID: snapshot.activeAppBundleID,
+                        pass1Hotwords: snapshot.hotwords
+                    )
                     let output = try await LocalASREngine.shared.transcribeFinal(
                         model: snapshot.model,
-                        samples: trimmed.trimmed,
+                        samples: audioForDecode,
                         hotwords: snapshot.hotwords,
                         previousTranscript: committedPrefix,
-                        hasWeakTrailingAudio: trimmed.hasWeakTrailingAudio
+                        hasWeakTrailingAudio: trimmed.hasWeakTrailingAudio,
+                        windowCache: useCacheAlignedInput ? snapshot.windowCache : nil,
+                        coldTailRecall: coldTailRecall
                     )
                     AppLog.info(
-                        "Local ASR final complete model=\(snapshot.model.repositoryID) durationMs=\(output.durationMilliseconds) promptTokens=\(output.promptTokens) genTokens=\(output.generationTokens) lang=\(output.language ?? "auto") chars=\(output.text.count)"
+                        "Local ASR final complete model=\(snapshot.model.repositoryID) durationMs=\(output.durationMilliseconds) promptTokens=\(output.promptTokens) genTokens=\(output.generationTokens) lang=\(output.language ?? "auto") chars=\(output.text.count) twoPass=\(output.usedTwoPass) recalled=\(output.recalledHotwords.count) cachedWindows=\(output.cachedWindowHits)"
                     )
                     tailText = output.text
                 } else {
@@ -1106,6 +1286,7 @@ final class LocalASRClient: @unchecked Sendable {
             segmentCommitTask = nil
             finalTask?.cancel()
             finalTask = nil
+            activeWindowCache.clear()
             samples.removeAll(keepingCapacity: false)
             committedSegments.removeAll(keepingCapacity: false)
         }

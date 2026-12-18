@@ -295,6 +295,7 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         if selection.usesLocalASR {
             localClient?.connect(
                 vocabulary: localVocabulary,
+                contextText: androidContext,
                 livePreviewEnabled: false
             )
         }

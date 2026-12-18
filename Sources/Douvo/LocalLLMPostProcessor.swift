@@ -1746,7 +1746,27 @@ actor LocalLLMPostProcessor {
                 safeCandidates: safeCandidates
             )
             let allCandidates = mergeCandidates(safeCandidates + hints)
-            formattedVocabulary = formatVocabularyCandidates(allCandidates)
+            var formattedCandidateBlock = formatVocabularyCandidates(allCandidates)
+            // When >80 vocabulary entries omit static `vocabulary_reference`, dynamically inject
+            // full-vocabulary phonetically recalled cold-tail targets into the user-prompt candidate block
+            // so short English and mixed CJK-digit-Latin terms are never starved.
+            if !index.allowsFullReference {
+                let alreadyTargeted = allCandidates.map(\.target)
+                let coldTailTargets = VocabularyLexicon.retrieveColdTailHotwords(
+                    from: text,
+                    vocabulary: configuration.vocabulary,
+                    activeAppBundleID: configuration.activeAppBundleID,
+                    alreadySentHotwords: alreadyTargeted,
+                    limit: 8
+                )
+                if !coldTailTargets.isEmpty {
+                    let extraLines = coldTailTargets.map { "- 词库参考术语: \($0)" }.joined(separator: "\n")
+                    formattedCandidateBlock = formattedCandidateBlock.isEmpty
+                        ? extraLines
+                        : (formattedCandidateBlock + "\n" + extraLines)
+                }
+            }
+            formattedVocabulary = formattedCandidateBlock
         } else {
             safeCandidates = []
             formattedVocabulary = ""
