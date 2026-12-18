@@ -201,10 +201,6 @@ fileprivate final class Spark2_5Attention: Module {
             .reshaped(batchSize, sequenceLength, keyValueHeadCount, headDimension)
             .transposed(0, 2, 1, 3)
 
-        queries = contiguous(queries)
-        keys = contiguous(keys)
-        values = contiguous(values)
-
         queries = applyRotaryPosition(rope, to: queries, cache: cache)
         keys = applyRotaryPosition(rope, to: keys, cache: cache)
 
@@ -288,8 +284,10 @@ fileprivate final class Spark2_5ModelInner: Module {
     @ModuleInfo(key: "embedding") var embedding: Embedding
     let layers: [Spark2_5TransformerBlock]
     @ModuleInfo(key: "norm") var norm: RMSNorm
+    private let slidingWindow: Int
 
     init(_ args: Spark2_5Configuration) {
+        self.slidingWindow = args.slidingWindow
         self._embedding.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize,
             dimensions: args.hiddenSize
@@ -315,7 +313,7 @@ fileprivate final class Spark2_5ModelInner: Module {
             createAttentionMask(
                 h: hiddenStates,
                 cache: cache?[index],
-                windowSize: 512
+                windowSize: slidingWindow
             )
         } ?? .none
 
@@ -353,6 +351,33 @@ final class Spark2_5Model: Module, LLMModel {
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let hiddenStates = model(inputs, cache: cache)
+        return projectLogits(hiddenStates)
+    }
+
+    func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
+        let prefillStepSize = windowSize ?? 512
+        var y = input.text
+
+        while y.tokens.size > prefillStepSize {
+            let chunk = y[.newAxis, ..<prefillStepSize]
+            _ = model(chunk.tokens, cache: cache.isEmpty ? nil : cache)
+            eval(cache)
+            y = y[prefillStepSize...]
+        }
+
+        guard y.tokens.size > 0 else {
+            return .tokens(y)
+        }
+
+        // Only project the last hidden state through lm_head during prefill instead of
+        // materializing [1, seqLen, vocabularySize] logits for every prompt token.
+        let hiddenStates = model(y[text: .newAxis].tokens, cache: cache.isEmpty ? nil : cache)
+        let lastIndex = max(0, hiddenStates.dim(1) - 1)
+        let lastHidden = hiddenStates[0..., lastIndex..., 0...]
+        return .logits(LMOutput(logits: projectLogits(lastHidden)))
+    }
+
+    private func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hiddenStates)
         }

@@ -202,19 +202,69 @@ enum RemoteLLMSettingsStore {
         UserDefaults.standard
     }
 
+    private final class ProfilesCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasCachedValue = false
+        private var cachedData: Data?
+        private var cachedProfiles: [RemoteLLMModelProfile] = []
+        private var decodeCount = 0
+
+        func profiles(from data: Data?) -> [RemoteLLMModelProfile] {
+            lock.lock()
+            if hasCachedValue, cachedData == data {
+                let result = cachedProfiles
+                lock.unlock()
+                return result
+            }
+            lock.unlock()
+
+            let decoded: [RemoteLLMModelProfile]
+            if let data,
+               let parsed = try? JSONDecoder().decode([RemoteLLMModelProfile].self, from: data),
+               !parsed.isEmpty {
+                decoded = parsed
+            } else {
+                decoded = []
+            }
+
+            lock.lock()
+            hasCachedValue = true
+            cachedData = data
+            cachedProfiles = decoded
+            decodeCount += 1
+            lock.unlock()
+            return decoded
+        }
+
+        func update(profiles: [RemoteLLMModelProfile], data: Data?) {
+            lock.lock()
+            hasCachedValue = true
+            cachedData = data
+            cachedProfiles = profiles
+            lock.unlock()
+        }
+
+        var debugDecodeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return decodeCount
+        }
+    }
+
+    private static let profilesCache = ProfilesCache()
+
+    static var debugProfilesDecodeCount: Int {
+        profilesCache.debugDecodeCount
+    }
+
     static var profiles: [RemoteLLMModelProfile] {
         get {
-            guard let data = defaults.data(forKey: Key.profiles),
-                  let profiles = try? JSONDecoder().decode([RemoteLLMModelProfile].self, from: data),
-                  !profiles.isEmpty
-            else {
-                return []
-            }
-            return profiles
+            profilesCache.profiles(from: defaults.data(forKey: Key.profiles))
         }
         set {
             guard let data = try? JSONEncoder().encode(newValue) else { return }
             defaults.set(data, forKey: Key.profiles)
+            profilesCache.update(profiles: newValue, data: data)
             guard !newValue.isEmpty else {
                 defaults.removeObject(forKey: Key.selectedProfileID)
                 return
@@ -228,11 +278,12 @@ enum RemoteLLMSettingsStore {
 
     static var selectedProfileID: String? {
         get {
+            let currentProfiles = profiles
             if let value = defaults.string(forKey: Key.selectedProfileID),
-               profiles.contains(where: { $0.id == value }) {
+               currentProfiles.contains(where: { $0.id == value }) {
                 return value
             }
-            return profiles.first?.id
+            return currentProfiles.first?.id
         }
         set {
             if let newValue {
@@ -245,8 +296,13 @@ enum RemoteLLMSettingsStore {
 
     static var selectedProfile: RemoteLLMModelProfile? {
         get {
-            guard let selectedProfileID else { return profiles.first }
-            return profiles.first { $0.id == selectedProfileID } ?? profiles.first
+            let currentProfiles = profiles
+            guard !currentProfiles.isEmpty else { return nil }
+            if let storedID = defaults.string(forKey: Key.selectedProfileID),
+               let matched = currentProfiles.first(where: { $0.id == storedID }) {
+                return matched
+            }
+            return currentProfiles.first
         }
         set {
             guard let newValue else {
@@ -322,23 +378,66 @@ enum RemoteLLMSettingsStore {
 final class RemoteLLMCredentialStore: @unchecked Sendable {
     static let shared = RemoteLLMCredentialStore()
 
+    typealias KeychainReadHandler = @Sendable (RemoteLLMModelProfile) -> String?
+    typealias KeychainWriteHandler = @Sendable (String, RemoteLLMModelProfile) throws -> Void
+
     private let service = "top.douvo.remote-llm"
     private let lock = NSLock()
+    private var cache: [String: String?] = [:]
+    private let readFromKeychain: KeychainReadHandler
+    private let writeToKeychain: KeychainWriteHandler
+
+    init(
+        readFromKeychain: KeychainReadHandler? = nil,
+        writeToKeychain: KeychainWriteHandler? = nil
+    ) {
+        let service = self.service
+        self.readFromKeychain = readFromKeychain ?? { profile in
+            var query = Self.baseQuery(service: service, profile: profile)
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            var output: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &output)
+            guard status == errSecSuccess,
+                  let data = output as? Data,
+                  let value = String(data: data, encoding: .utf8)
+            else {
+                return nil
+            }
+            return value
+        }
+        self.writeToKeychain = writeToKeychain ?? { trimmed, profile in
+            let query = Self.baseQuery(service: service, profile: profile)
+            if trimmed.isEmpty {
+                SecItemDelete(query as CFDictionary)
+                return
+            }
+
+            let data = Data(trimmed.utf8)
+            let update: [String: Any] = [kSecValueData as String: data]
+            let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+            if status == errSecItemNotFound {
+                var add = query
+                add[kSecValueData as String] = data
+                add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+                let addStatus = SecItemAdd(add as CFDictionary, nil)
+                guard addStatus == errSecSuccess else {
+                    throw KeychainCredentialError.status(addStatus)
+                }
+            } else if status != errSecSuccess {
+                throw KeychainCredentialError.status(status)
+            }
+        }
+    }
 
     func apiKey(profile: RemoteLLMModelProfile) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        var query = baseQuery(profile: profile)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var output: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &output)
-        guard status == errSecSuccess,
-              let data = output as? Data,
-              let value = String(data: data, encoding: .utf8)
-        else {
-            return nil
+        if let cached = cache[profile.id] {
+            return cached
         }
+        let value = readFromKeychain(profile)
+        cache[profile.id] = value
         return value
     }
 
@@ -347,29 +446,21 @@ final class RemoteLLMCredentialStore: @unchecked Sendable {
         defer { lock.unlock() }
 
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            SecItemDelete(baseQuery(profile: profile) as CFDictionary)
-            return
-        }
+        try writeToKeychain(trimmed, profile)
+        cache[profile.id] = trimmed.isEmpty ? nil : trimmed
+    }
 
-        let data = Data(trimmed.utf8)
-        let query = baseQuery(profile: profile)
-        let update: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = query
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            let addStatus = SecItemAdd(add as CFDictionary, nil)
-            guard addStatus == errSecSuccess else {
-                throw KeychainCredentialError.status(addStatus)
-            }
-        } else if status != errSecSuccess {
-            throw KeychainCredentialError.status(status)
+    func clearCache(profileID: String? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let profileID {
+            cache.removeValue(forKey: profileID)
+        } else {
+            cache.removeAll()
         }
     }
 
-    private func baseQuery(profile: RemoteLLMModelProfile) -> [String: Any] {
+    private static func baseQuery(service: String, profile: RemoteLLMModelProfile) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -392,11 +483,27 @@ enum KeychainCredentialError: LocalizedError {
 actor CorrectionPostProcessor {
     static let shared = CorrectionPostProcessor()
 
-    func prewarmForRecording() async {
+    private static let fastPathMaxChars = 6
+    private static let fastPathTrailingPunctuation = Set<Character>("。！？.!?")
+    private static let fastPathCleanUtterances: Set<String> = [
+        // Chinese short acknowledgments & greetings
+        "好的", "好", "行", "可以", "收到", "明白", "知道了", "没问题",
+        "谢谢", "谢谢你", "感谢", "不客气", "没关系", "你好", "您好",
+        "再见", "拜拜", "晚安", "早安", "对", "对的", "是的", "没错",
+        "太好了", "辛苦了", "麻烦了", "好的谢谢", "明白谢谢", "收到谢谢",
+        // English short acknowledgments & greetings (lowercased)
+        "ok", "okay", "yes", "no", "sure", "done", "thanks", "hi", "hello", "bye", "great", "got it"
+    ]
+
+    func prewarmForRecording(
+        promptConfiguration: LocalLLMPromptConfiguration? = nil
+    ) async {
         guard LocalLLMPostProcessor.isCorrectionEnabled else { return }
         switch CorrectionSettingsStore.backend {
         case .local:
-            await LocalLLMPostProcessor.shared.prewarmSystemPrefixIfLoaded()
+            await LocalLLMPostProcessor.shared.prewarmSystemPrefixIfLoaded(
+                promptConfiguration: promptConfiguration
+            )
         case .remote:
             await RemoteLLMPostProcessor.shared.prewarmConnection(
                 configuration: RemoteLLMSettingsStore.currentConfiguration
@@ -404,7 +511,22 @@ actor CorrectionPostProcessor {
         }
     }
 
-    func makeIncrementalTurnClient() -> (any IncrementalRevisionTurnClient)? {
+    func prewarmForRecording(
+        isMultiRoute: Bool,
+        selectionEditTarget: String? = nil,
+        translationLanguage: String = "",
+        contextSnapshot: DictationContextSnapshot = .empty
+    ) async {
+        let promptConfiguration = LocalLLMPromptConfiguration.fromSettings(
+            contextSnapshot: contextSnapshot,
+            selectedText: selectionEditTarget ?? "",
+            translationLanguage: translationLanguage,
+            isMultiRoute: isMultiRoute
+        )
+        await prewarmForRecording(promptConfiguration: promptConfiguration)
+    }
+
+    nonisolated func makeIncrementalTurnClient() -> (any IncrementalRevisionTurnClient)? {
         guard LocalLLMPostProcessor.isCorrectionEnabled else { return nil }
         switch CorrectionSettingsStore.backend {
         case .local:
@@ -418,6 +540,66 @@ actor CorrectionPostProcessor {
         }
     }
 
+    /// Conservative deterministic fast-path for trivial, unambiguous short utterances
+    /// (e.g. "好的", "OK", "谢谢") when no style rewrite, translation, selection edit,
+    /// multi-route merge, custom system prompt, or vocabulary match applies.
+    static func deterministicFastPathText(
+        for rawText: String,
+        promptConfiguration: LocalLLMPromptConfiguration,
+        fallbackText: String? = nil
+    ) -> String? {
+        guard promptConfiguration.outputStyle == .original else { return nil }
+        guard promptConfiguration.translationLanguage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        guard promptConfiguration.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        guard promptConfiguration.systemPromptTemplate == LocalLLMSettingsStore.defaultSystemPrompt else {
+            return nil
+        }
+        if let fallbackText, fallbackText != rawText {
+            return nil
+        }
+
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= fastPathMaxChars,
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r")
+        else {
+            return nil
+        }
+
+        var core = trimmed
+        var trailingPunctuationCount = 0
+        while let last = core.last, fastPathTrailingPunctuation.contains(last) {
+            core.removeLast()
+            trailingPunctuationCount += 1
+        }
+        guard trailingPunctuationCount <= 1, !core.isEmpty else {
+            return nil
+        }
+
+        let normalizedCore = core.lowercased()
+        guard fastPathCleanUtterances.contains(normalizedCore) else {
+            return nil
+        }
+
+        if !promptConfiguration.vocabulary.isEmpty {
+            let candidates = LocalLLMPostProcessor.correctionVocabularyCandidates(
+                for: trimmed,
+                vocabulary: promptConfiguration.vocabulary
+            )
+            guard candidates.isEmpty else { return nil }
+        }
+
+        return LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+            to: trimmed,
+            style: promptConfiguration.punctuationStyle
+        )
+    }
+
     func correctedTextWithTrace(
         for rawText: String,
         requiresEnabled: Bool,
@@ -428,6 +610,49 @@ actor CorrectionPostProcessor {
         fallbackText: String? = nil
     ) async throws -> LocalLLMPostprocessResult {
         let selectedBackend = backend ?? CorrectionSettingsStore.backend
+        let shouldRun = !requiresEnabled || LocalLLMPostProcessor.isCorrectionEnabled
+        if shouldRun {
+            let fastPathConfig = promptConfiguration ?? LocalLLMPromptConfiguration.fromSettings(contextSnapshot: .empty)
+            if let fastText = Self.deterministicFastPathText(
+                for: rawText,
+                promptConfiguration: fastPathConfig,
+                fallbackText: fallbackText
+            ) {
+                let input = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let timings = [
+                    TraceTiming(
+                        name: "correction.fast_path",
+                        milliseconds: 0,
+                        metadata: ["reason": "trivial_clean_utterance"]
+                    ),
+                    TraceTiming(name: "correction.total", milliseconds: 0)
+                ]
+                let metadata: [String: String] = [
+                    "backend": selectedBackend.rawValue,
+                    "enabled": String(LocalLLMPostProcessor.isCorrectionEnabled),
+                    "requires_enabled": String(requiresEnabled),
+                    "fast_path": "true",
+                    "reason": "trivial_clean_utterance",
+                    "outcome": fastText == input ? "unchanged" : "corrected",
+                    "input_chars": String(input.count),
+                    "output_chars": String(fastText.count),
+                    "punctuation_style": fastPathConfig.punctuationStyle.rawValue
+                ]
+                let debugInfo = LocalLLMPostprocessDebugInfo(
+                    systemPrompt: nil,
+                    userPrompt: nil,
+                    rawResponse: nil,
+                    cleanedResponse: fastText
+                )
+                return LocalLLMPostprocessResult(
+                    text: fastText,
+                    timings: timings,
+                    metadata: metadata,
+                    debugInfo: debugInfo
+                )
+            }
+        }
+
         switch selectedBackend {
         case .local:
             return try await LocalLLMPostProcessor.shared.correctedTextWithTrace(
@@ -454,6 +679,19 @@ actor CorrectionPostProcessor {
 actor RemoteLLMPostProcessor {
     static let shared = RemoteLLMPostProcessor()
 
+    static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config)
+    }()
+
+    static let defaultTTFTTimeoutSeconds: TimeInterval = 5.0
+    static let defaultMaxRetries = 1
     private static let bodyPreviewLimit = 240
     private static let prewarmCooldownSeconds: TimeInterval = 30
     private static let prewarmTimeoutSeconds: TimeInterval = 3
@@ -462,7 +700,7 @@ actor RemoteLLMPostProcessor {
 
     func prewarmConnection(
         configuration: RemoteLLMConfiguration,
-        session: URLSession = .shared,
+        session: URLSession = RemoteLLMPostProcessor.sharedSession,
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) async {
         guard configuration.isConfigured,
@@ -524,30 +762,16 @@ actor RemoteLLMPostProcessor {
         )
     }
 
-    func prewarmForRecording() async {
-        guard LocalLLMPostProcessor.isCorrectionEnabled else { return }
-        switch CorrectionSettingsStore.backend {
-        case .local:
-            await LocalLLMPostProcessor.shared.prewarmSystemPrefixIfLoaded()
-        case .remote:
-            await RemoteLLMPostProcessor.shared.prewarmConnection(
-                configuration: RemoteLLMSettingsStore.currentConfiguration
-            )
-        }
+    func prewarmForRecording(
+        promptConfiguration: LocalLLMPromptConfiguration? = nil
+    ) async {
+        await CorrectionPostProcessor.shared.prewarmForRecording(
+            promptConfiguration: promptConfiguration
+        )
     }
 
-    func makeIncrementalTurnClient() -> (any IncrementalRevisionTurnClient)? {
-        guard LocalLLMPostProcessor.isCorrectionEnabled else { return nil }
-        switch CorrectionSettingsStore.backend {
-        case .local:
-            let model = LocalLLMPostProcessor.configuredModel
-            guard !model.isS1Mini, model.isDownloaded else { return nil }
-            return LocalMLXIncrementalTurnClient(model: model)
-        case .remote:
-            let configuration = RemoteLLMSettingsStore.currentConfiguration
-            guard configuration.isConfigured else { return nil }
-            return RemoteLLMIncrementalTurnClient(configuration: configuration)
-        }
+    nonisolated func makeIncrementalTurnClient() -> (any IncrementalRevisionTurnClient)? {
+        CorrectionPostProcessor.shared.makeIncrementalTurnClient()
     }
 
     func correctedTextWithTrace(
@@ -645,16 +869,16 @@ actor RemoteLLMPostProcessor {
 
         timings.append(TraceTiming(name: "correction.prepare", milliseconds: Self.milliseconds(since: prepareStart)))
 
+        var precomputedSafeCandidates: [LocalLLMPostProcessor.VocabularyCandidate]?
         do {
             let promptStart = Self.now()
-            let instructions = LocalLLMPostProcessor.correctionInstructions(
+            let promptBundle = LocalLLMPostProcessor.buildCorrectionPrompts(
                 for: input,
                 configuration: promptConfiguration
             )
-            let userPrompt = LocalLLMPostProcessor.correctionPrompt(
-                for: input,
-                configuration: promptConfiguration
-            )
+            let instructions = promptBundle.instructions
+            let userPrompt = promptBundle.userPrompt
+            precomputedSafeCandidates = promptBundle.safeCandidates
             debugInfo = LocalLLMPostprocessDebugInfo(
                 systemPrompt: instructions,
                 userPrompt: userPrompt,
@@ -682,11 +906,13 @@ actor RemoteLLMPostProcessor {
 
             AppLog.info("Remote LLM postprocess start provider=\(configuration.provider.rawValue) model=\(configuration.model) inputChars=\(input.count)")
             let generateStart = Self.now()
+            let validationOriginal = fallbackRawText.count > input.count ? fallbackRawText : input
             let response = try await sendChatCompletion(
                 instructions: instructions,
                 userPrompt: userPrompt,
                 configuration: configuration,
-                generationProfile: generationProfile
+                generationProfile: generationProfile,
+                expectedOriginalLength: validationOriginal.count
             )
             debugInfo = LocalLLMPostprocessDebugInfo(
                 systemPrompt: instructions,
@@ -708,13 +934,21 @@ actor RemoteLLMPostProcessor {
                 rawResponse: response,
                 cleanedResponse: cleaned
             )
-            let validationOriginal = fallbackRawText.count > input.count ? fallbackRawText : input
             guard LocalLLMPostProcessor.isUsableCorrection(cleaned, original: validationOriginal) else {
-                let finalText = LocalLLMPostProcessor.fallbackCorrectionText(
-                    for: fallbackRawText,
-                    vocabulary: promptConfiguration.vocabulary,
-                    punctuationStyle: punctuationStyle
-                )
+                let finalText: String
+                if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
+                    let normalized = LocalLLMPostProcessor.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
+                    finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+                        to: normalized,
+                        style: punctuationStyle
+                    )
+                } else {
+                    finalText = LocalLLMPostProcessor.fallbackCorrectionText(
+                        for: fallbackRawText,
+                        vocabulary: promptConfiguration.vocabulary,
+                        punctuationStyle: punctuationStyle
+                    )
+                }
                 timings.append(TraceTiming(
                     name: "correction.clean_validate",
                     milliseconds: Self.milliseconds(since: cleanStart),
@@ -727,10 +961,15 @@ actor RemoteLLMPostProcessor {
                 return LocalLLMPostprocessResult(text: finalText, timings: timings, metadata: metadata, debugInfo: debugInfo)
             }
 
-            let vocabularyNormalized = LocalLLMPostProcessor.applyCorrectionVocabularyNormalizations(
-                to: cleaned,
-                vocabulary: promptConfiguration.vocabulary
-            )
+            let vocabularyNormalized: String
+            if cleaned == input, let cachedSafe = precomputedSafeCandidates {
+                vocabularyNormalized = LocalLLMPostProcessor.applyVocabularyCandidates(cachedSafe, to: cleaned)
+            } else {
+                vocabularyNormalized = LocalLLMPostProcessor.applyCorrectionVocabularyNormalizations(
+                    to: cleaned,
+                    vocabulary: promptConfiguration.vocabulary
+                )
+            }
             let finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
                 to: vocabularyNormalized,
                 style: punctuationStyle
@@ -746,11 +985,20 @@ actor RemoteLLMPostProcessor {
             AppLog.info("Remote LLM postprocess done outputChars=\(finalText.count)")
             return LocalLLMPostprocessResult(text: finalText, timings: timings, metadata: metadata, debugInfo: debugInfo)
         } catch {
-            let finalText = LocalLLMPostProcessor.fallbackCorrectionText(
-                for: fallbackRawText,
-                vocabulary: promptConfiguration.vocabulary,
-                punctuationStyle: punctuationStyle
-            )
+            let finalText: String
+            if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
+                let normalized = LocalLLMPostProcessor.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
+                finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+                    to: normalized,
+                    style: punctuationStyle
+                )
+            } else {
+                finalText = LocalLLMPostProcessor.fallbackCorrectionText(
+                    for: fallbackRawText,
+                    vocabulary: promptConfiguration.vocabulary,
+                    punctuationStyle: punctuationStyle
+                )
+            }
             timings.append(TraceTiming(name: "correction.total", milliseconds: Self.milliseconds(since: totalStart)))
             metadata["outcome"] = "failed"
             metadata["error"] = error.localizedDescription
@@ -765,7 +1013,8 @@ actor RemoteLLMPostProcessor {
         instructions: String,
         userPrompt: String,
         configuration: RemoteLLMConfiguration,
-        generationProfile: LocalLLMGenerationProfile
+        generationProfile: LocalLLMGenerationProfile,
+        expectedOriginalLength: Int? = nil
     ) async throws -> String {
         try await sendMultiTurnChatCompletion(
             messages: [
@@ -773,51 +1022,395 @@ actor RemoteLLMPostProcessor {
                 ["role": "user", "content": userPrompt]
             ],
             configuration: configuration,
-            generationProfile: generationProfile
+            generationProfile: generationProfile,
+            expectedOriginalLength: expectedOriginalLength
         )
+    }
+
+    private final class StreamTimeoutGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var didReceiveFirstToken = false
+        private var didTimeout = false
+        private var requestTask: Task<String, Error>?
+
+        func bind(_ task: Task<String, Error>) {
+            lock.lock()
+            requestTask = task
+            let alreadyTimedOut = didTimeout
+            lock.unlock()
+            if alreadyTimedOut {
+                task.cancel()
+            }
+        }
+
+        func markFirstToken() {
+            lock.lock()
+            didReceiveFirstToken = true
+            lock.unlock()
+        }
+
+        func triggerTimeoutIfNeeded() {
+            lock.lock()
+            guard !didReceiveFirstToken else {
+                lock.unlock()
+                return
+            }
+            didTimeout = true
+            let task = requestTask
+            lock.unlock()
+            task?.cancel()
+        }
+
+        var timedOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return didTimeout
+        }
     }
 
     func sendMultiTurnChatCompletion(
         messages: [[String: String]],
         configuration: RemoteLLMConfiguration,
         generationProfile: LocalLLMGenerationProfile,
-        session: URLSession = .shared
+        session: URLSession = RemoteLLMPostProcessor.sharedSession,
+        ttftTimeoutSeconds: TimeInterval = RemoteLLMPostProcessor.defaultTTFTTimeoutSeconds,
+        expectedOriginalLength: Int? = nil,
+        maxRetries: Int = RemoteLLMPostProcessor.defaultMaxRetries
     ) async throws -> String {
         let url = try Self.chatCompletionsURL(from: configuration.baseURL)
         let body = Self.chatBody(
             messages: messages,
             configuration: configuration,
-            generationProfile: generationProfile
+            generationProfile: generationProfile,
+            stream: true
         )
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = configuration.timeoutSeconds
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
-        let (data, response) = try await session.data(for: request)
+        let effectiveTTFT = max(0.05, min(ttftTimeoutSeconds, configuration.timeoutSeconds))
+        let reasoningEnabled = configuration.reasoningMode.modelEnableThinking
+        let totalAttempts = max(1, 1 + maxRetries)
+        var lastError: Error?
+
+        for attempt in 0..<totalAttempts {
+            try Task.checkCancellation()
+            do {
+                return try await Self.executeStreamingAttempt(
+                    request: request,
+                    session: session,
+                    ttftTimeoutSeconds: effectiveTTFT,
+                    reasoningEnabled: reasoningEnabled,
+                    expectedOriginalLength: expectedOriginalLength
+                )
+            } catch {
+                lastError = error
+                let isLastAttempt = attempt + 1 >= totalAttempts
+                if isLastAttempt || !Self.shouldRetryError(error) || Task.isCancelled {
+                    throw error
+                }
+                AppLog.info("Remote LLM retrying after transient error attempt=\(attempt + 1) error=\(error.localizedDescription)")
+            }
+        }
+
+        throw lastError ?? RemoteLLMError.invalidResponse("unknown failure")
+    }
+
+    private static func executeStreamingAttempt(
+        request: URLRequest,
+        session: URLSession,
+        ttftTimeoutSeconds: TimeInterval,
+        reasoningEnabled: Bool,
+        expectedOriginalLength: Int?
+    ) async throws -> String {
+        let timeoutGuard = StreamTimeoutGuard()
+        let requestTask = Task<String, Error> {
+            try await performStreamingRequest(
+                request: request,
+                session: session,
+                timeoutGuard: timeoutGuard,
+                reasoningEnabled: reasoningEnabled,
+                expectedOriginalLength: expectedOriginalLength
+            )
+        }
+        timeoutGuard.bind(requestTask)
+
+        let timeoutNanoseconds = UInt64((ttftTimeoutSeconds * 1_000_000_000).rounded())
+        let watchdog = Task<Void, Never> {
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+            } catch {
+                return
+            }
+            timeoutGuard.triggerTimeoutIfNeeded()
+        }
+        defer {
+            watchdog.cancel()
+        }
+
+        return try await withTaskCancellationHandler {
+            do {
+                return try await requestTask.value
+            } catch {
+                if timeoutGuard.timedOut && !Task.isCancelled {
+                    throw RemoteLLMError.ttftTimeout(ttftTimeoutSeconds)
+                }
+                throw error
+            }
+        } onCancel: {
+            watchdog.cancel()
+            requestTask.cancel()
+        }
+    }
+
+    private static func performStreamingRequest(
+        request: URLRequest,
+        session: URLSession,
+        timeoutGuard: StreamTimeoutGuard,
+        reasoningEnabled: Bool,
+        expectedOriginalLength: Int?
+    ) async throws -> String {
+        let (bytes, response) = try await session.bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw RemoteLLMError.invalidResponse("missing HTTP response")
         }
-        let bodyText = String(data: data, encoding: .utf8) ?? ""
+
         guard (200..<300).contains(httpResponse.statusCode) else {
+            timeoutGuard.markFirstToken()
+            var errorData = Data()
+            let maxErrorBytes = 4_096
+            for try await byte in bytes {
+                if errorData.count < maxErrorBytes {
+                    errorData.append(byte)
+                } else {
+                    break
+                }
+            }
+            let bodyText = String(data: errorData, encoding: .utf8) ?? ""
             throw RemoteLLMError.httpStatus(
                 httpResponse.statusCode,
                 Self.preview(bodyText, limit: Self.bodyPreviewLimit)
             )
         }
+
+        let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("text/event-stream") {
+            return try await consumeSSEStream(
+                bytes: bytes,
+                timeoutGuard: timeoutGuard,
+                reasoningEnabled: reasoningEnabled,
+                expectedOriginalLength: expectedOriginalLength
+            )
+        }
+
+        var data = Data()
+        for try await byte in bytes {
+            if data.isEmpty {
+                timeoutGuard.markFirstToken()
+            }
+            data.append(byte)
+        }
+        timeoutGuard.markFirstToken()
+
+        if let content = try? Self.extractAssistantContent(from: data) {
+            return content
+        }
+        if let rawText = String(data: data, encoding: .utf8),
+           let sseContent = try parseSSEFallbackText(
+               rawText,
+               reasoningEnabled: reasoningEnabled,
+               expectedOriginalLength: expectedOriginalLength
+           ) {
+            return sseContent
+        }
         return try Self.extractAssistantContent(from: data)
     }
 
-    private static func chatBody(
+    private static func consumeSSEStream(
+        bytes: URLSession.AsyncBytes,
+        timeoutGuard: StreamTimeoutGuard,
+        reasoningEnabled: Bool,
+        expectedOriginalLength: Int?
+    ) async throws -> String {
+        var accumulated = ""
+        var rawFallbackLines: [String] = []
+        var sawSSEEvent = false
+
+        for try await rawLine in bytes.lines {
+            try Task.checkCancellation()
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if !sawSSEEvent {
+                rawFallbackLines.append(line)
+            }
+            guard line.hasPrefix("data:") else { continue }
+            sawSSEEvent = true
+
+            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" {
+                timeoutGuard.markFirstToken()
+                break
+            }
+            guard !payload.isEmpty,
+                  let payloadData = payload.data(using: .utf8),
+                  let delta = extractSSEDelta(from: payloadData)
+            else {
+                continue
+            }
+
+            if delta.hasFinishReason {
+                timeoutGuard.markFirstToken()
+            }
+            if let chunk = delta.content, !chunk.isEmpty {
+                timeoutGuard.markFirstToken()
+                accumulated += chunk
+                if let abortReason = earlyAbortReason(
+                    for: accumulated,
+                    reasoningEnabled: reasoningEnabled,
+                    expectedOriginalLength: expectedOriginalLength
+                ) {
+                    AppLog.info("Remote LLM stream early abort reason=\(abortReason) chars=\(accumulated.count)")
+                    throw RemoteLLMError.earlyAborted(abortReason)
+                }
+            }
+        }
+
+        if sawSSEEvent {
+            timeoutGuard.markFirstToken()
+            return accumulated
+        }
+
+        // Graceful fallback if a server sent text/event-stream header with plain JSON body.
+        let combined = rawFallbackLines.joined(separator: "\n")
+        if let data = combined.data(using: .utf8) {
+            timeoutGuard.markFirstToken()
+            return try Self.extractAssistantContent(from: data)
+        }
+        throw RemoteLLMError.invalidResponse("empty SSE stream")
+    }
+
+    private static func parseSSEFallbackText(
+        _ text: String,
+        reasoningEnabled: Bool,
+        expectedOriginalLength: Int?
+    ) throws -> String? {
+        var accumulated = ""
+        var sawSSEEvent = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("data:") else { continue }
+            sawSSEEvent = true
+            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let payloadData = payload.data(using: .utf8),
+                  let delta = extractSSEDelta(from: payloadData),
+                  let chunk = delta.content,
+                  !chunk.isEmpty
+            else {
+                continue
+            }
+            accumulated += chunk
+            if let abortReason = earlyAbortReason(
+                for: accumulated,
+                reasoningEnabled: reasoningEnabled,
+                expectedOriginalLength: expectedOriginalLength
+            ) {
+                throw RemoteLLMError.earlyAborted(abortReason)
+            }
+        }
+        return sawSSEEvent ? accumulated : nil
+    }
+
+    private struct SSEDelta {
+        let content: String?
+        let hasFinishReason: Bool
+    }
+
+    private static func extractSSEDelta(from data: Data) -> SSEDelta? {
+        guard let object = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let choices = object["choices"] as? [[String: Any]],
+              let first = choices.first
+        else {
+            return nil
+        }
+
+        let finishReason = first["finish_reason"] as? String
+        let hasFinishReason = finishReason != nil && !(finishReason?.isEmpty ?? true)
+        if let delta = first["delta"] as? [String: Any] {
+            return SSEDelta(content: delta["content"] as? String, hasFinishReason: hasFinishReason)
+        }
+        if let message = first["message"] as? [String: Any] {
+            return SSEDelta(content: message["content"] as? String, hasFinishReason: hasFinishReason)
+        }
+        return SSEDelta(content: nil, hasFinishReason: hasFinishReason)
+    }
+
+    static func earlyAbortReason(
+        for accumulated: String,
+        reasoningEnabled: Bool,
+        expectedOriginalLength: Int?
+    ) -> String? {
+        let maxAllowedLength = expectedOriginalLength.map { max($0 * 3, $0 + 120) + 32 } ?? 16_384
+        if accumulated.count > maxAllowedLength {
+            return "runaway_length"
+        }
+
+        if LocalLLMPostProcessor.hasBlockedStreamPrefix(accumulated) {
+            return "blocked_prefix"
+        }
+
+        if !reasoningEnabled {
+            let lowercased = accumulated.lowercased()
+            if let thinkStart = lowercased.range(of: "<think>") {
+                let afterThink = lowercased[thinkStart.upperBound...]
+                if !afterThink.contains("</think>") {
+                    let trimmedAfter = afterThink.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedAfter.isEmpty && !"</think>".hasPrefix(trimmedAfter) {
+                        return "unexpected_think_block"
+                    }
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func shouldRetryError(_ error: Error) -> Bool {
+        if case RemoteLLMError.ttftTimeout = error {
+            return true
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut,
+                 .networkConnectionLost,
+                 .cannotConnectToHost,
+                 .cannotFindHost,
+                 .dnsLookupFailed,
+                 .notConnectedToInternet,
+                 .secureConnectionFailed,
+                 .cannotLoadFromNetwork:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    static func chatBody(
         messages: [[String: String]],
         configuration: RemoteLLMConfiguration,
-        generationProfile: LocalLLMGenerationProfile
+        generationProfile: LocalLLMGenerationProfile,
+        stream: Bool = true
     ) -> [String: Any] {
         var body: [String: Any] = [
             "model": configuration.model,
-            "stream": false,
+            "stream": stream,
             "temperature": configuration.temperature,
             "messages": messages
         ]
@@ -838,9 +1431,9 @@ actor RemoteLLMPostProcessor {
             if let effort = openAIReasoningEffort(model: configuration.model, enabled: enabled) {
                 body["reasoning_effort"] = effort
             }
-        case .deepseek:
+        case .deepseek, .ark:
             body["thinking"] = ["type": enabled ? "enabled" : "disabled"]
-        case .ark, .siliconflow, .mimo, .cometapi, .alibabaCoding, .codingPlanX, .custom:
+        case .siliconflow, .mimo, .cometapi, .alibabaCoding, .codingPlanX, .custom:
             body["enable_thinking"] = enabled
         case .openrouterFree:
             body["reasoning"] = [
@@ -858,10 +1451,12 @@ actor RemoteLLMPostProcessor {
         if normalized.hasPrefix("gpt-5-pro") {
             return "high"
         }
+        if normalized.hasPrefix("gpt-5") {
+            return enabled ? "medium" : "minimal"
+        }
         if normalized.hasPrefix("o1")
             || normalized.hasPrefix("o3")
-            || normalized.hasPrefix("o4")
-            || normalized.hasPrefix("gpt-5") {
+            || normalized.hasPrefix("o4") {
             return enabled ? "medium" : "low"
         }
         return nil
@@ -918,6 +1513,8 @@ enum RemoteLLMError: LocalizedError {
     case invalidConfiguration(String)
     case invalidResponse(String)
     case httpStatus(Int, String)
+    case ttftTimeout(TimeInterval)
+    case earlyAborted(String)
 
     var errorDescription: String? {
         switch self {
@@ -927,6 +1524,10 @@ enum RemoteLLMError: LocalizedError {
             "Invalid response: \(message)"
         case .httpStatus(let status, let body):
             "Provider returned HTTP \(status): \(body)"
+        case .ttftTimeout(let seconds):
+            "Timed out waiting for first token after \(String(format: "%.1f", seconds))s"
+        case .earlyAborted(let reason):
+            "Stream aborted early: \(reason)"
         }
     }
 }
@@ -939,7 +1540,10 @@ actor RemoteLLMIncrementalTurnClient: IncrementalRevisionTurnClient {
     private let session: URLSession
     private var messages: [[String: String]] = []
 
-    init(configuration: RemoteLLMConfiguration, session: URLSession = .shared) {
+    init(
+        configuration: RemoteLLMConfiguration,
+        session: URLSession = RemoteLLMPostProcessor.sharedSession
+    ) {
         self.configuration = configuration
         self.session = session
         self.backendName = "remote:\(configuration.provider.rawValue)"
@@ -963,7 +1567,8 @@ actor RemoteLLMIncrementalTurnClient: IncrementalRevisionTurnClient {
             messages: requestMessages,
             configuration: configuration,
             generationProfile: generationProfile,
-            session: session
+            session: session,
+            expectedOriginalLength: chunk.count
         )
         let cleaned = LocalLLMPostProcessor.cleanCorrectionResponse(rawResponse)
         guard LocalLLMPostProcessor.isUsableCorrection(cleaned, original: chunk) else {
