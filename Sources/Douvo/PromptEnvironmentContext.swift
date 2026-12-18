@@ -13,16 +13,30 @@ struct PromptEnvironmentSnapshot: Sendable, Equatable {
 }
 
 enum PromptEnvironmentContext {
+    private static let englishWeekdays = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday"
+    ]
+
     static func capture() -> PromptEnvironmentSnapshot {
+        capture(focusedSnapshot: nil)
+    }
+
+    static func capture(focusedSnapshot: FocusedAXSnapshot?) -> PromptEnvironmentSnapshot {
         var lines: [String] = []
         var activeAppBundleID = ""
 
         if LocalLLMSettingsStore.includeCurrentTimeContext {
-            lines.append(contentsOf: currentTimeLines())
+            lines.append(contentsOf: formatCurrentTimeLines(for: Date(), timeZone: .current))
         }
 
         if LocalLLMSettingsStore.includeFrontmostAppContext {
-            let frontmostApp = frontmostAppSnapshot()
+            let frontmostApp = frontmostAppSnapshot(focusedSnapshot: focusedSnapshot)
             lines.append(contentsOf: frontmostApp.lines)
             activeAppBundleID = frontmostApp.bundleID
         }
@@ -37,28 +51,42 @@ enum PromptEnvironmentContext {
         capture().text
     }
 
-    private static func currentTimeLines() -> [String] {
-        let now = Date()
-        let timeZone = TimeZone.current
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+    static func formatCurrentTimeLines(
+        for date: Date,
+        timeZone: TimeZone = .current
+    ) -> [String] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let components = calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .weekday],
+            from: date
+        )
+        let year = components.year ?? 0
+        let month = components.month ?? 0
+        let day = components.day ?? 0
+        let hour = components.hour ?? 0
+        let minute = components.minute ?? 0
+        let weekdayIndex = (components.weekday ?? 1) - 1
+        let weekday = englishWeekdays.indices.contains(weekdayIndex)
+            ? englishWeekdays[weekdayIndex]
+            : "Sunday"
 
-        let weekdayFormatter = DateFormatter()
-        weekdayFormatter.locale = Locale(identifier: "en_US_POSIX")
-        weekdayFormatter.timeZone = timeZone
-        weekdayFormatter.dateFormat = "EEEE"
+        let formattedTime = String(
+            format: "%04d-%02d-%02d %02d:%02d",
+            year, month, day, hour, minute
+        )
 
         return [
-            "current_time: \(formatter.string(from: now))",
-            "weekday: \(weekdayFormatter.string(from: now))",
+            "current_time: \(formattedTime)",
+            "weekday: \(weekday)",
             "timezone: \(timeZone.identifier)"
         ]
     }
 
-    private static func frontmostAppSnapshot() -> (lines: [String], bundleID: String) {
-        guard let app = NSWorkspace.shared.frontmostApplication else {
+    private static func frontmostAppSnapshot(
+        focusedSnapshot: FocusedAXSnapshot?
+    ) -> (lines: [String], bundleID: String) {
+        guard let app = focusedSnapshot?.app ?? NSWorkspace.shared.frontmostApplication else {
             return ([], "")
         }
 
@@ -68,7 +96,10 @@ enum PromptEnvironmentContext {
         }
 
         if LocalLLMSettingsStore.includeWindowTitleContext,
-           let windowTitle = frontmostWindowTitle(for: app),
+           let windowTitle = frontmostWindowTitle(
+               for: app,
+               preFetchedAppElement: focusedSnapshot?.appElement
+           ),
            let sanitizedTitle = sanitized(windowTitle) {
             lines.append("window_title: \(sanitizedTitle)")
         }
@@ -76,8 +107,13 @@ enum PromptEnvironmentContext {
         return (lines, sanitized(app.bundleIdentifier) ?? "")
     }
 
-    private static func frontmostWindowTitle(for app: NSRunningApplication) -> String? {
-        let element = AXUIElementCreateApplication(app.processIdentifier)
+    private static func frontmostWindowTitle(
+        for app: NSRunningApplication,
+        preFetchedAppElement: AXUIElement? = nil
+    ) -> String? {
+        let element = preFetchedAppElement ?? AXUIElementCreateApplication(app.processIdentifier)
+        TextInputFocusCheck.applyMessagingTimeout(element)
+
         var focusedWindow: CFTypeRef?
         let focusedResult = AXUIElementCopyAttributeValue(
             element,
@@ -92,9 +128,12 @@ enum PromptEnvironmentContext {
             return nil
         }
 
+        let windowElement = window as! AXUIElement
+        TextInputFocusCheck.applyMessagingTimeout(windowElement)
+
         var titleValue: CFTypeRef?
         let titleResult = AXUIElementCopyAttributeValue(
-            window as! AXUIElement,
+            windowElement,
             kAXTitleAttribute as CFString,
             &titleValue
         )

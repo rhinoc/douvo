@@ -70,11 +70,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var loginStatusCancellable: AnyCancellable?
     private var bageshuoVocabularySyncTask: Task<Void, Never>?
     private var bageshuoVocabularySyncPending = false
+    private var cachedProviderLoginStatuses: [ASRProvider: LoginStatus] = [.android: .loggedIn]
+    private var backgroundProviderStatusTask: Task<Void, Never>?
+    private var hasStartedUpdater = false
     private let updaterController: SPUStandardUpdaterController
 
     override init() {
         updaterController = SPUStandardUpdaterController(
-            startingUpdater: true,
+            startingUpdater: false,
             updaterDelegate: nil,
             userDriverDelegate: nil
         )
@@ -92,11 +95,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupTranscription()
         requestMicrophonePermission()
         rebuildMenu()
+        scheduleUpdaterStart()
         scheduleStatusItemVisibilityCheck()
         prewarmSelectedLocalLLMModel(reason: "launch")
         if ASRProviderStore.selected.usesBageshuoASR {
             synchronizeBageshuoVocabularyIfSelected(reason: "launch")
         }
+    }
+
+    private func scheduleUpdaterStart() {
+        DispatchQueue.main.async { [weak self] in
+            self?.ensureUpdaterStarted()
+        }
+    }
+
+    private func ensureUpdaterStarted() {
+        guard !hasStartedUpdater else { return }
+        hasStartedUpdater = true
+        updaterController.startUpdater()
     }
 
     private func setupMainMenu() {
@@ -216,40 +232,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         webViewManager = WebViewManager(appState: appState)
         bageshuoWebViewManager = BageshuoWebViewManager(appState: appState)
         chatterflyAuthWebViewManager = ChatterflyAuthWebViewManager()
-        refreshSelectedProviderLoginStatus()
+        refreshSelectedProviderLoginStatus(refreshUnselectedInBackground: true)
     }
 
-    private func refreshSelectedProviderLoginStatus() {
+    private func refreshSelectedProviderLoginStatus(refreshUnselectedInBackground: Bool = false) {
         let selection = ASRProviderStore.selected
-        let statuses = loginStatuses(for: selection)
+        for provider in selection.sortedProviders {
+            cachedProviderLoginStatuses[provider] = Self.loginStatus(for: provider)
+        }
         let requiredProviders = selection.sortedProviders.filter(\.requiresLogin)
         let aggregateStatus: LoginStatus = requiredProviders.isEmpty || requiredProviders.allSatisfy {
-            statuses[$0] == .loggedIn
+            cachedProviderLoginStatuses[$0] == .loggedIn
         } ? .loggedIn : .notLoggedIn
         if appState.loginStatus != aggregateStatus {
             appState.loginStatus = aggregateStatus
         }
-        settingsPanel?.refreshLoginStatus(aggregateStatus, providerStatuses: statuses)
+        settingsPanel?.refreshLoginStatus(aggregateStatus, providerStatuses: cachedProviderLoginStatuses)
+
+        if refreshUnselectedInBackground {
+            refreshUnselectedProviderLoginStatusesInBackground(excluding: selection.providers)
+        }
     }
 
-    private func loginStatuses(for _: ASRProviderSelection) -> [ASRProvider: LoginStatus] {
-        return ASRProvider.allCases.reduce(into: [ASRProvider: LoginStatus]()) { statuses, provider in
-            switch provider {
-            case .web:
-                statuses[provider] = ASRParamsStore.load() != nil ? .loggedIn : .notLoggedIn
-            case .android:
-                statuses[provider] = .loggedIn
-            case .bageshuo:
-                statuses[provider] = BageshuoASRParamsStore.load() != nil ? .loggedIn : .notLoggedIn
-            case .chatterfly:
-                statuses[provider] = ChatterflyAuthTokenStore.hasUsableCredentials ? .loggedIn : .notLoggedIn
+    private func refreshUnselectedProviderLoginStatusesInBackground(excluding excluded: Set<ASRProvider>) {
+        let unselectedProviders = ASRProvider.allCases.filter { !excluded.contains($0) }
+        guard !unselectedProviders.isEmpty else { return }
+
+        backgroundProviderStatusTask?.cancel()
+        backgroundProviderStatusTask = Task(priority: .utility) { [weak self] in
+            let statuses = await Task.detached(priority: .utility) {
+                unselectedProviders.reduce(into: [ASRProvider: LoginStatus]()) { result, provider in
+                    result[provider] = AppDelegate.loginStatus(for: provider)
+                }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            for (provider, status) in statuses {
+                self.cachedProviderLoginStatuses[provider] = status
             }
+            self.settingsPanel?.refreshLoginStatus(
+                self.appState.loginStatus,
+                providerStatuses: self.cachedProviderLoginStatuses
+            )
+        }
+    }
+
+    private nonisolated static func loginStatus(for provider: ASRProvider) -> LoginStatus {
+        switch provider {
+        case .web:
+            return ASRParamsStore.load() != nil ? .loggedIn : .notLoggedIn
+        case .android:
+            return .loggedIn
+        case .bageshuo:
+            return BageshuoASRParamsStore.load() != nil ? .loggedIn : .notLoggedIn
+        case .chatterfly:
+            return ChatterflyAuthTokenStore.hasUsableCredentials ? .loggedIn : .notLoggedIn
         }
     }
 
     private func missingLoginProvider(in selection: ASRProviderSelection) -> ASRProvider? {
         selection.sortedProviders.first { provider in
-            provider.requiresLogin && loginStatuses(for: selection)[provider] != .loggedIn
+            guard provider.requiresLogin else { return false }
+            let status = Self.loginStatus(for: provider)
+            cachedProviderLoginStatuses[provider] = status
+            return status != .loggedIn
         }
     }
 
@@ -283,7 +328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func observeLoginStatus() {
-        loginStatusCancellable = Self.observeLoginStatus(appState) { [weak self] _ in
+        loginStatusCancellable = Self.observeLoginStatus(appState, dropInitial: true) { [weak self] _ in
             guard self != nil else { return }
             // Individual login managers publish a success for their own route.
             // Recompute the aggregate so a multi-route selection cannot look ready
@@ -300,9 +345,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func observeLoginStatus(
         _ appState: AppState,
+        dropInitial: Bool = false,
         onChange: @escaping (LoginStatus) -> Void
     ) -> AnyCancellable {
-        appState.$loginStatus.sink(receiveValue: onChange)
+        if dropInitial {
+            return appState.$loginStatus.dropFirst().sink(receiveValue: onChange)
+        }
+        return appState.$loginStatus.sink(receiveValue: onChange)
     }
 
     private func setupTranscription() {
@@ -313,9 +362,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlayPanel: overlayPanel,
             hotkeyManager: hotkeyManager
         )
-        transcriptionManager.onStateChanged = { [weak self] in
-            self?.rebuildMenu()
-        }
         transcriptionManager.onAuthExpired = { [weak self] in
             self?.handleAuthExpired()
         }
@@ -351,12 +397,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let model = LocalLLMPostProcessor.configuredModel
-        guard model.isDownloaded else {
-            AppLog.info("Local LLM prewarm skipped reason=\(reason) model=\(model.repositoryID) downloaded=false")
-            return
-        }
 
-        Task {
+        Task(priority: .utility) {
+            let isDownloaded = await Task.detached(priority: .utility) {
+                model.isDownloaded
+            }.value
+            guard isDownloaded else {
+                AppLog.info("Local LLM prewarm skipped reason=\(reason) model=\(model.repositoryID) downloaded=false")
+                return
+            }
+
             let startedAt = ProcessInfo.processInfo.systemUptime
             AppLog.info("Local LLM prewarm start reason=\(reason) model=\(model.repositoryID)")
             do {
@@ -592,6 +642,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // If the stored device was unplugged, fall back to system default in the UI.
         let selectedUID = microphoneDevices.contains { $0.uid == storedUID } ? storedUID : nil
 
+        let selection = ASRProviderStore.selected
+        refreshSelectedProviderLoginStatus(refreshUnselectedInBackground: true)
+
         settingsPanel.show(
             currentToggleShortcut: hotkeyManager.toggleShortcut,
             currentHoldShortcut: hotkeyManager.holdShortcut,
@@ -602,8 +655,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             appVersion: appVersion,
             microphoneDevices: microphoneDevices,
             selectedMicrophoneUID: selectedUID,
-            selectedASRProviders: ASRProviderStore.selected,
-            providerLoginStatuses: loginStatuses(for: ASRProviderStore.selected),
+            selectedASRProviders: selection,
+            providerLoginStatuses: cachedProviderLoginStatuses,
             onCapture: { [weak self] slot, shortcut in
                 guard let self else { return false }
                 let accepted: Bool
@@ -836,6 +889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func checkForUpdates() {
         AppLog.info("Check for updates requested")
+        ensureUpdaterStarted()
         NSApp.activate(ignoringOtherApps: true)
         updaterController.checkForUpdates(nil)
     }
