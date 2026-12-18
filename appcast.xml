@@ -7,6 +7,22 @@
     <language>en</language>
 
     <item>
+      <title>Version 0.1.39</title>
+      <sparkle:version>0.1.39</sparkle:version>
+      <pubDate>Fri, 18 Dec 2026 03:43:05 +0000</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="markdown">
+## Changed
+
+- Speed up AI post-processing by caching the static local MLX system-prompt KV prefix, moving per-utterance dynamic context to the user prompt, and pre-warming remote LLM connections when recording starts.
+      </description>
+      <enclosure
+        url="https://github.com/rhinoc/douvo/releases/download/v0.1.39/douvo-0.1.39-macos.dmg"
+        sparkle:edSignature="J9p8sqI33h93vg73ovKgmmYKKFRex67JdyOr3vq1mMIN2H1O7mMfGfWT3me0BYoLHRYoJCOffxczPSjQChvwBQ==" length="18836511"
+        type="application/octet-stream"/>
+    </item>
+
+    <item>
       <title>Version 0.1.38</title>
       <sparkle:version>0.1.38</sparkle:version>
       <pubDate>Sat, 10 Oct 2026 04:10:00 +0000</pubDate>
