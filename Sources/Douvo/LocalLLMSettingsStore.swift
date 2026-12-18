@@ -245,13 +245,6 @@ enum LocalLLMSettingsStore {
     {{/if}}
 
     # 输入清理
-    {{#if vocabularies}}
-    - 下面是可能的 ASR 误识别映射；若左侧片段出现在原文且上下文无冲突，替换为右侧词条
-    - 只处理列出的左侧片段，不联想其它词条
-
-    {{vocabularies}}
-    {{/if}}
-
     {{#if vocabulary_reference}}
     - 下面是用户词库完整列表，仅作术语参考
     - 遇到发音相近的 ASR 识别错误时可参照纠正，但不要强制插入、联想扩写或改变原文意思
@@ -300,21 +293,6 @@ enum LocalLLMSettingsStore {
     {{user_identity}}
     {{/if}}
 
-    {{#if environment_context}}
-    # 当前环境
-    - 只用于消歧、术语判断、日期时间理解和输出场景判断
-
-    {{environment_context}}
-    {{/if}}
-
-    {{#if recent_dictation_context}}
-    # 最近口述上下文
-    - 以下是你最近处理过的口述内容，仅用于理解指代、术语和上下文
-    - 不要复述、合并或引用这些历史内容到当前输出中
-
-    {{recent_dictation_context}}
-    {{/if}}
-
     {{#if selected_text}}
     如果没有需要修改的内容，原样输出选中文本。
     {{else}}
@@ -322,7 +300,19 @@ enum LocalLLMSettingsStore {
     {{/if}}
     """
 
-    static let defaultUserPromptTemplate = """
+    static let dynamicContextUserPromptPrefix =
+        "{{#if vocabularies}}# 可能的 ASR 误识别映射\n"
+        + "- 若左侧片段出现在原文且上下文无冲突，替换为右侧词条；只处理列出的左侧片段，不联想其它词条\n\n"
+        + "{{vocabularies}}\n\n{{/if}}"
+        + "{{#if environment_context}}# 当前环境\n"
+        + "- 只用于消歧、术语判断、日期时间理解和输出场景判断\n\n"
+        + "{{environment_context}}\n\n{{/if}}"
+        + "{{#if recent_dictation_context}}# 最近口述上下文\n"
+        + "- 以下是你最近处理过的口述内容，仅用于理解指代、术语和上下文\n"
+        + "- 不要复述、合并或引用这些历史内容到当前输出中\n\n"
+        + "{{recent_dictation_context}}\n\n{{/if}}"
+
+    static let defaultUserPromptTemplate = dynamicContextUserPromptPrefix + """
     {{#if selected_text}}
     选中文本：
     {{selected_text}}

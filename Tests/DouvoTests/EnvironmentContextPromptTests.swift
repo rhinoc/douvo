@@ -3,56 +3,70 @@ import XCTest
 
 final class EnvironmentContextPromptTests: XCTestCase {
     func testEnvironmentContextInjectsWhenPresent() {
+        let configuration = LocalLLMPromptConfiguration(
+            systemPromptTemplate: LocalLLMSettingsStore.defaultSystemPrompt,
+            userPromptTemplate: LocalLLMSettingsStore.defaultUserPromptTemplate,
+            vocabulary: "",
+            punctuationStyle: .complete,
+            removeFillerWords: false,
+            softenEmotionalLanguage: false,
+            outputStyle: .original,
+            outputStyleStrength: .medium,
+            customOutputStyleInstruction: "",
+            environmentContext: """
+            current_time: 2026-06-28 12:30
+            weekday: Sunday
+            timezone: Asia/Singapore
+            frontmost_app: Cursor
+            """,
+            userIdentity: "",
+            selectedText: ""
+        )
         let instructions = LocalLLMPostProcessor.correctionInstructions(
             for: "明天上午发给我",
-            configuration: LocalLLMPromptConfiguration(
-                systemPromptTemplate: LocalLLMSettingsStore.defaultSystemPrompt,
-                userPromptTemplate: LocalLLMSettingsStore.defaultUserPromptTemplate,
-                vocabulary: "",
-                punctuationStyle: .complete,
-                removeFillerWords: false,
-                softenEmotionalLanguage: false,
-                outputStyle: .original,
-                outputStyleStrength: .medium,
-                customOutputStyleInstruction: "",
-                environmentContext: """
-                current_time: 2026-06-28 12:30
-                weekday: Sunday
-                timezone: Asia/Singapore
-                frontmost_app: Cursor
-                """,
-                userIdentity: "",
-                selectedText: ""
-            )
+            configuration: configuration
+        )
+        let userPrompt = LocalLLMPostProcessor.correctionPrompt(
+            for: "明天上午发给我",
+            configuration: configuration
         )
 
-        XCTAssertTrue(instructions.contains("# 当前环境"))
-        XCTAssertTrue(instructions.contains("current_time: 2026-06-28 12:30"))
-        XCTAssertTrue(instructions.contains("frontmost_app: Cursor"))
-        XCTAssertFalse(instructions.contains("environment_context"))
+        XCTAssertFalse(instructions.contains("# 当前环境"))
+        XCTAssertFalse(instructions.contains("current_time: 2026-06-28 12:30"))
+        XCTAssertTrue(userPrompt.contains("# 当前环境"))
+        XCTAssertTrue(userPrompt.contains("current_time: 2026-06-28 12:30"))
+        XCTAssertTrue(userPrompt.contains("frontmost_app: Cursor"))
+        XCTAssertFalse(userPrompt.contains("environment_context"))
     }
 
     func testEnvironmentContextBlockIsOmittedWhenEmpty() {
+        let configuration = LocalLLMPromptConfiguration(
+            systemPromptTemplate: LocalLLMSettingsStore.defaultSystemPrompt,
+            userPromptTemplate: LocalLLMSettingsStore.defaultUserPromptTemplate,
+            vocabulary: "",
+            punctuationStyle: .complete,
+            removeFillerWords: false,
+            softenEmotionalLanguage: false,
+            outputStyle: .original,
+            outputStyleStrength: .medium,
+            customOutputStyleInstruction: "",
+            environmentContext: "",
+            userIdentity: "",
+            selectedText: ""
+        )
         let instructions = LocalLLMPostProcessor.correctionInstructions(
             for: "明天上午发给我",
-            configuration: LocalLLMPromptConfiguration(
-                systemPromptTemplate: LocalLLMSettingsStore.defaultSystemPrompt,
-                userPromptTemplate: LocalLLMSettingsStore.defaultUserPromptTemplate,
-                vocabulary: "",
-                punctuationStyle: .complete,
-                removeFillerWords: false,
-                softenEmotionalLanguage: false,
-                outputStyle: .original,
-                outputStyleStrength: .medium,
-                customOutputStyleInstruction: "",
-                environmentContext: "",
-                userIdentity: "",
-                selectedText: ""
-            )
+            configuration: configuration
+        )
+        let userPrompt = LocalLLMPostProcessor.correctionPrompt(
+            for: "明天上午发给我",
+            configuration: configuration
         )
 
         XCTAssertFalse(instructions.contains("# 当前环境"))
         XCTAssertFalse(instructions.contains("environment_context"))
+        XCTAssertFalse(userPrompt.contains("# 当前环境"))
+        XCTAssertFalse(userPrompt.contains("environment_context"))
     }
 
     func testActiveAppBundleIDEqualityConditionSelectsMatchingBranch() {

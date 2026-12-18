@@ -267,25 +267,32 @@ final class VocabularyCandidateTests: XCTestCase {
         textarea
         placeholder
         """
+        let configuration = makeConfiguration(vocabulary: vocabulary)
+        let input = "text area 里面 place HOLDER 好像有问题"
         let instructions = LocalLLMPostProcessor.correctionInstructions(
-            for: "text area 里面 place HOLDER 好像有问题",
-            configuration: makeConfiguration(vocabulary: vocabulary)
+            for: input,
+            configuration: configuration
+        )
+        let userPrompt = LocalLLMPostProcessor.correctionPrompt(
+            for: input,
+            configuration: configuration
         )
 
-        // Matched candidates block (source => target)
+        // Matched candidates block (source => target) lives in user prompt so system prompt stays static/cacheable
+        XCTAssertFalse(instructions.contains("text area => textarea"))
         XCTAssertTrue(
-            instructions.contains("text area => textarea"),
-            "Matched candidates should still appear as source => target mappings."
+            userPrompt.contains("text area => textarea"),
+            "Matched candidates should appear in the user prompt as source => target mappings."
         )
         XCTAssertTrue(
-            instructions.contains("place HOLDER => placeholder"),
-            "Matched candidates should still appear as source => target mappings."
+            userPrompt.contains("place HOLDER => placeholder"),
+            "Matched candidates should appear in the user prompt as source => target mappings."
         )
 
-        // Full vocabulary reference block
+        // Full vocabulary reference block stays in the static system prompt
         XCTAssertTrue(
             instructions.contains("用户词库完整列表"),
-            "Small vocabulary should also include the full reference block."
+            "Small vocabulary should also include the full reference block in system prompt."
         )
     }
 
@@ -321,9 +328,14 @@ final class VocabularyCandidateTests: XCTestCase {
     }
 
     func testEmptyVocabularyDoesNotIncludeFullReference() {
+        let configuration = makeConfiguration(vocabulary: "")
         let instructions = LocalLLMPostProcessor.correctionInstructions(
             for: "text area 里面有问题",
-            configuration: makeConfiguration(vocabulary: "")
+            configuration: configuration
+        )
+        let userPrompt = LocalLLMPostProcessor.correctionPrompt(
+            for: "text area 里面有问题",
+            configuration: configuration
         )
 
         XCTAssertFalse(
@@ -333,6 +345,10 @@ final class VocabularyCandidateTests: XCTestCase {
         XCTAssertFalse(
             instructions.contains("ASR 误识别映射"),
             "Empty vocabulary should NOT include the candidates block."
+        )
+        XCTAssertFalse(
+            userPrompt.contains("ASR 误识别映射"),
+            "Empty vocabulary should NOT include the candidates block in user prompt."
         )
     }
 
