@@ -879,7 +879,8 @@ actor LocalLLMPostProcessor {
                     finalText = Self.fallbackText(
                         for: fallbackRawText,
                         vocabulary: promptConfiguration.vocabulary,
-                        punctuationStyle: punctuationStyle
+                        punctuationStyle: punctuationStyle,
+                        activeAppBundleID: promptConfiguration.activeAppBundleID
                     )
                 }
                 timings.append(TraceTiming(
@@ -909,7 +910,8 @@ actor LocalLLMPostProcessor {
             } else {
                 vocabularyNormalized = Self.applyVocabularyNormalizations(
                     to: cleaned,
-                    vocabulary: promptConfiguration.vocabulary
+                    vocabulary: promptConfiguration.vocabulary,
+                    activeAppBundleID: promptConfiguration.activeAppBundleID
                 )
             }
             let finalText = Self.applyPunctuationStyle(to: vocabularyNormalized, style: punctuationStyle)
@@ -1702,7 +1704,11 @@ actor LocalLLMPostProcessor {
         model: LocalLLMModel? = nil
     ) -> CorrectionPromptBundle {
         if model?.isS1Mini == true {
-            let safeCandidates = safeVocabularyCandidates(in: text, vocabulary: configuration.vocabulary)
+            let safeCandidates = safeVocabularyCandidates(
+                in: text,
+                vocabulary: configuration.vocabulary,
+                activeAppBundleID: configuration.activeAppBundleID
+            )
             let transcript = applyVocabularyCandidates(safeCandidates, to: text)
             let userPrompt = s1MiniPrompt(fromNormalizedTranscript: transcript, configuration: configuration)
             return CorrectionPromptBundle(
@@ -1727,7 +1733,12 @@ actor LocalLLMPostProcessor {
         let formattedVocabulary: String
         if let index, systemNeedsCandidates || userNeedsCandidates {
             let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
-            safeCandidates = safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+            safeCandidates = safeVocabularyCandidates(
+                in: text,
+                index: index,
+                analysis: analysis,
+                activeAppBundleID: configuration.activeAppBundleID
+            )
             let hints = hintVocabularyCandidates(
                 in: text,
                 index: index,
@@ -1735,14 +1746,34 @@ actor LocalLLMPostProcessor {
                 safeCandidates: safeCandidates
             )
             let allCandidates = mergeCandidates(safeCandidates + hints)
-            formattedVocabulary = formatVocabularyCandidates(allCandidates)
+            var formattedCandidateBlock = formatVocabularyCandidates(allCandidates)
+            // When >80 vocabulary entries omit static `vocabulary_reference`, dynamically inject
+            // full-vocabulary phonetically recalled cold-tail targets into the user-prompt candidate block
+            // so short English and mixed CJK-digit-Latin terms are never starved.
+            if !index.allowsFullReference {
+                let alreadyTargeted = allCandidates.map(\.target)
+                let coldTailTargets = VocabularyLexicon.retrieveColdTailHotwords(
+                    from: text,
+                    vocabulary: configuration.vocabulary,
+                    activeAppBundleID: configuration.activeAppBundleID,
+                    alreadySentHotwords: alreadyTargeted,
+                    limit: 8
+                )
+                if !coldTailTargets.isEmpty {
+                    let extraLines = coldTailTargets.map { "- 词库参考术语: \($0)" }.joined(separator: "\n")
+                    formattedCandidateBlock = formattedCandidateBlock.isEmpty
+                        ? extraLines
+                        : (formattedCandidateBlock + "\n" + extraLines)
+                }
+            }
+            formattedVocabulary = formattedCandidateBlock
         } else {
             safeCandidates = []
             formattedVocabulary = ""
         }
 
         let formattedReference = (systemNeedsReference || userNeedsReference)
-            ? (index?.formattedFullReference ?? "")
+            ? (index?.formattedReference(forActiveAppBundleID: configuration.activeAppBundleID) ?? "")
             : ""
 
         let instructions = renderPromptTemplate(
@@ -1815,23 +1846,39 @@ actor LocalLLMPostProcessor {
     static func fallbackCorrectionText(
         for rawText: String,
         vocabulary: String,
-        punctuationStyle: PunctuationStyle
+        punctuationStyle: PunctuationStyle,
+        activeAppBundleID: String = ""
     ) -> String {
-        fallbackText(for: rawText, vocabulary: vocabulary, punctuationStyle: punctuationStyle)
+        fallbackText(
+            for: rawText,
+            vocabulary: vocabulary,
+            punctuationStyle: punctuationStyle,
+            activeAppBundleID: activeAppBundleID
+        )
     }
 
     static func applyCorrectionVocabularyNormalizations(
         to text: String,
-        vocabulary: String
+        vocabulary: String,
+        activeAppBundleID: String = ""
     ) -> String {
-        applyVocabularyNormalizations(to: text, vocabulary: vocabulary)
+        applyVocabularyNormalizations(
+            to: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        )
     }
 
     static func correctionVocabularyCandidates(
         for text: String,
-        vocabulary: String
+        vocabulary: String,
+        activeAppBundleID: String = ""
     ) -> [(source: String, target: String)] {
-        correctionCandidates(in: text, vocabulary: vocabulary).map { candidate in
+        correctionCandidates(
+            in: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        ).map { candidate in
             (source: candidate.source, target: candidate.target)
         }
     }
@@ -2029,27 +2076,51 @@ actor LocalLLMPostProcessor {
     private static func fallbackText(
         for rawText: String,
         vocabulary: String,
-        punctuationStyle: PunctuationStyle
+        punctuationStyle: PunctuationStyle,
+        activeAppBundleID: String = ""
     ) -> String {
-        let normalized = applyVocabularyNormalizations(to: rawText, vocabulary: vocabulary)
+        let normalized = applyVocabularyNormalizations(
+            to: rawText,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        )
         return applyPunctuationStyle(to: normalized, style: punctuationStyle)
     }
 
     private static func applyVocabularyNormalizations(
         to text: String,
-        vocabulary: String
+        vocabulary: String,
+        activeAppBundleID: String = ""
     ) -> String {
-        applyVocabularyCandidates(
-            safeVocabularyCandidates(in: text, vocabulary: vocabulary),
-            to: text
+        let aliasApplied = VocabularyLexicon.applyExplicitAliases(
+            to: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        )
+        return applyVocabularyCandidates(
+            safeVocabularyCandidates(
+                in: aliasApplied.text,
+                vocabulary: vocabulary,
+                activeAppBundleID: activeAppBundleID
+            ),
+            to: aliasApplied.text
         )
     }
 
-    private static func correctionCandidates(in text: String, vocabulary: String) -> [VocabularyCandidate] {
+    private static func correctionCandidates(
+        in text: String,
+        vocabulary: String,
+        activeAppBundleID: String = ""
+    ) -> [VocabularyCandidate] {
         let index = CompiledVocabularyIndex.cached(for: vocabulary)
-        guard !index.phrases.isEmpty else { return [] }
+        guard !index.phrases.isEmpty || !index.compiledAliasRules.isEmpty else { return [] }
         let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
-        let safe = safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+        let safe = safeVocabularyCandidates(
+            in: text,
+            index: index,
+            analysis: analysis,
+            activeAppBundleID: activeAppBundleID
+        )
         let hints = hintVocabularyCandidates(
             in: text,
             index: index,
@@ -2111,8 +2182,16 @@ actor LocalLLMPostProcessor {
             let transliterationDistanceLimit: Int
         }
 
+        struct CompiledAliasEntry {
+            let rule: VocabularyAliasRule
+            let regex: NSRegularExpression
+        }
+
         let phrases: [String]
+        let entries: [VocabularyLexiconEntry]
+        let compiledAliasRules: [CompiledAliasEntry]
         let formattedFullReference: String
+        let allowsFullReference: Bool
         let safeEntries: [SafeEntry]
         let hintEntries: [HintEntry]
         let hasCodeEntries: Bool
@@ -2120,6 +2199,46 @@ actor LocalLLMPostProcessor {
         let hasChineseEntries: Bool
         let hasNearSoundEntries: Bool
         let hasTransliterationEntries: Bool
+
+        func formattedReference(forActiveAppBundleID activeAppBundleID: String) -> String {
+            guard allowsFullReference else { return "" }
+            guard entries.contains(where: { $0.appScope != nil }) else {
+                return formattedFullReference
+            }
+            return Self.buildFormattedReference(from: entries, activeAppBundleID: activeAppBundleID)
+        }
+
+        private static func buildFormattedReference(
+            from entries: [VocabularyLexiconEntry],
+            activeAppBundleID: String
+        ) -> String {
+            var order: [String] = []
+            var targetsByKey: [String: String] = [:]
+            var aliasesByKey: [String: [String]] = [:]
+
+            for entry in entries where VocabularyLexicon.scopeMatches(entry.appScope, activeAppBundleID: activeAppBundleID) {
+                let key = entry.target.lowercased()
+                if targetsByKey[key] == nil {
+                    targetsByKey[key] = entry.target
+                    order.append(key)
+                }
+                if !entry.aliases.isEmpty {
+                    var existing = aliasesByKey[key] ?? []
+                    for alias in entry.aliases where !existing.contains(where: { $0.caseInsensitiveCompare(alias) == .orderedSame }) {
+                        existing.append(alias)
+                    }
+                    aliasesByKey[key] = existing
+                }
+            }
+
+            return order.compactMap { key -> String? in
+                guard let target = targetsByKey[key] else { return nil }
+                if let aliases = aliasesByKey[key], !aliases.isEmpty {
+                    return "- \(target) (常见误听: \(aliases.joined(separator: ", ")))"
+                }
+                return "- \(target)"
+            }.joined(separator: "\n")
+        }
 
         private final class IndexCache: @unchecked Sendable {
             private let lock = NSLock()
@@ -2175,10 +2294,39 @@ actor LocalLLMPostProcessor {
         }
 
         private init(vocabulary: String) {
+            let entries = VocabularyLexicon.parseEntries(from: vocabulary)
             let phrases = LocalLLMPostProcessor.vocabularyPhrases(from: vocabulary)
+            self.entries = entries
             self.phrases = phrases
-            if !phrases.isEmpty, phrases.count <= 80, vocabulary.count <= 4000 {
-                self.formattedFullReference = phrases.map { "- \($0)" }.joined(separator: "\n")
+
+            var compiledAliases: [CompiledAliasEntry] = []
+            for entry in entries where !entry.aliases.isEmpty {
+                for alias in entry.aliases {
+                    if let regex = VocabularyLexicon.makeAliasRegex(for: alias) {
+                        compiledAliases.append(CompiledAliasEntry(
+                            rule: VocabularyAliasRule(alias: alias, target: entry.target, appScope: entry.appScope),
+                            regex: regex
+                        ))
+                    }
+                }
+            }
+            compiledAliases.sort { lhs, rhs in
+                let lhsScoped = lhs.rule.appScope != nil
+                let rhsScoped = rhs.rule.appScope != nil
+                if lhsScoped != rhsScoped {
+                    return lhsScoped && !rhsScoped
+                }
+                if lhs.rule.alias.count != rhs.rule.alias.count {
+                    return lhs.rule.alias.count > rhs.rule.alias.count
+                }
+                return lhs.rule.alias < rhs.rule.alias
+            }
+            self.compiledAliasRules = compiledAliases
+
+            let allowsReference = !phrases.isEmpty && phrases.count <= 80 && vocabulary.count <= 4000
+            self.allowsFullReference = allowsReference
+            if allowsReference {
+                self.formattedFullReference = Self.buildFormattedReference(from: entries, activeAppBundleID: "")
             } else {
                 self.formattedFullReference = ""
             }
@@ -2451,21 +2599,50 @@ actor LocalLLMPostProcessor {
         pinyinCache.clear()
     }
 
-    private static func safeVocabularyCandidates(in text: String, vocabulary: String) -> [VocabularyCandidate] {
+    private static func safeVocabularyCandidates(
+        in text: String,
+        vocabulary: String,
+        activeAppBundleID: String = ""
+    ) -> [VocabularyCandidate] {
         let index = CompiledVocabularyIndex.cached(for: vocabulary)
-        guard !index.safeEntries.isEmpty else { return [] }
+        guard !index.safeEntries.isEmpty || !index.compiledAliasRules.isEmpty else { return [] }
         let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
-        return safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+        return safeVocabularyCandidates(
+            in: text,
+            index: index,
+            analysis: analysis,
+            activeAppBundleID: activeAppBundleID
+        )
     }
 
     private static func safeVocabularyCandidates(
         in text: String,
         index: CompiledVocabularyIndex,
-        analysis: UtteranceVocabularyAnalysis
+        analysis: UtteranceVocabularyAnalysis,
+        activeAppBundleID: String = ""
     ) -> [VocabularyCandidate] {
-        guard !index.safeEntries.isEmpty else { return [] }
+        guard !index.safeEntries.isEmpty || !index.compiledAliasRules.isEmpty else { return [] }
         var candidates: [VocabularyCandidate] = []
         var seen = Set<VocabularyCandidateKey>()
+
+        // Explicit `alias => target` rules run first with highest precision.
+        for aliasEntry in index.compiledAliasRules {
+            guard VocabularyLexicon.scopeMatches(aliasEntry.rule.appScope, activeAppBundleID: activeAppBundleID) else {
+                continue
+            }
+            let matches = aliasEntry.regex.matches(in: text, options: [], range: analysis.fullNSRange)
+            for match in matches {
+                guard let swiftRange = Range(match.range, in: text) else { continue }
+                let matchedText = String(text[swiftRange])
+                guard matchedText != aliasEntry.rule.target,
+                      !isInsideExactVocabularyPhrase(matchedText, phrase: aliasEntry.rule.target, text: text) else {
+                    continue
+                }
+                let key = VocabularyCandidateKey(source: matchedText, target: aliasEntry.rule.target)
+                guard seen.insert(key).inserted else { continue }
+                candidates.append(VocabularyCandidate(source: matchedText, target: aliasEntry.rule.target))
+            }
+        }
 
         for entry in index.safeEntries {
             let phrase = entry.phrase
@@ -2548,17 +2725,7 @@ actor LocalLLMPostProcessor {
     }
 
     private static func vocabularyPhrases(from vocabulary: String) -> [String] {
-        var seen = Set<String>()
-        return vocabulary
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .filter { phrase in
-                let key = phrase.lowercased()
-                guard !seen.contains(key) else { return false }
-                seen.insert(key)
-                return true
-            }
+        VocabularyLexicon.targetWords(from: vocabulary)
     }
 
     private static func isLatinVocabularyPhrase(_ phrase: String) -> Bool {
@@ -3356,7 +3523,7 @@ actor LocalLLMPostProcessor {
             return true
         }
 
-        let hasMultipleProviderLabels = ["web", "android", "bage shuo", "叭哥说", "chatterfly"]
+        let hasMultipleProviderLabels = ["web", "android", "bage shuo", "叭哥说", "chatterfly", "local", "本地"]
             .filter { lowercasedOutput.contains($0) }
             .count >= 2
         if lowercasedOutput.contains("识别结果") && hasMultipleProviderLabels {

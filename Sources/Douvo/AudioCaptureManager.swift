@@ -414,10 +414,12 @@ final class AudioCaptureManager: @unchecked Sendable {
         static let webPCM = CaptureMode(rawValue: 1 << 0)
         static let bageshuoPCM = CaptureMode(rawValue: 1 << 1)
         static let androidOpus = CaptureMode(rawValue: 1 << 2)
+        static let localFloat = CaptureMode(rawValue: 1 << 3)
 
         var usesWebPCM: Bool { contains(.webPCM) }
         var usesBageshuoPCM: Bool { contains(.bageshuoPCM) }
         var usesAndroidOpus: Bool { contains(.androidOpus) }
+        var usesLocalFloat: Bool { contains(.localFloat) }
     }
 
     private enum CaptureState {
@@ -477,6 +479,7 @@ final class AudioCaptureManager: @unchecked Sendable {
     var onWebPCMData: ((Data) -> Void)?
     var onBageshuoPCMData: ((Data) -> Void)?
     var onAndroidOpusData: ((Data) -> Void)?
+    var onLocalFloatSamples: (([Float]) -> Void)?
     var onLevel: ((Float) -> Void)?
     var onAudioMeter: ((Float, AudioBandLevels, Float) -> Void)?
 
@@ -955,6 +958,10 @@ final class AudioCaptureManager: @unchecked Sendable {
             onAudioMeter?(level, bands, decibels)
         }
 
+        if captureMode.usesLocalFloat, count > 0 {
+            onLocalFloatSamples?(Array(samples))
+        }
+
         let needsPCM16 = captureMode.usesWebPCM || captureMode.usesBageshuoPCM || debugAudioRecorder != nil
         if needsPCM16 {
             let pcm = pcm16Data(from: samples)
@@ -1162,7 +1169,7 @@ final class AudioCaptureManager: @unchecked Sendable {
     }
 
     private var hasAudioConsumer: Bool {
-        onAudioData != nil || onWebPCMData != nil || onBageshuoPCMData != nil || onAndroidOpusData != nil
+        onAudioData != nil || onWebPCMData != nil || onBageshuoPCMData != nil || onAndroidOpusData != nil || onLocalFloatSamples != nil
     }
 }
 
@@ -1170,6 +1177,7 @@ struct DemoASRAudioPackets: Sendable {
     let webPCM: [Data]
     let bageshuoPCM: [Data]
     let androidOpus: [Data]
+    let localFloatSamples: [Float]
     let sampleCount: Int
 }
 
@@ -1200,6 +1208,7 @@ enum DemoASRAudioPipeline {
             webPCM: webPackets,
             bageshuoPCM: bageshuoPackets,
             androidOpus: androidPackets,
+            localFloatSamples: selection.usesLocalASR ? samples : [],
             sampleCount: samples.count
         )
     }

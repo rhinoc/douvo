@@ -99,11 +99,11 @@ This project depends on observed Doubao, Youdao Bage Shuo, and Chatterfly client
 
 ## How it works
 
-Douvo supports four ASR paths: Doubao **Web**, Doubao **Android**, Youdao **Bage Shuo**, and **Chatterfly**. Select one or more paths in Settings; multiple paths run in parallel and their results are merged with AI post-processing. The default is **Web**. The Android, Bage Shuo, and Chatterfly paths follow observed client behavior. See **[ASR Providers](./docs/asr-providers.md)** for the protocol details.
+Douvo supports five ASR paths: Doubao **Web**, Doubao **Android**, Youdao **Bage Shuo**, **Chatterfly**, and on-device **Local** (Apple SpeechAnalyzer on macOS 26+, MLX Qwen3-ASR, MLX Cohere Transcribe 2.0, and MLX MOSS-Transcribe-Diarize). Select one or more paths in Settings; multiple paths run in parallel and their results are merged with AI post-processing. The default is **Web**. The Android, Bage Shuo, and Chatterfly paths follow observed client behavior. See **[ASR Providers](./docs/asr-providers.md)** for the protocol details.
 
 ```mermaid
 flowchart TD
-    A[Choose one or more Web, Android, Bage Shuo, or Chatterfly paths] --> B[Prepare credentials required by the selected paths]
+    A[Choose one or more Web, Android, Bage Shuo, Chatterfly, or Local paths] --> B[Prepare credentials or local MLX model]
     B --> C[Trigger recording from the menu bar app]
     C --> D[Capture microphone audio with AVAudioEngine]
     D --> E{Selected ASR path}
@@ -112,11 +112,13 @@ flowchart TD
     E -- Multiple --> H[Send each selected audio format to its ASR path in parallel]
     E -- Bage Shuo --> I[Request a signed ticket and stream 16 kHz PCM to Youdao]
     E -- Chatterfly --> J[Stream framed 16 kHz Opus to Chatterfly]
+    E -- Local --> L0[Run on-device Apple SpeechAnalyzer or MLX ASR with hotword context]
     F --> K[Show partial transcript in the floating overlay]
     G --> K
     H --> K
     I --> K
     J --> K
+    L0 --> K
     K --> L[Receive final ASR transcript or transcripts from multiple paths]
     L --> M{AI post-processing enabled?}
     M -- No --> P[Apply deterministic punctuation and vocabulary fallback]
@@ -185,7 +187,7 @@ Local AI post-processing runs on device. Remote AI post-processing sends transcr
 ## Usage
 
 1. Open the menu bar item and choose **Settings... -> Account -> Recognition**.
-2. Choose one or more providers. Bage Shuo imports the installed Bage Shuo app's cookies when needed; Chatterfly uses the installed input method's login when available, or opens its login page in Douvo. Web still uses the Doubao login popup.
+2. Choose one or more providers. **Local** runs fully offline on Apple Silicon with four built-in engine families: **Apple SpeechAnalyzer** (`DictationTranscriber`, macOS 26+, zero download), **Qwen3-ASR** (`0.6B 8bit`, `1.7B 4bit`, `1.7B 8bit`), **Cohere Transcribe 2.0** (`Nano 8bit`, `2.0 8bit`), and **MOSS-Transcribe-Diarize** (`0.9B 8bit`, `0.9B BF16`), plus custom local folders—supporting contextual hotwords, Two-Pass cold-tail hotword re-decoding, live preview, and long-utterance silence-boundary pre-transcription. Bage Shuo imports the installed Bage Shuo app's cookies when needed; Chatterfly uses the installed input method's login when available, or opens its login page in Douvo. Web still uses the Doubao login popup.
 3. Place your cursor in any text field.
 4. Press the trigger key to start recording, or hold the hold-to-talk key if configured.
 5. Speak.
@@ -203,7 +205,7 @@ Open **Settings... -> Features** to configure punctuation, vocabulary, and AI-ba
 - Built-in **S1-mini by Superwhisper 4bit** (`s1Mini`) is an English-only, 335 MB ASR cleanup model. It is optimized for ordinary English dictation cleanup; use a Qwen3.5 model for Chinese, mixed-language, translation, or selection editing.
 - Built-in **Spark-X2.5 1.7B and 4B** (`sparkX25OneSevenB`, `sparkX25FourB`) run the official open checkpoints locally through the native Swift/MLX Spark architecture. They are useful for Chinese correction and reasoning; the original BF16 checkpoints are about 3.4 GB and 8.2 GB.
 - Choose **Remote** to add a provider, base URL, model name, and API key.
-- Add vocabulary hints for project terms, file paths, product names, and common ASR mistakes.
+- Add vocabulary hints for project terms, file paths, product names, and explicit mishearing rules like `pray => pre` or `pray, 背 => pre` (plus optional `[App]` scope headers). Target terms are ranked by usage frequency and active app and injected as ASR hotwords, while alias rules apply deterministically during post-processing.
 - When Bage Shuo is selected and logged in, Douvo automatically merges its account hot-word list with the local correction vocabulary. New local terms are added to Bage Shuo after the local vocabulary changes; removing a local term does not delete the remote term.
 - Choose output styles such as Natural, Concise, Structured, or Custom, and tune style strength.
 - Configure a translation shortcut and target language.

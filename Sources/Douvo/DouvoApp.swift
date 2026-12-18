@@ -286,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return BageshuoASRParamsStore.load() != nil ? .loggedIn : .notLoggedIn
         case .chatterfly:
             return ChatterflyAuthTokenStore.hasUsableCredentials ? .loggedIn : .notLoggedIn
+        case .local:
+            return LocalASRSettingsStore.model.isDownloaded ? .loggedIn : .notLoggedIn
         }
     }
 
@@ -584,6 +586,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         case .chatterfly:
             showChatterflyLogin()
+        case .local:
+            break
         }
     }
 
@@ -609,6 +613,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .android:
                 didSave = false
             case .chatterfly:
+                didSave = false
+            case .local:
                 didSave = false
             }
             if !didSave {
@@ -843,6 +849,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         case .chatterfly:
             chatterflyAuthWebViewManager.logOut()
+        case .local:
+            break
         }
     }
 
@@ -857,6 +865,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 BageshuoASRParamsStore.loginDebugInfo()
             case .chatterfly:
                 ChatterflyAuthTokenStore.debugInfo()
+            case .local:
+                "local_asr_model=\(LocalASRSettingsStore.model.repositoryID) downloaded=\(LocalASRSettingsStore.model.isDownloaded)"
             }
         }.joined(separator: "\n\n")
         guard !debugInfo.isEmpty else { return }

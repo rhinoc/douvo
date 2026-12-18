@@ -1530,6 +1530,21 @@ private struct SettingsPanelView: View {
                         }
                     }
 
+                    if model.selectedASRProviders.usesLocalASR {
+                        settingsDivider()
+
+                        LocalASRSettingsSectionView(
+                            onModelAvailabilityChanged: {
+                                let status: LoginStatus = LocalASRSettingsStore.model.isDownloaded ? .loggedIn : .notLoggedIn
+                                model.providerLoginStatuses[.local] = status
+                            },
+                            onPresentToast: { message, kind in
+                                presentSettingsToast(message, kind: kind)
+                            }
+                        )
+                    }
+
+                    if model.selectedASRProviders != ASRProviderSelection(.local) {
                     settingsDivider()
 
                     settingsListRow(L10n.text(en: "Account", zh: "账号")) {
@@ -1595,6 +1610,7 @@ private struct SettingsPanelView: View {
                                 .focusable(false)
                         }
                     }
+                    }
 
                 }
             }
@@ -1645,8 +1661,8 @@ private struct SettingsPanelView: View {
                     correctionListRow(
                         L10n.text(en: "Vocabulary", zh: "词库"),
                         help: L10n.text(
-                            en: "Add words, names, or phrases Douvo should recognize and preserve more reliably.",
-                            zh: "添加人名、术语或常用短语，帮助 Douvo 更稳定地识别和保留这些词。"
+                            en: "Add words, names, or explicit mishearing rules like `pray => pre` or `pray, 背 => pre`. Target terms are sent as ASR hotwords while alias rules correct outputs deterministically.",
+                            zh: "添加人名、术语，或显式误听映射（如 `pray => pre` 或 `pray, 背 => pre`）。目标词会自动作为 ASR 热词注入，误听别名用于确定性纠错。"
                         ),
                         height: nil
                     ) {
@@ -2809,11 +2825,11 @@ private struct SettingsPanelView: View {
                     }
                 }
 
-                TextField(L10n.text(en: "Add term", zh: "添加词条"), text: $vocabularyDraft)
+                TextField(L10n.text(en: "Add term or a => b", zh: "添加词条或 误听 => 目标"), text: $vocabularyDraft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundColor(.primary)
-                    .frame(width: 96, height: 24)
+                    .frame(width: 148, height: 24)
                     .padding(.horizontal, 8)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
@@ -2870,6 +2886,10 @@ private struct SettingsPanelView: View {
         }
 
         setVocabularyPhrases(phrases)
+        let addedTargets = VocabularyLexicon.targetWords(from: newPhrases.joined(separator: "\n"))
+        if !addedTargets.isEmpty {
+            VocabularyUsageStore.shared.registerAddedTerms(addedTargets)
+        }
         vocabularyDraft = ""
     }
 
@@ -2886,18 +2906,27 @@ private struct SettingsPanelView: View {
     }
 
     private static func normalizedVocabularyPhrases(from rawValue: String) -> [String] {
-        let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: ",，、;；"))
+        let inlineSeparators = CharacterSet(charactersIn: ",，、;；")
         var seen = Set<String>()
-        return rawValue
-            .components(separatedBy: separators)
-            .map(normalizedVocabularyPhrase)
-            .filter { !$0.isEmpty }
-            .filter { phrase in
+        var result: [String] = []
+        for rawLine in rawValue.components(separatedBy: .newlines) {
+            let trimmedLine = normalizedVocabularyPhrase(rawLine)
+            guard !trimmedLine.isEmpty else { continue }
+            let isStructuredRule = trimmedLine.contains("=>")
+                || trimmedLine.contains("->")
+                || trimmedLine.contains("→")
+                || (trimmedLine.hasPrefix("[") && trimmedLine.hasSuffix("]"))
+            let items = isStructuredRule
+                ? [trimmedLine]
+                : trimmedLine.components(separatedBy: inlineSeparators).map(normalizedVocabularyPhrase)
+            for phrase in items where !phrase.isEmpty {
                 let key = phrase.lowercased()
-                guard !seen.contains(key) else { return false }
-                seen.insert(key)
-                return true
+                if seen.insert(key).inserted {
+                    result.append(phrase)
+                }
             }
+        }
+        return result
     }
 
     private static func normalizedVocabularyPhrase(_ rawValue: String) -> String {
@@ -3536,7 +3565,14 @@ private struct SettingsPanelView: View {
     }
 
     private func canRunASRDemo(_ provider: ASRProvider) -> Bool {
-        provider == .android || model.loginStatus(for: provider) == .loggedIn
+        switch provider {
+        case .android:
+            return true
+        case .local:
+            return LocalASRSettingsStore.model.isDownloaded
+        case .web, .bageshuo, .chatterfly:
+            return model.loginStatus(for: provider) == .loggedIn
+        }
     }
 
     private func runASRDemoDiagnostic(for provider: ASRProvider) {
@@ -4183,6 +4219,10 @@ private struct ASRProviderSelectionMenu: View {
         switch provider {
         case .android:
             L10n.text(en: "Automatic", zh: "自动")
+        case .local:
+            LocalASRSettingsStore.model.isDownloaded
+                ? L10n.text(en: "Model ready", zh: "模型已就绪")
+                : L10n.text(en: "Model not downloaded", zh: "未下载模型")
         case .web, .bageshuo, .chatterfly:
             loginStatuses[provider] == .loggedIn
                 ? L10n.text(en: "Logged in", zh: "已登录")
@@ -4191,7 +4231,221 @@ private struct ASRProviderSelectionMenu: View {
     }
 
     private func providerStatusIsHealthy(_ provider: ASRProvider) -> Bool {
-        provider == .android || loginStatuses[provider] == .loggedIn
+        switch provider {
+        case .android:
+            true
+        case .local:
+            LocalASRSettingsStore.model.isDownloaded
+        case .web, .bageshuo, .chatterfly:
+            loginStatuses[provider] == .loggedIn
+        }
+    }
+}
+
+private struct LocalASRSettingsSectionView: View {
+    @ObservedObject private var downloadManager = LocalASRDownloadManager.shared
+    @State private var selectedModel = LocalASRSettingsStore.model
+    @State private var livePreviewEnabled = LocalASRSettingsStore.livePreviewEnabled
+    @State private var refreshNonce = 0
+    let onModelAvailabilityChanged: () -> Void
+    let onPresentToast: (String, SettingsToastKind) -> Void
+
+    private var allModels: [LocalASRModel] {
+        _ = refreshNonce
+        return LocalASRModel.allCases
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Text(L10n.text(en: "Live Preview", zh: "实时预览"))
+                    .font(.system(size: 13))
+                    .foregroundColor(.primary)
+                    .help(L10n.text(
+                        en: "Show interim local transcription while speaking and pre-transcribe long utterances at silence pauses.",
+                        zh: "说话期间在悬浮窗展示本地实时预览，长句会在静音停顿处提前切段转写以降低停录延迟。"
+                    ))
+
+                Spacer(minLength: 12)
+
+                Toggle("", isOn: Binding(
+                    get: { livePreviewEnabled },
+                    set: { newValue in
+                        livePreviewEnabled = newValue
+                        LocalASRSettingsStore.livePreviewEnabled = newValue
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+
+            Divider()
+                .padding(.horizontal, 14)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(L10n.text(en: "Local ASR Model", zh: "本地识别模型"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    Button(L10n.text(en: "Add Folder…", zh: "添加本地目录…")) {
+                        pickLocalASRFolder()
+                    }
+                    .controlSize(.small)
+                    .focusable(false)
+                }
+
+                ForEach(allModels) { model in
+                    modelRow(model)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .onChange(of: downloadManager.downloadStates) { _, _ in
+            refreshNonce += 1
+            onModelAvailabilityChanged()
+        }
+    }
+
+    private func modelRow(_ model: LocalASRModel) -> some View {
+        let isSelected = selectedModel == model
+        let isDownloaded = model.isDownloaded
+        let downloadState = downloadManager.downloadStates[model]
+
+        return HStack(spacing: 10) {
+            Button {
+                selectedModel = model
+                LocalASRSettingsStore.model = model
+                onModelAvailabilityChanged()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 13))
+                        .foregroundColor(isSelected ? .accentColor : .secondary)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(model.displayName)
+                                .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                                .foregroundColor(.primary)
+                            Text(model.engineKind.badgeText)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    Color.primary.opacity(0.07),
+                                    in: Capsule()
+                                )
+                        }
+                        Text("\(model.detailText) · \(model.downloadSizeText)")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+
+            Spacer(minLength: 8)
+
+            if case .downloading(_, let progress) = downloadState {
+                HStack(spacing: 6) {
+                    ProgressView(value: progress)
+                        .frame(width: 72)
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .frame(width: 32, alignment: .trailing)
+                    Button(L10n.text(en: "Cancel", zh: "取消")) {
+                        downloadManager.cancelDownload(model)
+                    }
+                    .controlSize(.small)
+                    .focusable(false)
+                }
+            } else if model.isSystemModel {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.green)
+                    Text(L10n.text(en: "Ready", zh: "就绪"))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+            } else if isDownloaded {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.green)
+                    if model.isLocalDirectoryModel {
+                        Button(L10n.text(en: "Remove", zh: "移除")) {
+                            LocalASRSettingsStore.removeCustomLocalModel(model)
+                            selectedModel = LocalASRSettingsStore.model
+                            refreshNonce += 1
+                            onModelAvailabilityChanged()
+                        }
+                        .controlSize(.small)
+                        .focusable(false)
+                    } else {
+                        Button(L10n.text(en: "Delete", zh: "删除")) {
+                            Task {
+                                do {
+                                    try await downloadManager.deleteDownloadedModel(model)
+                                    refreshNonce += 1
+                                    onModelAvailabilityChanged()
+                                } catch {
+                                    onPresentToast(error.localizedDescription, .error)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                        .focusable(false)
+                    }
+                }
+            } else {
+                Button(L10n.text(en: "Download", zh: "下载")) {
+                    selectedModel = model
+                    LocalASRSettingsStore.model = model
+                    downloadManager.startDownload(model)
+                }
+                .controlSize(.small)
+                .focusable(false)
+            }
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+    }
+
+    private func pickLocalASRFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = L10n.text(en: "Select Model Folder", zh: "选择模型目录")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let added = try LocalASRSettingsStore.addCustomLocalModel(directoryURL: url)
+            selectedModel = added
+            refreshNonce += 1
+            onModelAvailabilityChanged()
+            onPresentToast(
+                L10n.text(en: "Added local ASR model \(added.displayName).", zh: "已添加本地识别模型 \(added.displayName)。"),
+                .success
+            )
+        } catch {
+            onPresentToast(error.localizedDescription, .error)
+        }
     }
 }
 

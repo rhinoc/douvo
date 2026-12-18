@@ -99,11 +99,11 @@ Douvo 保留豆包 ASR 路径，但把它包装成一个不绑定具体应用的
 
 ## 大概原理
 
-Douvo 支持四种 ASR 路径：豆包 **Web**、豆包 **Android**、网易 **叭哥说**和 **Chatterfly**。可以在设置里选择一个或多个路径；多选时会并行运行各路识别，再用 AI 后处理合并结果。默认是 **Web**。Android、叭哥说和 Chatterfly 路径参考观察到的客户端行为。协议细节见 **[ASR Providers](./docs/asr-providers.md)**。
+Douvo 支持五种 ASR 路径：豆包 **Web**、豆包 **Android**、网易 **叭哥说**、**Chatterfly** 以及端侧 **本地识别**（macOS 26+ Apple SpeechAnalyzer、MLX Qwen3-ASR、MLX Cohere Transcribe 2.0、MLX MOSS-Transcribe-Diarize）。可以在设置里选择一个或多个路径；多选时会并行运行各路识别，再用 AI 后处理合并结果。默认是 **Web**。Android、叭哥说和 Chatterfly 路径参考观察到的客户端行为。协议细节见 **[ASR Providers](./docs/asr-providers.md)**。
 
 ```mermaid
 flowchart TD
-    A[选择一个或多个 Web、Android、叭哥说或 Chatterfly 路径] --> B[准备所选路径需要的凭据]
+    A[选择一个或多个 Web、Android、叭哥说、Chatterfly 或本地路径] --> B[准备所选路径需要的凭据或本地 MLX 模型]
     B --> C[通过菜单栏应用触发录音]
     C --> D[AVAudioEngine 采集麦克风音频]
     D --> E{所选 ASR 路径}
@@ -112,11 +112,13 @@ flowchart TD
     E -- 多选 --> H[把各路所需音频格式并行发送到对应 ASR]
     E -- 叭哥说 --> I[请求签名 ticket 并向网易流式发送 16 kHz PCM]
     E -- Chatterfly --> I2[向 Chatterfly 流式发送带长度帧的 16 kHz Opus]
+    E -- 本地 --> I3[使用端侧 Apple SpeechAnalyzer 或 MLX 本地模型离线识别]
     F --> J[悬浮窗显示实时识别结果]
     G --> J
     H --> J
     I --> J
     I2 --> J
+    I3 --> J
     J --> K[收到最终 ASR 文本或多路文本]
     K --> L{是否开启 AI 后处理?}
     L -- 否 --> P[应用确定性的标点和词库 fallback]
@@ -185,7 +187,7 @@ open /Applications/Douvo.app
 ## 使用方式
 
 1. 点击菜单栏图标，打开 **Settings... -> Account -> Recognition**。
-2. 选择一个或多个识别 provider。叭哥说会在需要时导入本机客户端 Cookie；Chatterfly 会优先使用已安装输入法的登录态，也可以在 Douvo 弹窗里的 Chatterfly 页面登录。Web 仍需完成豆包登录。
+2. 选择一个或多个识别 provider。**本地识别**完全离线运行，内置四套引擎：**Apple SpeechAnalyzer**（`DictationTranscriber`，macOS 26+ 系统自带 0 下载）、**Qwen3-ASR**（`0.6B 8bit`、`1.7B 4bit`、`1.7B 8bit`）、**Cohere Transcribe 2.0**（`Nano 8bit`、`2.0 8bit`）与 **MOSS-Transcribe-Diarize**（`0.9B 8bit`、`0.9B BF16`），也支持自定义本地模型目录；支持热词上下文注入、Two-Pass 冷尾音近召回重解码、实时预览与长句静音切段预转写。叭哥说会在需要时导入本机客户端 Cookie；Chatterfly 会优先使用已安装输入法的登录态，也可以在 Douvo 弹窗里的 Chatterfly 页面登录；Web 仍需完成豆包登录。
 3. 把光标放到任意文本输入框。
 4. 按触发键开始录音；如果配置了按住说话，也可以按住对应按键。
 5. 说话。
@@ -203,7 +205,7 @@ open /Applications/Douvo.app
 - 内置 **S1-mini by Superwhisper 4bit**（`s1Mini`）是一个仅支持英文、335 MB 的 ASR 清理模型，适合普通英文口述整理。中文、中英混合、翻译或选区编辑请使用 Qwen3.5 模型。
 - 内置 **Spark-X2.5 1.7B 和 4B**（`sparkX25OneSevenB`、`sparkX25FourB`）会通过原生 Swift/MLX Spark 架构在本机运行讯飞开源模型，适合中文纠错和推理；原始 BF16 权重大小约为 3.4 GB 和 8.2 GB。
 - 选择 **Remote** 添加 provider、base URL、model name 和 API key。
-- 添加用户词库，覆盖项目术语、文件路径、产品名称和常见 ASR 错词。
+- 添加用户词库，覆盖项目术语、文件路径、产品名称，并支持显式误听映射（如 `pray => pre`、`pray, 背 => pre`）与可选 `[App]` 场景分组。目标词会按使用频次和当前应用排序后注入 ASR 热词，误听别名则在后处理阶段做确定性纠错。
 - 如果选择了叭哥说且已登录，Douvo 会自动把叭哥说账号词库合并到本地词库；本地词库新增词条后会自动添加到叭哥说，删除本地词条不会删除远端词条。
 - 选择 Natural、Concise、Structured 或 Custom 等输出风格，并调整风格强度。
 - 配置翻译快捷键和目标语言。

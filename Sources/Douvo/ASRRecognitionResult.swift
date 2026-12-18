@@ -52,6 +52,24 @@ struct ASRRecognitionResult: Sendable {
         )
     }
 
+    static func local(
+        _ text: String,
+        isFinal: Bool,
+        kind: String = "final",
+        metadata: [String: String] = [:]
+    ) -> ASRRecognitionResult {
+        ASRRecognitionResult(
+            text: text,
+            provider: "local",
+            kind: kind,
+            segmentCount: text.isEmpty ? 0 : 1,
+            isFinal: isFinal,
+            metadata: metadata,
+            segments: [],
+            stablePrefix: nil
+        )
+    }
+
     static func android(
         text: String,
         kind: String,

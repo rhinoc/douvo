@@ -5,13 +5,31 @@ struct ASRLabOptions: Equatable {
     let selection: ASRProviderSelection
     let context: String
     let vocabulary: String
+    let localModelID: String?
+    let appleLocale: String?
+
+    init(
+        audioURL: URL,
+        selection: ASRProviderSelection,
+        context: String = "",
+        vocabulary: String = "",
+        localModelID: String? = nil,
+        appleLocale: String? = nil
+    ) {
+        self.audioURL = audioURL
+        self.selection = selection
+        self.context = context
+        self.vocabulary = vocabulary
+        self.localModelID = localModelID
+        self.appleLocale = appleLocale
+    }
 }
 
 enum ASRLabCommand {
     static func options(from arguments: [String]) throws -> ASRLabOptions {
         guard let commandIndex = arguments.firstIndex(of: "--asr-lab"),
               arguments.indices.contains(commandIndex + 1) else {
-            throw commandError("Usage: Douvo --asr-lab <audio-file> [--providers web,android,bageshuo,chatterfly] [--vocabulary <terms>]")
+            throw commandError("Usage: Douvo --asr-lab <audio-file> [--providers web,android,bageshuo,chatterfly,local] [--vocabulary <terms>]")
         }
 
         let audioURL = URL(fileURLWithPath: arguments[commandIndex + 1])
@@ -21,7 +39,7 @@ enum ASRLabCommand {
         if let providersFlag {
             guard arguments.indices.contains(providersFlag + 1),
                   let parsed = ASRProviderSelection.parse(arguments[providersFlag + 1]) else {
-                throw commandError("Invalid ASR providers; expected a comma-separated list of web, android, bageshuo, and chatterfly")
+                throw commandError("Invalid ASR providers; expected a comma-separated list of web, android, bageshuo, chatterfly, and local")
             }
             selection = parsed
         } else {
@@ -48,11 +66,33 @@ enum ASRLabCommand {
             vocabulary = ""
         }
 
+        let localModelID: String?
+        if let modelIndex = arguments.firstIndex(of: "--local-model") {
+            guard arguments.indices.contains(modelIndex + 1) else {
+                throw commandError("Missing value after --local-model")
+            }
+            localModelID = arguments[modelIndex + 1]
+        } else {
+            localModelID = nil
+        }
+
+        let appleLocale: String?
+        if let localeIndex = arguments.firstIndex(of: "--locale") {
+            guard arguments.indices.contains(localeIndex + 1) else {
+                throw commandError("Missing value after --locale")
+            }
+            appleLocale = arguments[localeIndex + 1]
+        } else {
+            appleLocale = nil
+        }
+
         return ASRLabOptions(
             audioURL: audioURL,
             selection: selection,
             context: context,
-            vocabulary: vocabulary
+            vocabulary: vocabulary,
+            localModelID: localModelID,
+            appleLocale: appleLocale
         )
     }
 
@@ -63,11 +103,24 @@ enum ASRLabCommand {
                 throw commandError("ASR lab audio file does not exist: \(options.audioURL.path)")
             }
 
+            let localModelOverride: LocalASRModel?
+            if let modelID = options.localModelID {
+                guard let resolved = LocalASRModel(rawValue: modelID) else {
+                    let known = LocalASRModel.builtInCases.map(\.rawValue).joined(separator: ", ")
+                    throw commandError("Unknown --local-model '\(modelID)'. Built-in options: \(known)")
+                }
+                localModelOverride = resolved
+            } else {
+                localModelOverride = nil
+            }
+
             let result = try await ASRDemoDiagnosticRunner.run(
                 selection: options.selection,
                 audioURL: options.audioURL,
                 androidContext: options.context,
-                androidVocabulary: options.vocabulary
+                androidVocabulary: options.vocabulary,
+                localModel: localModelOverride,
+                appleLocaleIdentifier: options.appleLocale
             )
             print("ASR lab result: \(result.summary)")
             for provider in result.transcriptsByProvider.keys.sorted() {

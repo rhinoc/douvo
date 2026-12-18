@@ -155,6 +155,7 @@ actor TranscriptionSession {
     private let bageshuoASRClient: BageshuoASRClient?
     private let androidASRClient: DoubaoAndroidASRClient?
     private let chatterflyASRClient: ChatterflyASRClient?
+    private let localASRClient: LocalASRClient?
     private let audioCapture: AudioCaptureManager
     private let onEvent: EventHandler
     private let onAudioMeter: AudioMeterHandler?
@@ -170,11 +171,13 @@ actor TranscriptionSession {
         let bageshuoASRClient = selection.usesBageshuoASR ? BageshuoASRClient() : nil
         let androidASRClient = selection.usesAndroidASR ? DoubaoAndroidASRClient() : nil
         let chatterflyASRClient = selection.usesChatterflyASR ? ChatterflyASRClient() : nil
+        let localASRClient = selection.usesLocalASR ? LocalASRClient() : nil
         self.selection = selection
         self.webASRClient = webASRClient
         self.bageshuoASRClient = bageshuoASRClient
         self.androidASRClient = androidASRClient
         self.chatterflyASRClient = chatterflyASRClient
+        self.localASRClient = localASRClient
         self.audioCapture = audioCapture
         self.onEvent = onEvent
         self.onAudioMeter = onAudioMeter
@@ -249,6 +252,18 @@ actor TranscriptionSession {
             Task { await self?.emit(.asrAuthError("chatterfly", info)) }
         }
 
+        localASRClient?.onOpen = { [weak self] in
+            Task { await self?.emit(.asrOpened("local")) }
+        }
+        localASRClient?.onResult = onResult
+        localASRClient?.onFinish = { [weak self] in
+            Task { await self?.emit(.asrFinished("local")) }
+        }
+        localASRClient?.onError = { [weak self] error in
+            let info = TranscriptionSessionError(error)
+            Task { await self?.emit(.asrError("local", info)) }
+        }
+
         audioCapture.onWebPCMData = { [weak webASRClient] data in
             webASRClient?.sendAudio(data)
         }
@@ -258,6 +273,9 @@ actor TranscriptionSession {
         audioCapture.onAndroidOpusData = { [weak androidASRClient, weak chatterflyASRClient] data in
             androidASRClient?.sendAudio(data)
             chatterflyASRClient?.sendAudio(data)
+        }
+        audioCapture.onLocalFloatSamples = { [weak localASRClient] samples in
+            localASRClient?.sendAudio(samples)
         }
 
         if let onAudioMeter {
@@ -291,7 +309,10 @@ actor TranscriptionSession {
         webParams: DoubaoASRParams?,
         bageshuoParams: BageshuoASRParams?,
         androidContext: String = "",
-        androidVocabulary: String = ""
+        androidVocabulary: String = "",
+        localVocabulary: String = "",
+        activeAppBundleID: String = "",
+        localContextText: String = ""
     ) async throws {
         audioStartTask?.cancel()
         audioStartTask = nil
@@ -320,11 +341,18 @@ actor TranscriptionSession {
             }
         }
 
+        if selection.usesLocalASR {
+            guard localASRClient != nil else {
+                throw NSError(domain: "Douvo.LocalASR", code: 10, userInfo: [NSLocalizedDescriptionKey: "Local recognition client is unavailable"])
+            }
+        }
+
         var captureMode = AudioCaptureManager.CaptureMode()
         if selection.usesWebASR { captureMode.insert(.webPCM) }
         if selection.usesBageshuoASR { captureMode.insert(.bageshuoPCM) }
         if selection.usesAndroidASR { captureMode.insert(.androidOpus) }
         if selection.usesChatterflyASR { captureMode.insert(.androidOpus) }
+        if selection.usesLocalASR { captureMode.insert(.localFloat) }
 
         guard !captureMode.isEmpty else {
             throw NSError(domain: "Douvo.ASR", code: 12, userInfo: [NSLocalizedDescriptionKey: "No ASR provider connected"])
@@ -342,6 +370,13 @@ actor TranscriptionSession {
         if selection.usesChatterflyASR, let chatterflyASRClient {
             chatterflyASRClient.connect()
         }
+        if selection.usesLocalASR, let localASRClient {
+            localASRClient.connect(
+                vocabulary: localVocabulary,
+                activeAppBundleID: activeAppBundleID,
+                contextText: localContextText
+            )
+        }
         if selection.usesAndroidASR {
             androidASRClient?.prepareForConnect()
         }
@@ -353,6 +388,7 @@ actor TranscriptionSession {
         let bageshuoASRClient = self.bageshuoASRClient
         let androidASRClient = self.androidASRClient
         let chatterflyASRClient = self.chatterflyASRClient
+        let localASRClient = self.localASRClient
         audioStartTask = Task.detached {
             do {
                 try Task.checkCancellation()
@@ -370,6 +406,7 @@ actor TranscriptionSession {
                 bageshuoASRClient?.disconnect()
                 androidASRClient?.finishSessionThenDisconnect()
                 chatterflyASRClient?.disconnect()
+                localASRClient?.disconnect()
                 await weakSelf.value?.emit(.audioStartFailed(TranscriptionSessionError(error)))
             }
         }
@@ -429,7 +466,7 @@ actor TranscriptionSession {
             throw CancellationError()
         }
 
-        if !selection.usesWebASR && !selection.usesBageshuoASR && !androidConnected && !selection.usesChatterflyASR {
+        if !selection.usesWebASR && !selection.usesBageshuoASR && !androidConnected && !selection.usesChatterflyASR && !selection.usesLocalASR {
             audioStartTask?.cancel()
             audioStartTask = nil
             _ = audioCapture.stopCapture()
@@ -444,6 +481,7 @@ actor TranscriptionSession {
         let bageshuoASRClient = self.bageshuoASRClient
         let androidASRClient = self.androidASRClient
         let chatterflyASRClient = self.chatterflyASRClient
+        let localASRClient = self.localASRClient
         var finishNotified = false
         let recordingURL = audioCapture.stopCapture {
             finishNotified = true
@@ -451,12 +489,14 @@ actor TranscriptionSession {
             bageshuoASRClient?.finishSending()
             androidASRClient?.finishSending()
             chatterflyASRClient?.finishSending()
+            localASRClient?.finishSending()
         }
         if !finishNotified {
             webASRClient?.finishSending()
             bageshuoASRClient?.finishSending()
             androidASRClient?.finishSending()
             chatterflyASRClient?.finishSending()
+            localASRClient?.finishSending()
         }
         if let recordingURL {
             await emit(.recordingSaved(recordingURL.path))
@@ -472,6 +512,7 @@ actor TranscriptionSession {
         bageshuoASRClient?.disconnect()
         androidASRClient?.finishSessionThenDisconnect()
         chatterflyASRClient?.disconnect()
+        localASRClient?.disconnect()
     }
 
     private func emit(_ event: TranscriptionSessionEvent) async {
