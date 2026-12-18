@@ -116,7 +116,9 @@ final class TranscriptionManager {
     private static let maxASRResultSummarySamples = 12
     private let minimumHoldRecordingDuration: TimeInterval = 0.45
     // After the user stops, wait this long with no new results before submitting.
-    private let finalQuietInterval: TimeInterval = 1.5
+    // Doubao Web streams final tail updates ~150ms apart; 350ms leaves jitter margin
+    // without stalling completion for 1.5s when the server omits an explicit finish event.
+    private let finalQuietInterval: TimeInterval = 0.35
     // Absolute cap on how long we keep spinning after stop, in case finish never arrives.
     private let finalHardTimeout: TimeInterval = 12
     // Avoid leaving the overlay in the loading state if audio/ASR startup hangs.
