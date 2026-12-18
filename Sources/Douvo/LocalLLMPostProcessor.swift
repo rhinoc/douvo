@@ -2080,6 +2080,7 @@ actor LocalLLMPostProcessor {
             let phrase: String
             let phrasePinyin: String
             let phrasePinyinBytes: [UInt8]
+            let phrasePinyinMask: UInt32
             let phraseCharacterCount: Int
             let allowedCharacterDifference: Int
             let orderedWindowSizes: [Int]
@@ -2106,6 +2107,7 @@ actor LocalLLMPostProcessor {
             let nearSoundTargetKeys: [Set<String>]?
             let transliterationTargetKey: String?
             let transliterationTargetBytes: [UInt8]
+            let transliterationTargetMask: UInt32
             let transliterationDistanceLimit: Int
         }
 
@@ -2222,10 +2224,12 @@ actor LocalLLMPostProcessor {
                         ).filter { size in
                             size >= 2 && abs(size - phraseCharacterCount) <= allowedDiff
                         }
+                        let phrasePinyinBytes = Array(phrasePinyin.utf8)
                         safeEntries.append(.chinese(ChineseEntry(
                             phrase: phrase,
                             phrasePinyin: phrasePinyin,
-                            phrasePinyinBytes: Array(phrasePinyin.utf8),
+                            phrasePinyinBytes: phrasePinyinBytes,
+                            phrasePinyinMask: LocalLLMPostProcessor.asciiLowercaseLetterMask(phrasePinyinBytes),
                             phraseCharacterCount: phraseCharacterCount,
                             allowedCharacterDifference: allowedDiff,
                             orderedWindowSizes: orderedSizes
@@ -2268,6 +2272,7 @@ actor LocalLLMPostProcessor {
                             nearSoundTargetKeys: nearSoundKeys,
                             transliterationTargetKey: transliterationKey,
                             transliterationTargetBytes: transliterationBytes,
+                            transliterationTargetMask: LocalLLMPostProcessor.asciiLowercaseLetterMask(transliterationBytes),
                             transliterationDistanceLimit: transliterationLimit
                         ))
                     }
@@ -2288,6 +2293,7 @@ actor LocalLLMPostProcessor {
         let text: String
         let pinyin: String
         let pinyinBytes: [UInt8]
+        let pinyinMask: UInt32
     }
 
     private struct PrecomputedCJKSpan {
@@ -2311,10 +2317,12 @@ actor LocalLLMPostProcessor {
                 for startIndex in 0..<count {
                     let candidate = String(characters[startIndex..<(startIndex + windowSize)])
                     let pinyin = LocalLLMPostProcessor.pinyinKey(for: candidate)
+                    let pinyinBytes = Array(pinyin.utf8)
                     row.append(PrecomputedCJKWindow(
                         text: candidate,
                         pinyin: pinyin,
-                        pinyinBytes: Array(pinyin.utf8)
+                        pinyinBytes: pinyinBytes,
+                        pinyinMask: LocalLLMPostProcessor.asciiLowercaseLetterMask(pinyinBytes)
                     ))
                 }
                 byLength.append(row)
@@ -2337,6 +2345,7 @@ actor LocalLLMPostProcessor {
 
     private struct UtteranceVocabularyAnalysis {
         let fullNSRange: NSRange
+        let hasASCIIAlphanumerics: Bool
         let whitespaceRanges: [Range<String.Index>]
         let whitespaceTokenCodeKeys: [String]
         let cjkSpans: [PrecomputedCJKSpan]
@@ -2346,6 +2355,11 @@ actor LocalLLMPostProcessor {
 
         init(text: String, index: CompiledVocabularyIndex) {
             self.fullNSRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            self.hasASCIIAlphanumerics = text.utf8.contains { byte in
+                (byte >= 48 && byte <= 57)
+                    || (byte >= 65 && byte <= 90)
+                    || (byte >= 97 && byte <= 122)
+            }
 
             if index.hasCodeEntries {
                 let ranges = LocalLLMPostProcessor.whitespaceTokenRanges(in: text)
@@ -2646,7 +2660,8 @@ actor LocalLLMPostProcessor {
         in text: String,
         analysis: UtteranceVocabularyAnalysis
     ) -> [String] {
-        entry.regex.matches(in: text, options: [], range: analysis.fullNSRange).compactMap { match in
+        guard analysis.hasASCIIAlphanumerics else { return [] }
+        return entry.regex.matches(in: text, options: [], range: analysis.fullNSRange).compactMap { match in
             guard let matchRange = Range(match.range, in: text) else { return nil }
             return String(text[matchRange])
         }
@@ -2691,6 +2706,7 @@ actor LocalLLMPostProcessor {
     ) -> [String] {
         guard entry.transliterationTargetKey != nil else { return [] }
         let targetBytes = entry.transliterationTargetBytes
+        let targetMask = entry.transliterationTargetMask
         let distanceLimit = entry.transliterationDistanceLimit
 
         var matches: [String] = []
@@ -2699,7 +2715,8 @@ actor LocalLLMPostProcessor {
                 for window in row {
                     guard window.pinyinBytes.count >= 4,
                           abs(window.pinyinBytes.count - targetBytes.count) <= distanceLimit,
-                          asciiLevenshteinDistance(window.pinyinBytes, targetBytes) <= distanceLimit
+                          asciiLetterMaskLowerBound(window.pinyinMask, targetMask) <= distanceLimit,
+                          asciiLevenshteinDistance(window.pinyinBytes, targetBytes, maxDistance: distanceLimit) <= distanceLimit
                     else {
                         continue
                     }
@@ -2716,6 +2733,7 @@ actor LocalLLMPostProcessor {
     ) -> [String] {
         var matches: [String] = []
         var seen = Set<String>()
+        let entryMask = entry.phrasePinyinMask
         for span in analysis.cjkSpans {
             var startIndex = 0
             while startIndex < span.characterCount {
@@ -2734,7 +2752,8 @@ actor LocalLLMPostProcessor {
                         phraseLength: entry.phrasePinyinBytes.count
                     )
                     guard abs(window.pinyinBytes.count - entry.phrasePinyinBytes.count) <= limit,
-                          asciiLevenshteinDistance(window.pinyinBytes, entry.phrasePinyinBytes) <= limit
+                          asciiLetterMaskLowerBound(window.pinyinMask, entryMask) <= limit,
+                          asciiLevenshteinDistance(window.pinyinBytes, entry.phrasePinyinBytes, maxDistance: limit) <= limit
                     else {
                         continue
                     }
@@ -3020,28 +3039,76 @@ actor LocalLLMPostProcessor {
         pinyinCache.pinyin(for: text)
     }
 
-    private static func asciiLevenshteinDistance(_ left: [UInt8], _ right: [UInt8]) -> Int {
-        guard !left.isEmpty else { return right.count }
-        guard !right.isEmpty else { return left.count }
+    private static func asciiLowercaseLetterMask(_ bytes: [UInt8]) -> UInt32 {
+        var mask: UInt32 = 0
+        for byte in bytes where byte >= 97 && byte <= 122 {
+            mask |= 1 << UInt32(byte - 97)
+        }
+        return mask
+    }
 
-        var previous = Array(0...right.count)
-        var current = Array(repeating: 0, count: right.count + 1)
+    @inline(__always)
+    private static func asciiLetterMaskLowerBound(_ leftMask: UInt32, _ rightMask: UInt32) -> Int {
+        max((leftMask & ~rightMask).nonzeroBitCount, (rightMask & ~leftMask).nonzeroBitCount)
+    }
 
-        for leftIndex in 1...left.count {
-            current[0] = leftIndex
-            let leftByte = left[leftIndex - 1]
-            for rightIndex in 1...right.count {
-                let substitutionCost = leftByte == right[rightIndex - 1] ? 0 : 1
-                current[rightIndex] = min(
-                    previous[rightIndex] + 1,
-                    current[rightIndex - 1] + 1,
-                    previous[rightIndex - 1] + substitutionCost
-                )
-            }
-            swap(&previous, &current)
+    private static func asciiLevenshteinDistance(
+        _ left: [UInt8],
+        _ right: [UInt8],
+        maxDistance: Int = Int.max
+    ) -> Int {
+        let leftCount = left.count
+        let rightCount = right.count
+        guard leftCount > 0 else { return rightCount }
+        guard rightCount > 0 else { return leftCount }
+        if maxDistance < Int.max, abs(leftCount - rightCount) > maxDistance {
+            return maxDistance + 1
         }
 
-        return previous[right.count]
+        let rowWidth = rightCount + 1
+        return withUnsafeTemporaryAllocation(of: Int.self, capacity: rowWidth * 2) { buffer in
+            var prevOffset = 0
+            var currOffset = rowWidth
+            for j in 0...rightCount {
+                buffer[j] = j
+            }
+
+            let infinity = maxDistance < Int.max ? (maxDistance + 1) : (leftCount + rightCount + 1)
+            for i in 1...leftCount {
+                let leftByte = left[i - 1]
+                buffer[currOffset] = i
+
+                let bandStart = maxDistance < Int.max ? max(1, i - maxDistance) : 1
+                let bandEnd = maxDistance < Int.max ? min(rightCount, i + maxDistance) : rightCount
+                if bandStart > 1 {
+                    buffer[currOffset + bandStart - 1] = infinity
+                }
+                if bandEnd < rightCount {
+                    buffer[currOffset + bandEnd + 1] = infinity
+                }
+
+                var rowMin = i
+                if bandStart <= bandEnd {
+                    for j in bandStart...bandEnd {
+                        let cost = leftByte == right[j - 1] ? 0 : 1
+                        let del = buffer[prevOffset + j] + 1
+                        let ins = buffer[currOffset + j - 1] + 1
+                        let sub = buffer[prevOffset + j - 1] + cost
+                        let best = min(del, min(ins, sub))
+                        buffer[currOffset + j] = best
+                        if best < rowMin {
+                            rowMin = best
+                        }
+                    }
+                }
+                if maxDistance < Int.max, rowMin > maxDistance {
+                    return maxDistance + 1
+                }
+                swap(&prevOffset, &currOffset)
+            }
+
+            return buffer[prevOffset + rightCount]
+        }
     }
 
     private static func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
