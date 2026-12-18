@@ -55,7 +55,7 @@ enum SelectedTextReader {
     ) -> SelectedTextReadResult {
         guard let snapshot else {
             AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(AXIsProcessTrusted())")
-            return .none
+            return SelectedTextReadResult.none
         }
 
         switch probeSelectionViaAX(from: snapshot, maxCharacters: maxCharacters) {
@@ -104,7 +104,7 @@ enum SelectedTextReader {
     ) async -> SelectedTextReadResult {
         guard let snapshot else {
             AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(AXIsProcessTrusted())")
-            return .none
+            return SelectedTextReadResult.none
         }
 
         switch probeSelectionViaAX(from: snapshot, maxCharacters: maxCharacters) {
@@ -112,6 +112,25 @@ enum SelectedTextReader {
             return result
         case .needsCopyFallback(let reason):
             return await copyFallbackSelectionAsync(maxCharacters: maxCharacters, reason: reason)
+        }
+    }
+
+    /// Synchronous AX-only selection probe. Returns `nil` only when AX could not determine
+    /// the selection and an asynchronous clipboard copy fallback is needed.
+    static func fastAXSelection(
+        from snapshot: FocusedAXSnapshot?,
+        maxCharacters: Int = maxSelectionCharacters
+    ) -> SelectedTextReadResult? {
+        guard let snapshot else {
+            AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(AXIsProcessTrusted())")
+            return SelectedTextReadResult.none
+        }
+
+        switch probeSelectionViaAX(from: snapshot, maxCharacters: maxCharacters) {
+        case .resolved(let result):
+            return result
+        case .needsCopyFallback:
+            return nil
         }
     }
 

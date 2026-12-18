@@ -83,6 +83,7 @@ final class TranscriptionManager {
     private let bageshuoWebViewManager: BageshuoWebViewManager
     private let overlayPanel: OverlayPanel
     private let hotkeyManager: HotkeyManager
+    private let audioCapture = AudioCaptureManager()
 
     private var usingCachedParams = false
     private var awaitingFinalResult = false {
@@ -101,6 +102,7 @@ final class TranscriptionManager {
     private var startTimeoutWork: DispatchWorkItem?
     private var completionTask: Task<Void, Never>?
     private var sessionStartTask: Task<Void, Never>?
+    private var selectionEditTask: Task<SelectedTextReadResult, Never>?
     private var transcriptionSession: TranscriptionSession?
     private var activeSessionID: UUID?
     private var transcriptionTrace: TranscriptionTrace?
@@ -484,14 +486,27 @@ final class TranscriptionManager {
             }
             translationSessionActive = true
             selectionEditTarget = nil
+            selectionEditTask?.cancel()
+            selectionEditTask = nil
             cancelIncrementalRevision()
             appState.overlayMode = .translation
             appState.errorMessage = nil
+            let targetLanguage = LocalLLMSettingsStore.translationTargetLanguage.promptName
             transcriptionTrace?.event("translation.requested", metadata: [
-                "target_language": LocalLLMSettingsStore.translationTargetLanguage.promptName
+                "target_language": targetLanguage
             ])
             transcriptionTrace?.set("translation.enabled", true)
-            transcriptionTrace?.set("translation.target_language", LocalLLMSettingsStore.translationTargetLanguage.promptName)
+            transcriptionTrace?.set("translation.target_language", targetLanguage)
+            let isMultiRoute = ASRProviderStore.selected.requiresAICorrection
+            let contextSnapshot = activeContextSnapshot
+            Task.detached(priority: .utility) {
+                await CorrectionPostProcessor.shared.prewarmForRecording(
+                    isMultiRoute: isMultiRoute,
+                    selectionEditTarget: nil,
+                    translationLanguage: targetLanguage,
+                    contextSnapshot: contextSnapshot
+                )
+            }
         case .idle, .stopping:
             break
         }
@@ -530,11 +545,18 @@ final class TranscriptionManager {
     private func startRecording() {
         let startupStartedAt = ProcessInfo.processInfo.systemUptime
         let selection = ASRProviderStore.selected
-        // Capture app/window context before Douvo shows its recording overlay.
+        // Capture one shared AX snapshot before Douvo shows its recording overlay,
+        // reusing it across environment context, focus check, and selection detection.
         let shouldCaptureContext = LocalLLMPostProcessor.isCorrectionEnabled
             || (selection.usesAndroidASR && AndroidASRSettingsStore.sendContext)
+        let checksFocusBeforeRecording = TextInsertionSettingsStore.checksFocusedTextInputBeforeRecording
+        let shouldReadSelection = LocalLLMPostProcessor.isCorrectionEnabled
+            && LocalLLMSettingsStore.selectionEditingEnabled
+        let focusedAXSnapshot = (shouldCaptureContext || checksFocusBeforeRecording || shouldReadSelection)
+            ? FocusedAXSnapshot.capture()
+            : nil
         let environmentSnapshot = shouldCaptureContext
-            ? PromptEnvironmentContext.capture()
+            ? PromptEnvironmentContext.capture(focusedSnapshot: focusedAXSnapshot)
             : .empty
         let environmentContext = environmentSnapshot.text
         let includeRecentDictationContext = shouldCaptureContext
@@ -561,6 +583,8 @@ final class TranscriptionManager {
         finishedASRProviders.removeAll()
         isHandlingConnectionError = false
         selectionEditTarget = nil
+        selectionEditTask?.cancel()
+        selectionEditTask = nil
         translationSessionActive = false
         activeContextSnapshot = .empty
         recordingStartedAt = startupStartedAt
@@ -575,9 +599,11 @@ final class TranscriptionManager {
         overlayPanel.show()
         AppLog.info("Recording startup stage=after_overlay_show show_ms=\(Self.milliseconds(since: startupStartedAt))")
 
-        if TextInsertionSettingsStore.checksFocusedTextInputBeforeRecording {
+        if checksFocusBeforeRecording {
             let focusStartedAt = ProcessInfo.processInfo.systemUptime
-            let inputFocus = TextInputFocusCheck.capture()
+            let inputFocus = focusedAXSnapshot.map {
+                TextInputFocusCheck.capture(from: $0, includeValueForFailureCheck: false)
+            } ?? TextInputFocusCheck.capture(includeValueForFailureCheck: false)
             AppLog.info("Recording startup stage=focus_check ms=\(Self.milliseconds(since: focusStartedAt)) total_ms=\(Self.milliseconds(since: startupStartedAt))")
             transcriptionTrace?.event("input_focus.checked", metadata: inputFocus.traceMetadata)
             guard inputFocus.isTextInput else {
@@ -590,28 +616,33 @@ final class TranscriptionManager {
             transcriptionTrace?.event("input_focus.skipped", metadata: ["reason": "disabled"])
         }
 
-        if LocalLLMSettingsStore.selectionEditingEnabled {
+        var needsAsyncSelectionFallback = false
+        if shouldReadSelection {
             let selectionStartedAt = ProcessInfo.processInfo.systemUptime
-            let selectionPreparation = prepareSelectionEditingTarget()
-            AppLog.info("Recording startup stage=selection_edit_read result=\(Self.selectionReadResultName(selectionPreparation)) ms=\(Self.milliseconds(since: selectionStartedAt)) total_ms=\(Self.milliseconds(since: startupStartedAt))")
-            if selectionPreparation == .tooLong {
-                AppLog.info("Start blocked: selected text too long")
-                appState.errorMessage = Self.selectionTooLongMessage
-                transcriptionTrace?.event("selection_edit.blocked", metadata: [
-                    "reason": "selection_too_long",
-                    "max_chars": String(SelectedTextReader.maxSelectionCharacters)
-                ])
-                setRecordingState(.idle)
-                overlayPanel.show()
-                finishCurrentTrace(outcome: "blocked", metadata: ["reason": "selection_too_long"])
-                resetToIdle(after: 1.5)
-                return
-            }
-            if case .text(let selectedText) = selectionPreparation {
-                selectionEditTarget = selectedText
-                appState.overlayMode = .selectionEditing
-                transcriptionTrace?.set("selection_edit.enabled", true)
-                transcriptionTrace?.set("selection_edit.selected_chars", selectedText.count)
+            if let selectionPreparation = SelectedTextReader.fastAXSelection(from: focusedAXSnapshot) {
+                AppLog.info("Recording startup stage=selection_edit_read result=\(Self.selectionReadResultName(selectionPreparation)) ms=\(Self.milliseconds(since: selectionStartedAt)) total_ms=\(Self.milliseconds(since: startupStartedAt))")
+                if selectionPreparation == .tooLong {
+                    AppLog.info("Start blocked: selected text too long")
+                    appState.errorMessage = Self.selectionTooLongMessage
+                    transcriptionTrace?.event("selection_edit.blocked", metadata: [
+                        "reason": "selection_too_long",
+                        "max_chars": String(SelectedTextReader.maxSelectionCharacters)
+                    ])
+                    setRecordingState(.idle)
+                    overlayPanel.show()
+                    finishCurrentTrace(outcome: "blocked", metadata: ["reason": "selection_too_long"])
+                    resetToIdle(after: 1.5)
+                    return
+                }
+                if case .text(let selectedText) = selectionPreparation {
+                    selectionEditTarget = selectedText
+                    appState.overlayMode = .selectionEditing
+                    transcriptionTrace?.set("selection_edit.enabled", true)
+                    transcriptionTrace?.set("selection_edit.selected_chars", selectedText.count)
+                }
+            } else {
+                needsAsyncSelectionFallback = true
+                AppLog.info("Recording startup stage=selection_edit_read result=async_fallback ms=\(Self.milliseconds(since: selectionStartedAt)) total_ms=\(Self.milliseconds(since: startupStartedAt))")
             }
         } else {
             AppLog.info("Recording startup stage=selection_edit_read result=skipped reason=disabled total_ms=\(Self.milliseconds(since: startupStartedAt))")
@@ -706,12 +737,77 @@ final class TranscriptionManager {
         transcriptionTrace?.startSpan("asr.connect")
 
         let sessionID = UUID()
-        let session = TranscriptionSession(selection: selection) { [weak self] event in
-            self?.handleSessionEvent(event, sessionID: sessionID)
-        }
+        let session = TranscriptionSession(
+            selection: selection,
+            audioCapture: audioCapture,
+            onAudioMeter: { [weak self] sample in
+                DispatchQueue.main.async {
+                    guard let self, self.activeSessionID == sessionID else { return }
+                    self.appState.pushAudioLevel(
+                        sample.level,
+                        bands: sample.bands,
+                        decibels: sample.decibels
+                    )
+                }
+            },
+            onEvent: { [weak self] event in
+                self?.handleSessionEvent(event, sessionID: sessionID)
+            }
+        )
         activeSessionID = sessionID
         transcriptionSession = session
         scheduleStartTimeout(sessionID: sessionID)
+        if needsAsyncSelectionFallback {
+            selectionEditTask = Task { @MainActor [weak self] in
+                let result = await SelectedTextReader.currentSelectionAsync(from: focusedAXSnapshot)
+                guard !Task.isCancelled, let self, self.activeSessionID == sessionID else {
+                    return result
+                }
+                AppLog.info("Recording startup stage=selection_edit_async result=\(Self.selectionReadResultName(result))")
+                guard !self.translationSessionActive else {
+                    return .none
+                }
+                switch result {
+                case .none:
+                    break
+                case .tooLong:
+                    if self.appState.recordingState == .starting || self.appState.recordingState == .recording {
+                        AppLog.info("Recording cancelled: selected text too long (async fallback)")
+                        self.awaitingFinalResult = false
+                        self.cancelFinalTimers()
+                        self.cancelActiveSession()
+                        self.appState.errorMessage = Self.selectionTooLongMessage
+                        self.transcriptionTrace?.event("selection_edit.blocked", metadata: [
+                            "reason": "selection_too_long",
+                            "max_chars": String(SelectedTextReader.maxSelectionCharacters)
+                        ])
+                        self.setRecordingState(.idle)
+                        self.overlayPanel.show()
+                        self.finishCurrentTrace(outcome: "blocked", metadata: ["reason": "selection_too_long"])
+                        self.resetToIdle(after: 1.5)
+                    }
+                case .text(let selectedText):
+                    self.selectionEditTarget = selectedText
+                    self.cancelIncrementalRevision()
+                    if self.appState.recordingState == .starting || self.appState.recordingState == .recording {
+                        self.appState.overlayMode = .selectionEditing
+                    }
+                    self.transcriptionTrace?.set("selection_edit.enabled", true)
+                    self.transcriptionTrace?.set("selection_edit.selected_chars", selectedText.count)
+                    let isMultiRoute = selection.requiresAICorrection
+                    let contextSnapshot = self.activeContextSnapshot
+                    Task.detached(priority: .utility) {
+                        await CorrectionPostProcessor.shared.prewarmForRecording(
+                            isMultiRoute: isMultiRoute,
+                            selectionEditTarget: selectedText,
+                            translationLanguage: "",
+                            contextSnapshot: contextSnapshot
+                        )
+                    }
+                }
+                return result
+            }
+        }
         sessionStartTask?.cancel()
         sessionStartTask = Task { [weak self, session] in
             guard let self else { return }
@@ -733,8 +829,10 @@ final class TranscriptionManager {
                    provider.supportsIncrementalRevision,
                    self.selectionEditTarget == nil,
                    !self.translationSessionActive,
-                   let turnClient = await CorrectionPostProcessor.shared.makeIncrementalTurnClient() {
-                    let promptConfig = LocalLLMPromptConfiguration.current.withContextSnapshot(contextSnapshot)
+                   let turnClient = CorrectionPostProcessor.shared.makeIncrementalTurnClient() {
+                    let promptConfig = LocalLLMPromptConfiguration.fromSettings(
+                        contextSnapshot: contextSnapshot
+                    )
                     self.incrementalRevisionCoordinator = IncrementalRevisionCoordinator(
                         turnClient: turnClient,
                         promptConfiguration: promptConfig
@@ -767,8 +865,18 @@ final class TranscriptionManager {
                     androidContext: androidContext,
                     androidVocabulary: androidVocabulary
                 )
+                let isMultiRoute = selection.requiresAICorrection
+                let selectedTarget = self.selectionEditTarget
+                let translationLanguage = self.translationSessionActive
+                    ? LocalLLMSettingsStore.translationTargetLanguage.promptName
+                    : ""
                 Task.detached(priority: .utility) {
-                    await CorrectionPostProcessor.shared.prewarmForRecording()
+                    await CorrectionPostProcessor.shared.prewarmForRecording(
+                        isMultiRoute: isMultiRoute,
+                        selectionEditTarget: selectedTarget,
+                        translationLanguage: translationLanguage,
+                        contextSnapshot: contextSnapshot
+                    )
                 }
             } catch {
                 AppLog.error("Session start failed: \(error)")
@@ -904,6 +1012,8 @@ final class TranscriptionManager {
         awaitingFinalResult = false
         isCompletingTranscription = false
         selectionEditTarget = nil
+        selectionEditTask?.cancel()
+        selectionEditTask = nil
         translationSessionActive = false
         cancelIncrementalRevision()
         appState.overlayMode = .dictation
@@ -933,20 +1043,44 @@ final class TranscriptionManager {
         if text.isEmpty || Self.isNonInputStatusMessage(text) {
             completeWithoutRecognizedText()
         } else {
-            let correctionRequest = correctionRequest(for: text)
-            transcriptionTrace?.set("correction.input_mode", correctionRequest.inputMode)
-            transcriptionTrace?.set("correction.prompt_chars", correctionRequest.promptText.count)
-            transcriptionTrace?.set("correction.fallback_chars", correctionRequest.fallbackText.count)
-            for (provider, providerText) in correctionRequest.providerTexts {
-                transcriptionTrace?.set("asr.\(provider).final_text", providerText)
-                transcriptionTrace?.set("asr.\(provider).final_chars", providerText.count)
-            }
-            let incrementalCoordinator = incrementalRevisionCoordinator
-            incrementalRevisionCoordinator = nil
+            let pendingSelectionTask = selectionEditTask
+            selectionEditTask = nil
             isCompletingTranscription = true
             completionTask?.cancel()
             completionTask = Task { @MainActor [weak self] in
                 guard let self else { return }
+                if let pendingSelectionTask {
+                    let fallbackResult = await pendingSelectionTask.value
+                    guard !Task.isCancelled, self.isCompletingTranscription else { return }
+                    if !self.translationSessionActive {
+                        if fallbackResult == .tooLong {
+                            self.isCompletingTranscription = false
+                            self.appState.errorMessage = Self.selectionTooLongMessage
+                            self.setRecordingState(.idle)
+                            self.overlayPanel.show()
+                            self.finishCurrentTrace(outcome: "blocked", metadata: ["reason": "selection_too_long"])
+                            self.resetToIdle(after: 1.5)
+                            return
+                        }
+                        if case .text(let selectedText) = fallbackResult, self.selectionEditTarget == nil {
+                            self.selectionEditTarget = selectedText
+                            self.cancelIncrementalRevision()
+                            self.transcriptionTrace?.set("selection_edit.enabled", true)
+                            self.transcriptionTrace?.set("selection_edit.selected_chars", selectedText.count)
+                        }
+                    }
+                }
+                let correctionRequest = self.correctionRequest(for: text)
+                self.transcriptionTrace?.set("correction.input_mode", correctionRequest.inputMode)
+                self.transcriptionTrace?.set("correction.prompt_chars", correctionRequest.promptText.count)
+                self.transcriptionTrace?.set("correction.fallback_chars", correctionRequest.fallbackText.count)
+                for (provider, providerText) in correctionRequest.providerTexts {
+                    self.transcriptionTrace?.set("asr.\(provider).final_text", providerText)
+                    self.transcriptionTrace?.set("asr.\(provider).final_chars", providerText.count)
+                }
+                let incrementalCoordinator = self.incrementalRevisionCoordinator
+                self.incrementalRevisionCoordinator = nil
+
                 let finalText: String
                 var correctionOutcome: String = ""
                 do {
@@ -968,9 +1102,10 @@ final class TranscriptionManager {
                     if let incrementalResult {
                         result = incrementalResult
                     } else {
-                        let promptConfig = (
-                            correctionRequest.promptConfiguration ?? LocalLLMPromptConfiguration.current
-                        ).withContextSnapshot(self.activeContextSnapshot)
+                        let promptConfig = correctionRequest.promptConfiguration
+                            ?? LocalLLMPromptConfiguration.fromSettings(
+                                contextSnapshot: self.activeContextSnapshot
+                            )
                         result = try await CorrectionPostProcessor.shared.correctedTextWithTrace(
                             for: correctionRequest.promptText,
                             requiresEnabled: true,
@@ -1026,14 +1161,6 @@ final class TranscriptionManager {
         }
     }
 
-    private func prepareSelectionEditingTarget() -> SelectedTextReadResult {
-        guard LocalLLMPostProcessor.isCorrectionEnabled,
-              LocalLLMSettingsStore.selectionEditingEnabled else {
-            return .none
-        }
-        return SelectedTextReader.currentSelection()
-    }
-
     private func correctionRequest(for recognizedText: String) -> CorrectionRequest {
         if translationSessionActive {
             return translationCorrectionRequest(recognizedText: recognizedText)
@@ -1086,7 +1213,7 @@ final class TranscriptionManager {
             fallbackText: fallback,
             inputMode: "multi",
             providerTexts: providerTexts,
-            promptConfiguration: Self.multiPromptConfiguration()
+            promptConfiguration: Self.multiPromptConfiguration(contextSnapshot: activeContextSnapshot)
         )
     }
 
@@ -1094,7 +1221,10 @@ final class TranscriptionManager {
         spokenCommand: String,
         selectedText: String
     ) -> CorrectionRequest {
-        let promptConfiguration = Self.selectionEditPromptConfiguration(selectedText: selectedText)
+        let promptConfiguration = Self.selectionEditPromptConfiguration(
+            selectedText: selectedText,
+            contextSnapshot: activeContextSnapshot
+        )
         let generationProfile = LocalLLMGenerationProfile.currentCorrection(
             for: spokenCommand + selectedText
         )
@@ -1118,7 +1248,10 @@ final class TranscriptionManager {
                     fallbackText: preferredMultiFallback(providerTexts, recognizedText: recognizedText),
                     inputMode: "translation_multi",
                     providerTexts: providerTexts,
-                    promptConfiguration: Self.translationMultiPromptConfiguration(targetLanguage: targetLanguage)
+                    promptConfiguration: Self.translationMultiPromptConfiguration(
+                        targetLanguage: targetLanguage,
+                        contextSnapshot: activeContextSnapshot
+                    )
                 )
             }
 
@@ -1128,7 +1261,10 @@ final class TranscriptionManager {
                 fallbackText: fallback,
                 inputMode: "translation_multi_single_available",
                 providerTexts: providerTexts,
-                promptConfiguration: Self.translationPromptConfiguration(targetLanguage: targetLanguage)
+                promptConfiguration: Self.translationPromptConfiguration(
+                    targetLanguage: targetLanguage,
+                    contextSnapshot: activeContextSnapshot
+                )
             )
         }
 
@@ -1137,7 +1273,10 @@ final class TranscriptionManager {
             fallbackText: recognizedText,
             inputMode: "translation",
             providerTexts: [:],
-            promptConfiguration: Self.translationPromptConfiguration(targetLanguage: targetLanguage)
+            promptConfiguration: Self.translationPromptConfiguration(
+                targetLanguage: targetLanguage,
+                contextSnapshot: activeContextSnapshot
+            )
         )
     }
 
@@ -1202,7 +1341,10 @@ final class TranscriptionManager {
         cancelIncrementalRevision()
         appState.overlayMode = .dictation
         completionTask = nil
-        appState.transcriptHistory = TranscriptHistoryStore.record(finalText)
+        appState.transcriptHistory = TranscriptHistoryStore.recordAsync(
+            finalText,
+            into: appState.transcriptHistory
+        )
         appState.lastTranscript = finalText
         transcriptionTrace?.set("corrected_text", finalText)
         transcriptionTrace?.startSpan("paste.enqueue")
@@ -1295,6 +1437,8 @@ final class TranscriptionManager {
         awaitingFinalResult = false
         cancelActiveSession()
         selectionEditTarget = nil
+        selectionEditTask?.cancel()
+        selectionEditTask = nil
         translationSessionActive = false
         holdRecordingStartedAt = nil
         appState.overlayMode = .dictation
@@ -1585,6 +1729,8 @@ final class TranscriptionManager {
 
     private func cancelActiveSession() {
         cancelIncrementalRevision()
+        selectionEditTask?.cancel()
+        selectionEditTask = nil
         sessionStartTask?.cancel()
         sessionStartTask = nil
         let session = transcriptionSession
@@ -1605,87 +1751,43 @@ final class TranscriptionManager {
         return sections.joined(separator: "\n\n") + "\n\n只输出合并后的最终正文："
     }
 
-    private static func multiPromptConfiguration() -> LocalLLMPromptConfiguration {
-        let current = LocalLLMPromptConfiguration.current
-        let systemPrompt = """
-        \(current.systemPromptTemplate)
-
-        # 多路 ASR 合并
-        - 本次输入包含多路 ASR 识别结果；请综合所有信号，合并成一个最终文本
-        - 各路内容可能有重叠、漏字、错词或标点差异；优先保留共同语义
-        - 用其他结果补足明显漏识别或错识别的片段
-        - 不要重复输出同一内容
-        - 不要输出“识别结果”“Web”“Android”“Bage Shuo”“叭哥说”“Chatterfly”等输入标签
-        """
-
-        return LocalLLMPromptConfiguration(
-            systemPromptTemplate: systemPrompt,
-            userPromptTemplate: LocalLLMSettingsStore.dynamicContextUserPromptPrefix + """
-            多路 ASR 输入：
-            {{original}}
-
-            只输出合并后的最终正文：
-            """,
-            vocabulary: current.vocabulary,
-            punctuationStyle: current.punctuationStyle,
-            removeFillerWords: current.removeFillerWords,
-            softenEmotionalLanguage: current.softenEmotionalLanguage,
-            outputStyle: current.outputStyle,
-            outputStyleStrength: current.outputStyleStrength,
-            customOutputStyleInstruction: current.customOutputStyleInstruction,
-            environmentContext: current.environmentContext,
-            activeAppBundleID: current.activeAppBundleID,
-            userIdentity: current.userIdentity,
-            selectedText: current.selectedText,
-            translationLanguage: current.translationLanguage,
-            recentDictationContext: current.recentDictationContext
+    private static func multiPromptConfiguration(
+        contextSnapshot: DictationContextSnapshot
+    ) -> LocalLLMPromptConfiguration {
+        LocalLLMPromptConfiguration.fromSettings(
+            contextSnapshot: contextSnapshot,
+            isMultiRoute: true
         )
     }
 
-    private static func selectionEditPromptConfiguration(selectedText: String) -> LocalLLMPromptConfiguration {
-        let current = LocalLLMPromptConfiguration.current
-        return LocalLLMPromptConfiguration(
-            systemPromptTemplate: current.systemPromptTemplate,
-            userPromptTemplate: current.userPromptTemplate,
-            vocabulary: current.vocabulary,
-            punctuationStyle: current.punctuationStyle,
-            removeFillerWords: current.removeFillerWords,
-            softenEmotionalLanguage: current.softenEmotionalLanguage,
-            outputStyle: current.outputStyle,
-            outputStyleStrength: current.outputStyleStrength,
-            customOutputStyleInstruction: current.customOutputStyleInstruction,
-            environmentContext: current.environmentContext,
-            activeAppBundleID: current.activeAppBundleID,
-            userIdentity: current.userIdentity,
-            selectedText: selectedText,
-            translationLanguage: "",
-            recentDictationContext: current.recentDictationContext
+    private static func selectionEditPromptConfiguration(
+        selectedText: String,
+        contextSnapshot: DictationContextSnapshot
+    ) -> LocalLLMPromptConfiguration {
+        LocalLLMPromptConfiguration.fromSettings(
+            contextSnapshot: contextSnapshot,
+            selectedText: selectedText
         )
     }
 
-    private static func translationPromptConfiguration(targetLanguage: String) -> LocalLLMPromptConfiguration {
-        let current = LocalLLMPromptConfiguration.current
-        return LocalLLMPromptConfiguration(
-            systemPromptTemplate: current.systemPromptTemplate,
-            userPromptTemplate: current.userPromptTemplate,
-            vocabulary: current.vocabulary,
-            punctuationStyle: current.punctuationStyle,
-            removeFillerWords: current.removeFillerWords,
-            softenEmotionalLanguage: current.softenEmotionalLanguage,
-            outputStyle: current.outputStyle,
-            outputStyleStrength: current.outputStyleStrength,
-            customOutputStyleInstruction: current.customOutputStyleInstruction,
-            environmentContext: current.environmentContext,
-            activeAppBundleID: current.activeAppBundleID,
-            userIdentity: current.userIdentity,
-            selectedText: "",
-            translationLanguage: targetLanguage,
-            recentDictationContext: current.recentDictationContext
+    private static func translationPromptConfiguration(
+        targetLanguage: String,
+        contextSnapshot: DictationContextSnapshot
+    ) -> LocalLLMPromptConfiguration {
+        LocalLLMPromptConfiguration.fromSettings(
+            contextSnapshot: contextSnapshot,
+            translationLanguage: targetLanguage
         )
     }
 
-    private static func translationMultiPromptConfiguration(targetLanguage: String) -> LocalLLMPromptConfiguration {
-        let current = translationPromptConfiguration(targetLanguage: targetLanguage)
+    private static func translationMultiPromptConfiguration(
+        targetLanguage: String,
+        contextSnapshot: DictationContextSnapshot
+    ) -> LocalLLMPromptConfiguration {
+        let current = translationPromptConfiguration(
+            targetLanguage: targetLanguage,
+            contextSnapshot: contextSnapshot
+        )
         let systemPrompt = """
         \(current.systemPromptTemplate)
 
