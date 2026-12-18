@@ -85,7 +85,14 @@ final class TranscriptionManager {
     private let hotkeyManager: HotkeyManager
 
     private var usingCachedParams = false
-    private var awaitingFinalResult = false
+    private var awaitingFinalResult = false {
+        didSet {
+            if !awaitingFinalResult {
+                receivedPostStopWebResult = false
+            }
+        }
+    }
+    private var receivedPostStopWebResult = false
     private var isHandlingConnectionError = false
     private var isCompletingTranscription = false
 
@@ -115,10 +122,12 @@ final class TranscriptionManager {
     private var incrementalRevisionCoordinator: IncrementalRevisionCoordinator?
     private static let maxASRResultSummarySamples = 12
     private let minimumHoldRecordingDuration: TimeInterval = 0.45
-    // After the user stops, wait this long with no new results before submitting.
-    // Doubao Web streams final tail updates ~150ms apart; 350ms leaves jitter margin
-    // without stalling completion for 1.5s when the server omits an explicit finish event.
-    private let finalQuietInterval: TimeInterval = 0.35
+    // Before any post-stop result arrives, keep a 1.5s safety window so network
+    // jitter (~300ms+ before the final tail packet) never drops the last words.
+    static let initialStopQuietInterval: TimeInterval = 1.5
+    // Once Doubao Web starts streaming post-stop results (typically ~150ms apart),
+    // accept the transcript after 0.35s of quiet instead of stalling for 1.5s.
+    static let postResultQuietInterval: TimeInterval = 0.35
     // Absolute cap on how long we keep spinning after stop, in case finish never arrives.
     private let finalHardTimeout: TimeInterval = 12
     // Avoid leaving the overlay in the loading state if audio/ASR startup hangs.
@@ -350,6 +359,9 @@ final class TranscriptionManager {
         // tail of the audio. Each new result means it is still producing output,
         // so push the quiet-completion deadline out instead of submitting early.
         if awaitingFinalResult {
+            if result.provider == "web" {
+                receivedPostStopWebResult = true
+            }
             scheduleQuietCompletion()
         }
     }
@@ -773,6 +785,7 @@ final class TranscriptionManager {
         transcriptionTrace?.finishSpan("recording.user_audio", metadata: ["current_text_chars": String(appState.transcript.count)])
         setRecordingState(.stopping)
         awaitingFinalResult = true
+        receivedPostStopWebResult = false
         AppLog.info("Stop capture now; finishing audio stream")
         transcriptionTrace?.event("asr.finish_requested")
         let session = transcriptionSession
@@ -788,31 +801,49 @@ final class TranscriptionManager {
     private func scheduleQuietCompletion() {
         quietCompletionWork?.cancel()
         quietCompletionWork = nil
-        guard !isWaitingForAndroidFinalization,
-              !isWaitingForChatterflyFinalization else { return }
+        guard let interval = Self.quietCompletionInterval(
+            awaitingFinalResult: awaitingFinalResult,
+            activeProviders: activeASRProviders,
+            finishedProviders: finishedASRProviders,
+            failedProviders: failedASRProviders,
+            receivedPostStopWebResult: receivedPostStopWebResult
+        ) else { return }
 
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.awaitingFinalResult, self.appState.recordingState == .stopping else { return }
-            AppLog.info("Final quiet timeout; completing chars=\(self.appState.transcript.count)")
-            self.transcriptionTrace?.finishSpan("asr.final_wait", metadata: ["completion_trigger": "quiet_timeout"])
+            AppLog.info("Final quiet timeout; completing interval=\(interval) chars=\(self.appState.transcript.count)")
+            self.transcriptionTrace?.finishSpan("asr.final_wait", metadata: [
+                "completion_trigger": "quiet_timeout",
+                "quiet_interval_ms": String(Int((interval * 1000).rounded()))
+            ])
             self.completeTranscription(trigger: "quiet_timeout")
         }
         quietCompletionWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + finalQuietInterval, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
-    private var isWaitingForAndroidFinalization: Bool {
-        awaitingFinalResult
-            && activeASRProviders.contains("android")
-            && !finishedASRProviders.contains("android")
-            && !failedASRProviders.contains("android")
-    }
-
-    private var isWaitingForChatterflyFinalization: Bool {
-        awaitingFinalResult
-            && activeASRProviders.contains("chatterfly")
-            && !finishedASRProviders.contains("chatterfly")
-            && !failedASRProviders.contains("chatterfly")
+    static func quietCompletionInterval(
+        awaitingFinalResult: Bool,
+        activeProviders: Set<String>,
+        finishedProviders: Set<String>,
+        failedProviders: Set<String>,
+        receivedPostStopWebResult: Bool
+    ) -> TimeInterval? {
+        guard awaitingFinalResult else { return nil }
+        let pendingProviders = activeProviders
+            .subtracting(finishedProviders)
+            .subtracting(failedProviders)
+        guard !pendingProviders.isEmpty else { return nil }
+        if pendingProviders.contains("android") || pendingProviders.contains("chatterfly") {
+            return nil
+        }
+        if pendingProviders.contains("bageshuo") {
+            return initialStopQuietInterval
+        }
+        if pendingProviders == ["web"] {
+            return receivedPostStopWebResult ? postResultQuietInterval : initialStopQuietInterval
+        }
+        return initialStopQuietInterval
     }
 
     private func scheduleHardCompletion() {
@@ -1420,14 +1451,17 @@ final class TranscriptionManager {
         if appState.recordingState == .starting {
             tryTransitionToRecording(trigger: "asr_provider_failed")
         } else if awaitingFinalResult,
-                  appState.recordingState == .stopping,
-                  activeASRProviders.isSubset(of: finishedASRProviders) {
-            transcriptionTrace?.finishSpan("asr.final_wait", metadata: [
-                "completion_trigger": "provider_failed_remaining_finished",
-                "finished_providers": finishedASRProviders.sorted().joined(separator: ","),
-                "failed_providers": failedASRProviders.sorted().joined(separator: ",")
-            ])
-            completeTranscription(trigger: "provider_failed_remaining_finished")
+                  appState.recordingState == .stopping {
+            if activeASRProviders.isSubset(of: finishedASRProviders) {
+                transcriptionTrace?.finishSpan("asr.final_wait", metadata: [
+                    "completion_trigger": "provider_failed_remaining_finished",
+                    "finished_providers": finishedASRProviders.sorted().joined(separator: ","),
+                    "failed_providers": failedASRProviders.sorted().joined(separator: ",")
+                ])
+                completeTranscription(trigger: "provider_failed_remaining_finished")
+            } else {
+                scheduleQuietCompletion()
+            }
         }
         return true
     }
