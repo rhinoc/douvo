@@ -287,6 +287,66 @@ actor BageshuoHotWordsClient {
 enum BageshuoVocabularyStore {
     private static let wordsKey = "bageshuo.vocabulary.words"
     private static let lastSyncedAtKey = "bageshuo.vocabulary.lastSyncedAt"
+    private static let effectiveVocabularyCache = EffectiveVocabularyCache()
+
+    private final class EffectiveVocabularyCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasCachedValue = false
+        private var cachedManualVocabulary = ""
+        private var cachedLastSyncedAt: Date?
+        private var cachedGeneration: UInt64 = 0
+        private var cachedValue = ""
+        private var currentGeneration: UInt64 = 0
+        private var recomputeCount = 0
+
+        func invalidate() {
+            lock.lock()
+            currentGeneration &+= 1
+            hasCachedValue = false
+            cachedManualVocabulary = ""
+            cachedLastSyncedAt = nil
+            cachedValue = ""
+            lock.unlock()
+        }
+
+        func resolve(
+            manualVocabulary: String,
+            lastSyncedAt: Date?,
+            compute: () -> String
+        ) -> String {
+            lock.lock()
+            if hasCachedValue,
+               cachedManualVocabulary == manualVocabulary,
+               cachedLastSyncedAt == lastSyncedAt,
+               cachedGeneration == currentGeneration {
+                let value = cachedValue
+                lock.unlock()
+                return value
+            }
+            let generationSnapshot = currentGeneration
+            lock.unlock()
+
+            let computed = compute()
+
+            lock.lock()
+            if currentGeneration == generationSnapshot {
+                hasCachedValue = true
+                cachedManualVocabulary = manualVocabulary
+                cachedLastSyncedAt = lastSyncedAt
+                cachedGeneration = generationSnapshot
+                cachedValue = computed
+                recomputeCount += 1
+            }
+            lock.unlock()
+            return computed
+        }
+
+        var debugRecomputeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return recomputeCount
+        }
+    }
 
     static var importedWords: [String] {
         UserDefaults.standard.stringArray(forKey: wordsKey) ?? []
@@ -304,11 +364,30 @@ enum BageshuoVocabularyStore {
         let normalized = DoubaoAndroidPersonalLexicon.words(from: words.joined(separator: "\n"))
         UserDefaults.standard.set(normalized, forKey: wordsKey)
         UserDefaults.standard.set(Date(), forKey: lastSyncedAtKey)
+        effectiveVocabularyCache.invalidate()
     }
 
     static func clear() {
         UserDefaults.standard.removeObject(forKey: wordsKey)
         UserDefaults.standard.removeObject(forKey: lastSyncedAtKey)
+        effectiveVocabularyCache.invalidate()
+    }
+
+    static func invalidateEffectiveVocabularyCache() {
+        effectiveVocabularyCache.invalidate()
+    }
+
+    static var debugEffectiveVocabularyRecomputeCount: Int {
+        effectiveVocabularyCache.debugRecomputeCount
+    }
+
+    static func cachedEffectiveVocabulary(manualVocabulary: String) -> String {
+        effectiveVocabularyCache.resolve(
+            manualVocabulary: manualVocabulary,
+            lastSyncedAt: lastSyncedAt
+        ) {
+            mergedVocabulary(manualVocabulary: manualVocabulary, importedWords: importedWords)
+        }
     }
 
     static func mergedVocabulary(manualVocabulary: String) -> String {
@@ -405,6 +484,6 @@ actor BageshuoVocabularySynchronizer {
 
 extension LocalLLMSettingsStore {
     static var effectiveVocabulary: String {
-        BageshuoVocabularyStore.mergedVocabulary(manualVocabulary: vocabulary)
+        BageshuoVocabularyStore.cachedEffectiveVocabulary(manualVocabulary: vocabulary)
     }
 }

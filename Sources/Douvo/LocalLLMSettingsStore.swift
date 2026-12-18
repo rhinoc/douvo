@@ -301,16 +301,16 @@ enum LocalLLMSettingsStore {
     """
 
     static let dynamicContextUserPromptPrefix =
-        "{{#if vocabularies}}# 可能的 ASR 误识别映射\n"
-        + "- 若左侧片段出现在原文且上下文无冲突，替换为右侧词条；只处理列出的左侧片段，不联想其它词条\n\n"
-        + "{{vocabularies}}\n\n{{/if}}"
-        + "{{#if environment_context}}# 当前环境\n"
+        "{{#if environment_context}}# 当前环境\n"
         + "- 只用于消歧、术语判断、日期时间理解和输出场景判断\n\n"
         + "{{environment_context}}\n\n{{/if}}"
         + "{{#if recent_dictation_context}}# 最近口述上下文\n"
         + "- 以下是你最近处理过的口述内容，仅用于理解指代、术语和上下文\n"
         + "- 不要复述、合并或引用这些历史内容到当前输出中\n\n"
         + "{{recent_dictation_context}}\n\n{{/if}}"
+        + "{{#if vocabularies}}# 可能的 ASR 误识别映射\n"
+        + "- 若左侧片段出现在原文且上下文无冲突，替换为右侧词条；只处理列出的左侧片段，不联想其它词条\n\n"
+        + "{{vocabularies}}\n\n{{/if}}"
 
     static let defaultUserPromptTemplate = dynamicContextUserPromptPrefix + """
     {{#if selected_text}}
@@ -383,6 +383,7 @@ enum LocalLLMSettingsStore {
         }
         set {
             defaults.set(newValue, forKey: Key.vocabulary)
+            BageshuoVocabularyStore.invalidateEffectiveVocabularyCache()
         }
     }
 
@@ -569,14 +570,108 @@ enum LocalLLMSettingsStore {
         selectedModel.isDownloaded
     }
 
-    static var customModels: [LocalLLMModel] {
-        customModelRecords.map { record in
-            LocalLLMModel.localDirectory(
-                id: record.id,
-                displayName: record.displayName,
-                path: record.path
-            )
+    private static let customModelsCache = CustomModelsCache()
+
+    private final class CustomModelsCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasCachedValue = false
+        private var cachedData: Data?
+        private var cachedRecords: [CustomLocalLLMModelRecord] = []
+        private var cachedModels: [LocalLLMModel] = []
+        private var decodeCount = 0
+
+        func records(from data: Data?) -> [CustomLocalLLMModelRecord] {
+            lock.lock()
+            if hasCachedValue, cachedData == data {
+                let result = cachedRecords
+                lock.unlock()
+                return result
+            }
+            lock.unlock()
+
+            let decoded: [CustomLocalLLMModelRecord]
+            if let data,
+               let parsed = try? JSONDecoder().decode([CustomLocalLLMModelRecord].self, from: data) {
+                decoded = parsed
+            } else {
+                decoded = []
+            }
+            let models = decoded.map { record in
+                LocalLLMModel.localDirectory(
+                    id: record.id,
+                    displayName: record.displayName,
+                    path: record.path
+                )
+            }
+
+            lock.lock()
+            hasCachedValue = true
+            cachedData = data
+            cachedRecords = decoded
+            cachedModels = models
+            decodeCount += 1
+            lock.unlock()
+            return decoded
         }
+
+        func models(from data: Data?) -> [LocalLLMModel] {
+            lock.lock()
+            if hasCachedValue, cachedData == data {
+                let result = cachedModels
+                lock.unlock()
+                return result
+            }
+            lock.unlock()
+
+            _ = records(from: data)
+
+            lock.lock()
+            defer { lock.unlock() }
+            return cachedModels
+        }
+
+        func update(records: [CustomLocalLLMModelRecord], data: Data?) {
+            let models = records.map { record in
+                LocalLLMModel.localDirectory(
+                    id: record.id,
+                    displayName: record.displayName,
+                    path: record.path
+                )
+            }
+            lock.lock()
+            hasCachedValue = true
+            cachedData = data
+            cachedRecords = records
+            cachedModels = models
+            lock.unlock()
+        }
+
+        func invalidate() {
+            lock.lock()
+            hasCachedValue = false
+            cachedData = nil
+            cachedRecords = []
+            cachedModels = []
+            lock.unlock()
+        }
+
+        var debugDecodeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return decodeCount
+        }
+    }
+
+    static var debugCustomModelsDecodeCount: Int {
+        customModelsCache.debugDecodeCount
+    }
+
+    static func invalidateCustomModelsCache() {
+        customModelsCache.invalidate()
+    }
+
+    static var customModels: [LocalLLMModel] {
+        customModelsCache.models(from: defaults.data(forKey: Key.customModels))
     }
 
     @discardableResult
@@ -636,19 +731,16 @@ enum LocalLLMSettingsStore {
 
     private static var customModelRecords: [CustomLocalLLMModelRecord] {
         get {
-            guard let data = defaults.data(forKey: Key.customModels),
-                  let records = try? JSONDecoder().decode([CustomLocalLLMModelRecord].self, from: data)
-            else {
-                return []
-            }
-            return records
+            customModelsCache.records(from: defaults.data(forKey: Key.customModels))
         }
         set {
             guard let data = try? JSONEncoder().encode(newValue) else {
                 defaults.removeObject(forKey: Key.customModels)
+                customModelsCache.update(records: [], data: nil)
                 return
             }
             defaults.set(data, forKey: Key.customModels)
+            customModelsCache.update(records: newValue, data: data)
         }
     }
 }
