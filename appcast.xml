@@ -7,6 +7,26 @@
     <language>en</language>
 
     <item>
+      <title>Version 0.1.42</title>
+      <sparkle:version>0.1.42</sparkle:version>
+      <pubDate>Fri, 18 Dec 2026 07:47:10 +0000</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="markdown">
+## Added
+
+- Upgrade overlay waveform visuals with a new 3D Particle Helix style, redesigned Siri 27 multi-band ribbons and metaball thinking orb, sunny watercolor GPT orb, adaptive room noise floor conditioning, and refined Bars and Dots styles.
+
+## Changed
+
+- Dramatically reduce dictation latency, CPU, and GPU usage across audio capture, ASR networking, vocabulary matching, local MLX and remote LLM post-processing, Metal rendering, settings UI, and clipboard/Accessibility paste.
+      </description>
+      <enclosure
+        url="https://github.com/rhinoc/douvo/releases/download/v0.1.42/douvo-0.1.42-macos.dmg"
+        sparkle:edSignature="HNyQ6UDGApqV8dw7R8AAgSTz/J54+12lLhFlle4Sr/YdZt3N1quFQeo/85wNoDx8NAe860R/lqIfQwv6dDTXDg==" length="19109642"
+        type="application/octet-stream"/>
+    </item>
+
+    <item>
       <title>Version 0.1.41</title>
       <sparkle:version>0.1.41</sparkle:version>
       <pubDate>Fri, 18 Dec 2026 04:46:00 +0000</pubDate>
