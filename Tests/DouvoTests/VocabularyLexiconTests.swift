@@ -258,4 +258,48 @@ final class VocabularyLexiconTests: XCTestCase {
         XCTAssertFalse(bundle.instructions.contains("用户词库完整列表"))
         XCTAssertTrue(bundle.userPrompt.contains("Qwen3-ASR"))
     }
+
+    func testCompiledVocabularyIndexCachesFeaturesAcrossLookupsAndInvalidatesOnChange() {
+        VocabularyLexicon.resetCompiledIndexCacheForTesting()
+        defer { VocabularyLexicon.resetCompiledIndexCacheForTesting() }
+
+        var lines = (1...2000).map { "term\($0)" }
+        lines.append(contentsOf: ["繁齐", "Qwen3-ASR", "Douvo", "pray => pre"])
+        let vocabV1 = lines.joined(separator: "\n")
+
+        _ = VocabularyLexicon.rankedASRHotwords(from: vocabV1, limit: 80)
+        XCTAssertEqual(VocabularyLexicon.compiledIndexBuildCountForTesting, 1)
+
+        let recalled = VocabularyLexicon.retrieveColdTailHotwords(
+            from: "凡奇，我们用Dalvo测试Qwen三ASR，一起pray。",
+            vocabulary: vocabV1,
+            alreadySentHotwords: [],
+            limit: 12
+        )
+        XCTAssertTrue(recalled.contains("繁齐"))
+        XCTAssertTrue(recalled.contains("Qwen3-ASR"))
+        XCTAssertTrue(recalled.contains("Douvo"))
+        XCTAssertTrue(recalled.contains("pre"))
+
+        let aliasApplied = VocabularyLexicon.applyExplicitAliases(to: "一起 pray", vocabulary: vocabV1)
+        XCTAssertEqual(aliasApplied.text, "一起 pre")
+
+        let matched = VocabularyLexicon.matchedTargetWords(in: "欢迎使用 Douvo 和 繁齐", vocabulary: vocabV1)
+        XCTAssertTrue(matched.contains("Douvo"))
+        XCTAssertTrue(matched.contains("繁齐"))
+
+        // All four operations against the same vocabulary must reuse the single compiled index.
+        XCTAssertEqual(VocabularyLexicon.compiledIndexBuildCountForTesting, 1)
+
+        // Updating the vocabulary string must build a fresh index.
+        let vocabV2 = vocabV1 + "\n新术语"
+        let recalledV2 = VocabularyLexicon.retrieveColdTailHotwords(
+            from: "心树语测试",
+            vocabulary: vocabV2,
+            alreadySentHotwords: [],
+            limit: 12
+        )
+        XCTAssertEqual(VocabularyLexicon.compiledIndexBuildCountForTesting, 2)
+        XCTAssertTrue(recalledV2.contains("新术语"))
+    }
 }

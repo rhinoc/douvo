@@ -216,12 +216,279 @@ enum VocabularyLexicon {
         return VocabularyLexiconEntry(target: right, aliases: aliases, appScope: appScope)
     }
 
+    // MARK: - Compiled Vocabulary Index Cache
+
+    struct CompiledEntry {
+        let index: Int
+        let entry: VocabularyLexiconEntry
+        let targetLower: String
+        let normalizedScope: String?
+        let isPureASCII: Bool
+        let aliasRegexes: [NSRegularExpression]
+        let cjkLength: Int?
+        let cjkPinyin: String?
+        let mixedAlphanumericKey: String?
+        let mixedDigitPrefix: String?
+        let mixedDigitSuffix: String?
+        let cleanLatin: String?
+        let latinSkeleton: String?
+        let latinInitialGroup: Character?
+    }
+
+    struct CompiledAliasRule {
+        let rule: VocabularyAliasRule
+        let normalizedScope: String?
+        let dedupeKey: String
+        let regex: NSRegularExpression
+    }
+
+    final class CompiledVocabularyIndex: @unchecked Sendable {
+        let entries: [VocabularyLexiconEntry]
+        let compiledEntries: [CompiledEntry]
+        let aliasEntryIndices: [Int]
+        let cjkExactByPinyin: [String: [Int]]
+        let cjkByLength: [Int: [Int]]
+        let mixedAlphanumericIndices: [Int]
+        let latinByInitialGroup: [Character: [Int]]
+        let compiledAliasRules: [CompiledAliasRule]
+        private let regexLock = NSLock()
+        private var wordBoundaryRegexCache: [String: NSRegularExpression] = [:]
+
+        func wordBoundaryRegex(for compiled: CompiledEntry) -> NSRegularExpression? {
+            guard compiled.isPureASCII else { return nil }
+            let key = compiled.targetLower
+            if let cached = regexLock.withLock({ wordBoundaryRegexCache[key] }) {
+                return cached
+            }
+            guard let regex = VocabularyLexicon.makeAliasRegex(for: compiled.entry.target) else {
+                return nil
+            }
+            regexLock.withLock {
+                wordBoundaryRegexCache[key] = regex
+            }
+            return regex
+        }
+
+        init(rawValue: String) {
+            let parsed = VocabularyLexicon.parseEntries(from: rawValue)
+            self.entries = parsed
+
+            var compiled: [CompiledEntry] = []
+            compiled.reserveCapacity(parsed.count)
+
+            var aliasEntryIndices: [Int] = []
+            var cjkExactByPinyin: [String: [Int]] = [:]
+            var cjkByLength: [Int: [Int]] = [:]
+            var mixedAlphanumericIndices: [Int] = []
+            var latinByInitialGroup: [Character: [Int]] = [:]
+            var aliasRules: [CompiledAliasRule] = []
+
+            for (idx, entry) in parsed.enumerated() {
+                let target = entry.target
+                let targetLower = target.lowercased()
+                let normalizedScope = VocabularyLexicon.normalizeScope(entry.appScope)
+                let isPureASCII = target.unicodeScalars.allSatisfy { $0.isASCII }
+
+                var aliasRegexes: [NSRegularExpression] = []
+                if !entry.aliases.isEmpty {
+                    aliasRegexes.reserveCapacity(entry.aliases.count)
+                    for alias in entry.aliases {
+                        if let regex = VocabularyLexicon.makeAliasRegex(for: alias) {
+                            aliasRegexes.append(regex)
+                            let rule = VocabularyAliasRule(alias: alias, target: target, appScope: entry.appScope)
+                            let dedupeKey = "\(alias.lowercased())\u{1F}\(targetLower)"
+                            aliasRules.append(
+                                CompiledAliasRule(
+                                    rule: rule,
+                                    normalizedScope: normalizedScope,
+                                    dedupeKey: dedupeKey,
+                                    regex: regex
+                                )
+                            )
+                        }
+                    }
+                    if !aliasRegexes.isEmpty {
+                        aliasEntryIndices.append(idx)
+                    }
+                }
+
+                // Precompute CJK normalized pinyin features (2-4 pure CJK chars).
+                let cjkCount = target.unicodeScalars.filter(VocabularyLexicon.isCJKScalar).count
+                var cjkLength: Int? = nil
+                var cjkPinyin: String? = nil
+                if cjkCount >= 2, cjkCount <= 4, cjkCount == target.count {
+                    let py = VocabularyLexicon.normalizedMandarinPinyin(for: target)
+                    if !py.isEmpty {
+                        cjkLength = cjkCount
+                        cjkPinyin = py
+                        cjkExactByPinyin[py, default: []].append(idx)
+                        cjkByLength[cjkCount, default: []].append(idx)
+                    }
+                }
+
+                // Precompute mixed Latin + digit/punctuation features (e.g. "Qwen3-ASR").
+                let hasASCII = target.unicodeScalars.contains { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
+                let hasDigitOrPunct = target.unicodeScalars.contains {
+                    CharacterSet.decimalDigits.contains($0) || $0 == "-" || $0 == "_"
+                }
+                var mixedKey: String? = nil
+                var mixedPrefix: String? = nil
+                var mixedSuffix: String? = nil
+                if hasASCII && hasDigitOrPunct {
+                    let normalized = VocabularyLexicon.normalizeMixedCJKDigitLatin(target)
+                    if normalized.count >= 4 {
+                        mixedKey = normalized
+                        if let digitIdx = normalized.firstIndex(where: \.isNumber) {
+                            let suffix = String(normalized[digitIdx...])
+                            if suffix.count >= 3 {
+                                mixedSuffix = suffix
+                            }
+                            let prefix = String(normalized[..<digitIdx])
+                            if prefix.count >= 3 {
+                                mixedPrefix = prefix
+                            }
+                        }
+                        mixedAlphanumericIndices.append(idx)
+                    }
+                }
+
+                // Precompute pure ASCII Latin phonetic/skeleton features.
+                var cleanLatin: String? = nil
+                var latinSkeleton: String? = nil
+                var latinInitialGroup: Character? = nil
+                if target.unicodeScalars.allSatisfy({
+                    $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_")
+                }) {
+                    let clean = targetLower.filter { $0.isLetter || $0.isNumber }
+                    if clean.count >= 2, let first = clean.first {
+                        let initialGroup = VocabularyLexicon.phoneticInitialGroup(first)
+                        cleanLatin = clean
+                        latinSkeleton = VocabularyLexicon.consonantSkeleton(clean)
+                        latinInitialGroup = initialGroup
+                        latinByInitialGroup[initialGroup, default: []].append(idx)
+                    }
+                }
+
+                compiled.append(
+                    CompiledEntry(
+                        index: idx,
+                        entry: entry,
+                        targetLower: targetLower,
+                        normalizedScope: normalizedScope,
+                        isPureASCII: isPureASCII,
+                        aliasRegexes: aliasRegexes,
+                        cjkLength: cjkLength,
+                        cjkPinyin: cjkPinyin,
+                        mixedAlphanumericKey: mixedKey,
+                        mixedDigitPrefix: mixedPrefix,
+                        mixedDigitSuffix: mixedSuffix,
+                        cleanLatin: cleanLatin,
+                        latinSkeleton: latinSkeleton,
+                        latinInitialGroup: latinInitialGroup
+                    )
+                )
+            }
+
+            aliasRules.sort { lhs, rhs in
+                let lhsScoped = lhs.rule.appScope != nil
+                let rhsScoped = rhs.rule.appScope != nil
+                if lhsScoped != rhsScoped {
+                    return lhsScoped && !rhsScoped
+                }
+                if lhs.rule.alias.count != rhs.rule.alias.count {
+                    return lhs.rule.alias.count > rhs.rule.alias.count
+                }
+                return lhs.rule.alias < rhs.rule.alias
+            }
+
+            self.compiledEntries = compiled
+            self.aliasEntryIndices = aliasEntryIndices
+            self.cjkExactByPinyin = cjkExactByPinyin
+            self.cjkByLength = cjkByLength
+            self.mixedAlphanumericIndices = mixedAlphanumericIndices
+            self.latinByInitialGroup = latinByInitialGroup
+            self.compiledAliasRules = aliasRules
+        }
+    }
+
+    private final class CompiledVocabularyCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxEntries = 16
+        private var storage: [String: CompiledVocabularyIndex] = [:]
+        private var lruKeys: [String] = []
+        private var _buildCount = 0
+
+        var buildCount: Int {
+            lock.withLock { _buildCount }
+        }
+
+        func index(for rawValue: String) -> CompiledVocabularyIndex {
+            if let existing: CompiledVocabularyIndex = lock.withLock({
+                guard let hit = storage[rawValue] else { return nil }
+                if let pos = lruKeys.firstIndex(of: rawValue) {
+                    lruKeys.remove(at: pos)
+                    lruKeys.append(rawValue)
+                }
+                return hit
+            }) {
+                return existing
+            }
+
+            let built = CompiledVocabularyIndex(rawValue: rawValue)
+            return lock.withLock {
+                if let existing = storage[rawValue] {
+                    return existing
+                }
+                _buildCount += 1
+                storage[rawValue] = built
+                lruKeys.append(rawValue)
+                while lruKeys.count > maxEntries {
+                    let evicted = lruKeys.removeFirst()
+                    storage.removeValue(forKey: evicted)
+                }
+                return built
+            }
+        }
+
+        func reset() {
+            lock.withLock {
+                storage.removeAll()
+                lruKeys.removeAll()
+                _buildCount = 0
+            }
+        }
+    }
+
+    private static let compiledCache = CompiledVocabularyCache()
+
+    static func compiledIndex(for rawValue: String) -> CompiledVocabularyIndex {
+        compiledCache.index(for: rawValue)
+    }
+
+    static var compiledIndexBuildCountForTesting: Int {
+        compiledCache.buildCount
+    }
+
+    static func resetCompiledIndexCacheForTesting() {
+        compiledCache.reset()
+    }
+
+    private static func normalizeScope(_ scope: String?) -> String? {
+        guard let scope else { return nil }
+        let trimmed = scope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func scopeMatchesNormalized(_ normalizedScope: String?, normalizedBundle: String) -> Bool {
+        guard let normalizedScope else { return true }
+        guard !normalizedBundle.isEmpty else { return false }
+        return normalizedBundle == normalizedScope || normalizedBundle.contains(normalizedScope)
+    }
+
     static func scopeMatches(_ scope: String?, activeAppBundleID: String) -> Bool {
-        guard let scope, !scope.isEmpty else { return true }
-        let bundle = activeAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !bundle.isEmpty else { return false }
-        let normalizedScope = scope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return bundle == normalizedScope || bundle.contains(normalizedScope)
+        let normalizedScope = normalizeScope(scope)
+        let normalizedBundle = activeAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return scopeMatchesNormalized(normalizedScope, normalizedBundle: normalizedBundle)
     }
 
     /// Returns unique target terms only (NEVER mishearing aliases), ranked for ASR hotword biasing:
@@ -239,11 +506,13 @@ enum VocabularyLexicon {
         newTermWindowSeconds: TimeInterval = 7 * 86_400,
         newTermReservedSlots: Int = 15
     ) -> [String] {
-        let entries = parseEntries(from: rawValue)
-        guard !entries.isEmpty else { return [] }
+        let index = compiledIndex(for: rawValue)
+        guard !index.compiledEntries.isEmpty else { return [] }
 
         let resolvedStats = usageStats ?? VocabularyUsageStore.shared.snapshot()
         let lowerContext = contextText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedBundle = activeAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let contextNSRange = NSRange(contextText.startIndex..<contextText.endIndex, in: contextText)
 
         struct Candidate {
             let target: String
@@ -256,41 +525,40 @@ enum VocabularyLexicon {
             let firstIndex: Int
         }
 
-        func termMatchesContext(_ target: String) -> Bool {
+        func termMatchesContext(_ compiled: CompiledEntry) -> Bool {
             guard !lowerContext.isEmpty else { return false }
-            let lowerTarget = target.lowercased()
+            let lowerTarget = compiled.targetLower
             guard !lowerTarget.isEmpty else { return false }
-            if target.unicodeScalars.allSatisfy({ $0.isASCII }) {
+            if compiled.isPureASCII {
                 guard lowerTarget.count >= 2, lowerContext.contains(lowerTarget) else { return false }
                 if lowerTarget.count >= 4 {
                     return true
                 }
                 // Short ASCII terms (2-3 chars like "pre", "PR", "MLX"): require word boundary.
-                guard let regex = makeAliasRegex(for: target) else { return false }
-                let range = NSRange(contextText.startIndex..<contextText.endIndex, in: contextText)
-                return regex.firstMatch(in: contextText, options: [], range: range) != nil
+                guard let regex = index.wordBoundaryRegex(for: compiled) else { return false }
+                return regex.firstMatch(in: contextText, options: [], range: contextNSRange) != nil
             }
             return lowerContext.contains(lowerTarget)
         }
 
         var byKey: [String: Candidate] = [:]
-        for (idx, entry) in entries.enumerated() {
-            guard scopeMatches(entry.appScope, activeAppBundleID: activeAppBundleID) else {
+        for compiled in index.compiledEntries {
+            guard scopeMatchesNormalized(compiled.normalizedScope, normalizedBundle: normalizedBundle) else {
                 continue
             }
-            let key = entry.target.lowercased()
-            let isScoped = entry.appScope != nil
+            let key = compiled.targetLower
+            let isScoped = compiled.normalizedScope != nil
             let stat = resolvedStats[key]
             let hitCount = stat?.hitCount ?? 0
             let lastUsedAt = stat?.lastUsedAt ?? 0
             let firstSeenAt = stat?.firstSeenAt ?? 0
             let isNew = hitCount == 0 && firstSeenAt > 0 && (now - firstSeenAt) <= newTermWindowSeconds
-            let inContext = termMatchesContext(entry.target)
+            let inContext = termMatchesContext(compiled)
 
             if let existing = byKey[key] {
                 if (isScoped && !existing.isAppScopedMatch) || (inContext && !existing.matchesContext) {
                     byKey[key] = Candidate(
-                        target: entry.target,
+                        target: compiled.entry.target,
                         matchesContext: existing.matchesContext || inContext,
                         isAppScopedMatch: existing.isAppScopedMatch || isScoped,
                         isNewWarmup: existing.isNewWarmup || isNew,
@@ -302,14 +570,14 @@ enum VocabularyLexicon {
                 }
             } else {
                 byKey[key] = Candidate(
-                    target: entry.target,
+                    target: compiled.entry.target,
                     matchesContext: inContext,
                     isAppScopedMatch: isScoped,
                     isNewWarmup: isNew,
                     hitCount: hitCount,
                     lastUsedAt: lastUsedAt,
                     firstSeenAt: firstSeenAt,
-                    firstIndex: idx
+                    firstIndex: compiled.index
                 )
             }
         }
@@ -411,8 +679,9 @@ enum VocabularyLexicon {
     ]
 
     /// Fast full-vocabulary phonetic/alias/mixed-script retriever for Two-Pass local ASR.
-    /// Scans ALL active vocabulary entries (even beyond Top-80) against a Pass-1 transcript and
-    /// returns cold-tail targets NOT already sent in Pass 1 and NOT already verbatim in `pass1Text`.
+    /// Uses the cached `CompiledVocabularyIndex` (precompiled regexes, normalized pinyin,
+    /// consonant skeletons, and phonetic buckets) to scan ALL active vocabulary entries
+    /// (even beyond Top-80) against a Pass-1 transcript in sub-millisecond time.
     static func retrieveColdTailHotwords(
         from pass1Text: String,
         vocabulary: String,
@@ -423,119 +692,194 @@ enum VocabularyLexicon {
         let trimmed = pass1Text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, limit > 0 else { return [] }
 
-        let entries = parseEntries(from: vocabulary)
-        guard !entries.isEmpty else { return [] }
+        let index = compiledIndex(for: vocabulary)
+        guard !index.compiledEntries.isEmpty else { return [] }
 
+        let normalizedBundle = activeAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let sentKeys = Set(alreadySentHotwords.map { $0.lowercased() })
         let lowerPass1 = trimmed.lowercased()
+        let trimmedNSRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
         let compactMixedPass1 = normalizeMixedCJKDigitLatin(trimmed)
         let pass1LatinTokens = extractASCIIWordTokens(from: trimmed)
         let pass1CJKNgrams = extractCJKNgrams(from: trimmed, minLength: 2, maxLength: 4)
         let pass1CJKNgramPinyins = pass1CJKNgrams.map { (text: $0, pinyin: normalizedMandarinPinyin(for: $0)) }
         let pass1MixedWordPinyin = normalizedMixedSpokenKey(for: trimmed)
 
-        var scored: [(target: String, score: Int, order: Int)] = []
-        var seenTargets = Set<String>()
+        var bestByTarget: [String: (target: String, score: Int, order: Int)] = [:]
 
-        for (idx, entry) in entries.enumerated() {
-            guard scopeMatches(entry.appScope, activeAppBundleID: activeAppBundleID) else {
-                continue
+        func isEligible(_ compiled: CompiledEntry) -> Bool {
+            guard scopeMatchesNormalized(compiled.normalizedScope, normalizedBundle: normalizedBundle) else {
+                return false
             }
-            let target = entry.target
-            let targetKey = target.lowercased()
-            guard !sentKeys.contains(targetKey), seenTargets.insert(targetKey).inserted else {
-                continue
+            let key = compiled.targetLower
+            guard !sentKeys.contains(key), !lowerPass1.contains(key) else {
+                return false
             }
-            // Skip if target already appears verbatim in Pass 1 output.
-            if lowerPass1.contains(targetKey) {
-                continue
-            }
+            return true
+        }
 
-            var bestScore = 0
+        func recordScore(_ score: Int, for compiled: CompiledEntry) {
+            guard score >= 70 else { return }
+            let key = compiled.targetLower
+            if let existing = bestByTarget[key] {
+                if score > existing.score || (score == existing.score && compiled.index < existing.order) {
+                    bestByTarget[key] = (
+                        target: existing.order <= compiled.index ? existing.target : compiled.entry.target,
+                        score: max(existing.score, score),
+                        order: min(existing.order, compiled.index)
+                    )
+                }
+            } else {
+                bestByTarget[key] = (compiled.entry.target, score, compiled.index)
+            }
+        }
 
-            // Signal 1 (highest confidence): explicit alias appears in Pass 1 text.
-            for alias in entry.aliases {
-                if let regex = makeAliasRegex(for: alias) {
-                    let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-                    if regex.firstMatch(in: trimmed, options: [], range: range) != nil {
-                        bestScore = max(bestScore, 100)
-                        break
+        // Signal 1 (highest confidence): explicit alias appears in Pass 1 text (precompiled regexes).
+        for idx in index.aliasEntryIndices {
+            let compiled = index.compiledEntries[idx]
+            guard isEligible(compiled) else { continue }
+            for regex in compiled.aliasRegexes {
+                if regex.firstMatch(in: trimmed, options: [], range: trimmedNSRange) != nil {
+                    recordScore(100, for: compiled)
+                    break
+                }
+            }
+        }
+
+        // Signal 2: Chinese near-pinyin match (2-4 CJK chars, O(1) exact bucket + length-filtered fuzzy).
+        if !pass1CJKNgramPinyins.isEmpty {
+            var presentGramLengths = Set<Int>()
+            for gram in pass1CJKNgramPinyins {
+                presentGramLengths.insert(gram.text.count)
+                if let exactIndices = index.cjkExactByPinyin[gram.pinyin] {
+                    for idx in exactIndices {
+                        let compiled = index.compiledEntries[idx]
+                        guard let cjkLen = compiled.cjkLength,
+                              abs(gram.text.count - cjkLen) <= 1,
+                              isEligible(compiled) else {
+                            continue
+                        }
+                        recordScore(92, for: compiled)
                     }
                 }
             }
 
-            // Signal 2: Chinese near-pinyin match (2-4 CJK chars, normalizing Mandarin confusions).
-            let cjkCount = target.unicodeScalars.filter(isCJKScalar).count
-            if bestScore < 90, cjkCount >= 2, cjkCount <= 4, cjkCount == target.count {
-                let targetPinyin = normalizedMandarinPinyin(for: target)
-                if !targetPinyin.isEmpty {
-                    for gram in pass1CJKNgramPinyins where abs(gram.text.count - target.count) <= 1 {
+            var candidateLengths = Set<Int>()
+            for len in presentGramLengths {
+                for delta in -1...1 {
+                    let targetLen = len + delta
+                    if targetLen >= 2 && targetLen <= 4 {
+                        candidateLengths.insert(targetLen)
+                    }
+                }
+            }
+
+            for targetLen in candidateLengths {
+                guard let indices = index.cjkByLength[targetLen] else { continue }
+                let maxDist = targetLen >= 3 ? 2 : 1
+                for idx in indices {
+                    let compiled = index.compiledEntries[idx]
+                    guard (bestByTarget[compiled.targetLower]?.score ?? 0) < 90,
+                          let targetPinyin = compiled.cjkPinyin,
+                          isEligible(compiled) else {
+                        continue
+                    }
+                    var bestScore = 0
+                    for gram in pass1CJKNgramPinyins where abs(gram.text.count - targetLen) <= 1 {
                         if gram.pinyin == targetPinyin {
                             bestScore = max(bestScore, 92)
                             break
                         }
-                        let dist = boundedLevenshtein(targetPinyin, gram.pinyin, maxDistance: target.count >= 3 ? 2 : 1)
+                        let dist = boundedLevenshtein(targetPinyin, gram.pinyin, maxDistance: maxDist)
                         if dist <= 1 {
                             bestScore = max(bestScore, 80)
-                        } else if target.count >= 4 && dist == 2 {
+                        } else if targetLen >= 4 && dist == 2 {
                             bestScore = max(bestScore, 70)
                         }
                     }
+                    recordScore(bestScore, for: compiled)
                 }
             }
+        }
 
-            // Signal 3: Mixed Latin + digit / hyphenated terms (e.g., "Qwen3-ASR" vs "Qwen 三 ASR" / "混三ASR").
-            let hasASCII = target.unicodeScalars.contains { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
-            let hasDigitOrPunct = target.unicodeScalars.contains { CharacterSet.decimalDigits.contains($0) || $0 == "-" || $0 == "_" }
-            if bestScore < 85, hasASCII && hasDigitOrPunct {
-                let normalizedTarget = normalizeMixedCJKDigitLatin(target)
-                if normalizedTarget.count >= 4 {
-                    if compactMixedPass1.contains(normalizedTarget) {
-                        bestScore = max(bestScore, 90)
-                    } else if let suffixScore = matchMixedAlphanumericTerm(
-                        normalizedTarget: normalizedTarget,
-                        compactPass1: compactMixedPass1,
-                        mixedSpokenPass1: pass1MixedWordPinyin
-                    ) {
-                        bestScore = max(bestScore, suffixScore)
+        // Signal 3: Mixed Latin + digit / hyphenated terms (e.g., "Qwen3-ASR" vs "Qwen 三 ASR" / "混三ASR").
+        if !index.mixedAlphanumericIndices.isEmpty && (!compactMixedPass1.isEmpty || !pass1MixedWordPinyin.isEmpty) {
+            for idx in index.mixedAlphanumericIndices {
+                let compiled = index.compiledEntries[idx]
+                guard (bestByTarget[compiled.targetLower]?.score ?? 0) < 85,
+                      let normalizedTarget = compiled.mixedAlphanumericKey,
+                      isEligible(compiled) else {
+                    continue
+                }
+                if compactMixedPass1.contains(normalizedTarget) {
+                    recordScore(90, for: compiled)
+                } else if let suffixScore = matchMixedAlphanumericTerm(
+                    normalizedTarget: normalizedTarget,
+                    prefixBeforeDigit: compiled.mixedDigitPrefix,
+                    suffixFromDigit: compiled.mixedDigitSuffix,
+                    compactPass1: compactMixedPass1,
+                    mixedSpokenPass1: pass1MixedWordPinyin
+                ) {
+                    recordScore(suffixScore, for: compiled)
+                }
+            }
+        }
+
+        // Signal 4: Short & Long Latin phonetic/skeleton match bucketed by initial phonetic group.
+        if !pass1LatinTokens.isEmpty || !pass1MixedWordPinyin.isEmpty {
+            var latinTokensByGroup: [Character: [(token: String, skeleton: String)]] = [:]
+            for token in pass1LatinTokens {
+                guard let first = token.first else { continue }
+                let group = phoneticInitialGroup(first)
+                latinTokensByGroup[group, default: []].append((token, consonantSkeleton(token)))
+            }
+
+            var mixedChunksByGroup: [Character: [(chunk: String, skeleton: String)]] = [:]
+            for chunk in pass1MixedWordPinyin {
+                guard let first = chunk.first else { continue }
+                let group = phoneticInitialGroup(first)
+                mixedChunksByGroup[group, default: []].append((chunk, consonantSkeleton(chunk)))
+            }
+
+            let activeGroups = Set(latinTokensByGroup.keys).union(mixedChunksByGroup.keys)
+            for group in activeGroups {
+                guard let indices = index.latinByInitialGroup[group] else { continue }
+                let groupTokens = latinTokensByGroup[group] ?? []
+                let groupChunks = mixedChunksByGroup[group] ?? []
+
+                for idx in indices {
+                    let compiled = index.compiledEntries[idx]
+                    guard (bestByTarget[compiled.targetLower]?.score ?? 0) < 80,
+                          let cleanTarget = compiled.cleanLatin,
+                          let targetSkeleton = compiled.latinSkeleton,
+                          isEligible(compiled) else {
+                        continue
                     }
-                }
-            }
 
-            // Signal 4: Short & Long Latin phonetic/skeleton match (including 2-4 char words like "pre" vs "pray").
-            if bestScore < 80, target.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }) {
-                let cleanTarget = targetKey.filter { $0.isLetter || $0.isNumber }
-                if cleanTarget.count >= 2 {
-                    let targetSkeleton = consonantSkeleton(cleanTarget)
-                    let targetInitGroup = phoneticInitialGroup(cleanTarget.first!)
+                    var bestScore = 0
+                    let maxDist = cleanTarget.count <= 4 ? 1 : max(2, cleanTarget.count / 3)
+                    let maxLenDelta = max(2, cleanTarget.count / 2)
 
-                    for token in pass1LatinTokens {
+                    for item in groupTokens {
+                        let token = item.token
                         guard token != cleanTarget else { continue }
-                        guard abs(token.count - cleanTarget.count) <= max(2, cleanTarget.count / 2) else { continue }
-                        let tokenInitGroup = phoneticInitialGroup(token.first!)
-                        guard tokenInitGroup == targetInitGroup else { continue }
+                        guard abs(token.count - cleanTarget.count) <= maxLenDelta else { continue }
 
-                        let maxDist = cleanTarget.count <= 4 ? 1 : max(2, cleanTarget.count / 3)
-                        let dist = boundedLevenshtein(cleanTarget, token, maxDistance: maxDist)
-                        let tokenSkeleton = consonantSkeleton(token)
-
-                        if !targetSkeleton.isEmpty && targetSkeleton == tokenSkeleton && abs(token.count - cleanTarget.count) <= 2 {
+                        if !targetSkeleton.isEmpty && targetSkeleton == item.skeleton && abs(token.count - cleanTarget.count) <= 2 {
                             bestScore = max(bestScore, 84)
                             break
-                        } else if dist <= maxDist {
+                        }
+                        let dist = boundedLevenshtein(cleanTarget, token, maxDistance: maxDist)
+                        if dist <= maxDist {
                             bestScore = max(bestScore, cleanTarget.count <= 4 ? 76 : 78)
                         }
                     }
 
                     // Also catch CJK+Latin transliteration of brand/tool names (e.g., "刀V" -> "daov" vs "Douvo").
                     if bestScore < 74, cleanTarget.count >= 4, cleanTarget.count <= 10, targetSkeleton.count >= 2 {
-                        for chunk in pass1MixedWordPinyin where abs(chunk.count - cleanTarget.count) <= 2 {
-                            guard let firstA = cleanTarget.first, let firstB = chunk.first,
-                                  phoneticInitialGroup(firstA) == phoneticInitialGroup(firstB) else {
-                                continue
-                            }
-                            if consonantSkeleton(chunk) == targetSkeleton {
-                                let dist = boundedLevenshtein(cleanTarget, chunk, maxDistance: 3)
+                        for item in groupChunks where abs(item.chunk.count - cleanTarget.count) <= 2 {
+                            if item.skeleton == targetSkeleton {
+                                let dist = boundedLevenshtein(cleanTarget, item.chunk, maxDistance: 3)
                                 if dist <= 3 {
                                     bestScore = max(bestScore, 75)
                                     break
@@ -543,15 +887,13 @@ enum VocabularyLexicon {
                             }
                         }
                     }
-                }
-            }
 
-            if bestScore >= 70 {
-                scored.append((target, bestScore, idx))
+                    recordScore(bestScore, for: compiled)
+                }
             }
         }
 
-        return scored
+        return bestByTarget.values
             .sorted { lhs, rhs in
                 if lhs.score != rhs.score { return lhs.score > rhs.score }
                 return lhs.order < rhs.order
@@ -699,19 +1041,17 @@ enum VocabularyLexicon {
 
     private static func matchMixedAlphanumericTerm(
         normalizedTarget: String,
+        prefixBeforeDigit: String?,
+        suffixFromDigit: String?,
         compactPass1: String,
         mixedSpokenPass1: [String]
     ) -> Int? {
         // Check if digit + trailing acronym/word matches (e.g., "qwen3asr" vs "funsanasr" / "3asr").
-        if let digitIdx = normalizedTarget.firstIndex(where: \.isNumber) {
-            let suffixFromDigit = String(normalizedTarget[digitIdx...])
-            if suffixFromDigit.count >= 3 && compactPass1.contains(suffixFromDigit) {
-                return 82
-            }
-            let prefixBeforeDigit = String(normalizedTarget[..<digitIdx])
-            if prefixBeforeDigit.count >= 3 && compactPass1.contains(prefixBeforeDigit) {
-                return 82
-            }
+        if let suffixFromDigit, compactPass1.contains(suffixFromDigit) {
+            return 82
+        }
+        if let prefixBeforeDigit, compactPass1.contains(prefixBeforeDigit) {
+            return 82
         }
         for chunk in mixedSpokenPass1 where abs(chunk.count - normalizedTarget.count) <= 3 {
             let dist = boundedLevenshtein(normalizedTarget, chunk, maxDistance: 3)
@@ -838,8 +1178,36 @@ enum VocabularyLexicon {
         vocabulary: String,
         activeAppBundleID: String = ""
     ) -> (text: String, matchedTargets: [String]) {
-        let rules = explicitAliasRules(from: vocabulary, activeAppBundleID: activeAppBundleID)
-        return applyExplicitAliases(to: text, rules: rules)
+        guard !text.isEmpty else { return (text, []) }
+        let index = compiledIndex(for: vocabulary)
+        guard !index.compiledAliasRules.isEmpty else { return (text, []) }
+
+        let normalizedBundle = activeAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var seen = Set<String>()
+        var updated = text
+        var matchedTargets: [String] = []
+
+        for compiledRule in index.compiledAliasRules {
+            guard scopeMatchesNormalized(compiledRule.normalizedScope, normalizedBundle: normalizedBundle) else {
+                continue
+            }
+            guard seen.insert(compiledRule.dedupeKey).inserted else { continue }
+            let range = NSRange(updated.startIndex..<updated.endIndex, in: updated)
+            guard compiledRule.regex.firstMatch(in: updated, options: [], range: range) != nil else { continue }
+            let escapedTarget = NSRegularExpression.escapedTemplate(for: compiledRule.rule.target)
+            let replaced = compiledRule.regex.stringByReplacingMatches(
+                in: updated,
+                options: [],
+                range: range,
+                withTemplate: escapedTarget
+            )
+            if replaced != updated {
+                updated = replaced
+                matchedTargets.append(compiledRule.rule.target)
+            }
+        }
+
+        return (updated, matchedTargets)
     }
 
     static func applyExplicitAliases(
@@ -906,21 +1274,27 @@ enum VocabularyLexicon {
         activeAppBundleID: String = ""
     ) -> [String] {
         guard !transcript.isEmpty else { return [] }
-        let targets = rankedASRHotwords(
-            from: vocabulary,
-            activeAppBundleID: activeAppBundleID
-        )
-        guard !targets.isEmpty else { return [] }
+        let index = compiledIndex(for: vocabulary)
+        guard !index.compiledEntries.isEmpty else { return [] }
+
+        let normalizedBundle = activeAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lowerTranscript = transcript.lowercased()
-        return targets.filter { target in
-            let lower = target.lowercased()
-            guard lowerTranscript.contains(lower) else { return false }
-            if target.unicodeScalars.allSatisfy({ $0.isASCII }) {
-                guard let regex = makeAliasRegex(for: target) else { return false }
-                let range = NSRange(transcript.startIndex..<transcript.endIndex, in: transcript)
-                return regex.firstMatch(in: transcript, options: [], range: range) != nil
+        let transcriptNSRange = NSRange(transcript.startIndex..<transcript.endIndex, in: transcript)
+        var seen = Set<String>()
+        var matched: [String] = []
+
+        for compiled in index.compiledEntries {
+            guard scopeMatchesNormalized(compiled.normalizedScope, normalizedBundle: normalizedBundle) else {
+                continue
             }
-            return true
+            guard seen.insert(compiled.targetLower).inserted else { continue }
+            guard lowerTranscript.contains(compiled.targetLower) else { continue }
+            if compiled.isPureASCII {
+                guard let regex = index.wordBoundaryRegex(for: compiled) else { continue }
+                guard regex.firstMatch(in: transcript, options: [], range: transcriptNSRange) != nil else { continue }
+            }
+            matched.append(compiled.entry.target)
         }
+        return matched
     }
 }
