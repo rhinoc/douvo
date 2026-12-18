@@ -39,6 +39,9 @@ enum ASRProvider: String, CaseIterable, Identifiable, Codable, Hashable {
     var usesBageshuoASR: Bool { self == .bageshuo }
     var usesChatterflyASR: Bool { self == .chatterfly }
     var requiresLogin: Bool { self == .web || self == .bageshuo || self == .chatterfly }
+    /// Providers whose streaming transcript stays compatible with incremental prefix revision.
+    /// Bage Shuo uses server-side POLISH rewriting at utterance end, so client-side prefix revision is skipped.
+    var supportsIncrementalRevision: Bool { self != .bageshuo }
 }
 
 struct ASRProviderSelection: Equatable, Hashable, Sendable, Codable {

@@ -492,8 +492,10 @@ actor LocalLLMPostProcessor {
         let prefixCacheTokens: Int
     }
 
-    private static let prefixSentinelA = "__DOUVO_PREFIX_SENTINEL_A__"
-    private static let prefixSentinelB = "__DOUVO_PREFIX_SENTINEL_B__"
+    // Sentinels must start with distinct tokens so longestCommonTokenPrefix stops
+    // strictly at the chat-template boundary before user content begins.
+    static let prefixSentinelA = "ALPHA_SENTINEL_A"
+    static let prefixSentinelB = "OMEGA_SENTINEL_B"
 
     private var states: [LocalLLMModel: State] = [:]
     private var cachedSystemPrefix: CachedSystemPrefix?
@@ -1373,7 +1375,14 @@ actor LocalLLMPostProcessor {
         return true
     }
 
-    private static func reclaimMLXCache(reason: String) {
+    func containerForIncrementalRevision(model: LocalLLMModel) async throws -> ModelContainer {
+        guard runtimeUnavailableReason == nil, model.isDownloaded else {
+            throw IncrementalRevisionError.localModelUnavailable
+        }
+        return try await modelContainer(for: model)
+    }
+
+    static func reclaimMLXCache(reason: String) {
         let before = Memory.snapshot()
         Memory.clearCache()
         let after = Memory.snapshot()
@@ -2300,7 +2309,7 @@ actor LocalLLMPostProcessor {
         }
     }
 
-    private static func applyPunctuationStyle(
+    static func applyPunctuationStyle(
         to text: String,
         style: PunctuationStyle
     ) -> String {
@@ -2872,5 +2881,74 @@ private enum PromptTemplateRenderer {
         return content
             .replacingOccurrences(of: "\\\\", with: "\\")
             .replacingOccurrences(of: "\\\"", with: "\"")
+    }
+}
+
+actor LocalMLXIncrementalTurnClient: IncrementalRevisionTurnClient {
+    private final class ChatSessionBox: @unchecked Sendable {
+        let session: ChatSession
+
+        init(_ session: ChatSession) {
+            self.session = session
+        }
+
+        func respond(to userPrompt: String, parameters: GenerateParameters) async throws -> String {
+            session.generateParameters = parameters
+            let response = try await session.respond(to: userPrompt)
+            // Clear `instructions` after Turn 1 so mlx-swift-lm's ChatSession does not
+            // re-tokenize and re-append the system prompt into the live KV cache on Turn 2+.
+            if session.instructions != nil {
+                session.instructions = nil
+            }
+            return response
+        }
+    }
+
+    nonisolated let backendName = "local"
+    nonisolated let modelName: String
+
+    private let model: LocalLLMModel
+    private var chatSessionBox: ChatSessionBox?
+
+    init(model: LocalLLMModel) {
+        self.model = model
+        self.modelName = model.repositoryID
+    }
+
+    func reviseTurn(
+        chunk: String,
+        isFirstTurn: Bool,
+        instructions: String,
+        userPrompt: String,
+        generationProfile: LocalLLMGenerationProfile
+    ) async throws -> String {
+        let parameters = GenerateParameters(
+            maxTokens: generationProfile.maxTokens,
+            temperature: 0
+        )
+
+        let box: ChatSessionBox
+        if let existing = chatSessionBox {
+            box = existing
+        } else {
+            let container = try await LocalLLMPostProcessor.shared.containerForIncrementalRevision(model: model)
+            let created = ChatSession(
+                container,
+                instructions: instructions,
+                generateParameters: parameters,
+                additionalContext: generationProfile.additionalContext
+            )
+            let wrapped = ChatSessionBox(created)
+            chatSessionBox = wrapped
+            box = wrapped
+        }
+
+        return try await box.respond(to: userPrompt, parameters: parameters)
+    }
+
+    func release() async {
+        guard chatSessionBox != nil else { return }
+        chatSessionBox = nil
+        LocalLLMPostProcessor.reclaimMLXCache(reason: "incremental_session_release")
     }
 }

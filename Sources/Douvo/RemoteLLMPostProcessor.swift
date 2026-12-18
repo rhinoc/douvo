@@ -404,6 +404,20 @@ actor CorrectionPostProcessor {
         }
     }
 
+    func makeIncrementalTurnClient() -> (any IncrementalRevisionTurnClient)? {
+        guard LocalLLMPostProcessor.isCorrectionEnabled else { return nil }
+        switch CorrectionSettingsStore.backend {
+        case .local:
+            let model = LocalLLMPostProcessor.configuredModel
+            guard !model.isS1Mini, model.isDownloaded else { return nil }
+            return LocalMLXIncrementalTurnClient(model: model)
+        case .remote:
+            let configuration = RemoteLLMSettingsStore.currentConfiguration
+            guard configuration.isConfigured else { return nil }
+            return RemoteLLMIncrementalTurnClient(configuration: configuration)
+        }
+    }
+
     func correctedTextWithTrace(
         for rawText: String,
         requiresEnabled: Bool,
@@ -519,6 +533,20 @@ actor RemoteLLMPostProcessor {
             await RemoteLLMPostProcessor.shared.prewarmConnection(
                 configuration: RemoteLLMSettingsStore.currentConfiguration
             )
+        }
+    }
+
+    func makeIncrementalTurnClient() -> (any IncrementalRevisionTurnClient)? {
+        guard LocalLLMPostProcessor.isCorrectionEnabled else { return nil }
+        switch CorrectionSettingsStore.backend {
+        case .local:
+            let model = LocalLLMPostProcessor.configuredModel
+            guard !model.isS1Mini, model.isDownloaded else { return nil }
+            return LocalMLXIncrementalTurnClient(model: model)
+        case .remote:
+            let configuration = RemoteLLMSettingsStore.currentConfiguration
+            guard configuration.isConfigured else { return nil }
+            return RemoteLLMIncrementalTurnClient(configuration: configuration)
         }
     }
 
@@ -739,10 +767,25 @@ actor RemoteLLMPostProcessor {
         configuration: RemoteLLMConfiguration,
         generationProfile: LocalLLMGenerationProfile
     ) async throws -> String {
+        try await sendMultiTurnChatCompletion(
+            messages: [
+                ["role": "system", "content": instructions],
+                ["role": "user", "content": userPrompt]
+            ],
+            configuration: configuration,
+            generationProfile: generationProfile
+        )
+    }
+
+    func sendMultiTurnChatCompletion(
+        messages: [[String: String]],
+        configuration: RemoteLLMConfiguration,
+        generationProfile: LocalLLMGenerationProfile,
+        session: URLSession = .shared
+    ) async throws -> String {
         let url = try Self.chatCompletionsURL(from: configuration.baseURL)
         let body = Self.chatBody(
-            instructions: instructions,
-            userPrompt: userPrompt,
+            messages: messages,
             configuration: configuration,
             generationProfile: generationProfile
         )
@@ -753,7 +796,7 @@ actor RemoteLLMPostProcessor {
         request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw RemoteLLMError.invalidResponse("missing HTTP response")
         }
@@ -768,8 +811,7 @@ actor RemoteLLMPostProcessor {
     }
 
     private static func chatBody(
-        instructions: String,
-        userPrompt: String,
+        messages: [[String: String]],
         configuration: RemoteLLMConfiguration,
         generationProfile: LocalLLMGenerationProfile
     ) -> [String: Any] {
@@ -777,10 +819,7 @@ actor RemoteLLMPostProcessor {
             "model": configuration.model,
             "stream": false,
             "temperature": configuration.temperature,
-            "messages": [
-                ["role": "system", "content": instructions],
-                ["role": "user", "content": userPrompt]
-            ]
+            "messages": messages
         ]
         if let maxTokens = generationProfile.maxTokens {
             body["max_tokens"] = maxTokens
@@ -889,5 +928,59 @@ enum RemoteLLMError: LocalizedError {
         case .httpStatus(let status, let body):
             "Provider returned HTTP \(status): \(body)"
         }
+    }
+}
+
+actor RemoteLLMIncrementalTurnClient: IncrementalRevisionTurnClient {
+    nonisolated let backendName: String
+    nonisolated let modelName: String
+
+    private let configuration: RemoteLLMConfiguration
+    private let session: URLSession
+    private var messages: [[String: String]] = []
+
+    init(configuration: RemoteLLMConfiguration, session: URLSession = .shared) {
+        self.configuration = configuration
+        self.session = session
+        self.backendName = "remote:\(configuration.provider.rawValue)"
+        self.modelName = configuration.model
+    }
+
+    func reviseTurn(
+        chunk: String,
+        isFirstTurn: Bool,
+        instructions: String,
+        userPrompt: String,
+        generationProfile: LocalLLMGenerationProfile
+    ) async throws -> String {
+        var requestMessages = messages
+        if requestMessages.isEmpty {
+            requestMessages.append(["role": "system", "content": instructions])
+        }
+        requestMessages.append(["role": "user", "content": userPrompt])
+
+        let rawResponse = try await RemoteLLMPostProcessor.shared.sendMultiTurnChatCompletion(
+            messages: requestMessages,
+            configuration: configuration,
+            generationProfile: generationProfile,
+            session: session
+        )
+        let cleaned = LocalLLMPostProcessor.cleanCorrectionResponse(rawResponse)
+        guard LocalLLMPostProcessor.isUsableCorrection(cleaned, original: chunk) else {
+            throw IncrementalRevisionError.turnValidationRejected
+        }
+
+        // Only append completed turns to conversation history so failed/rejected requests
+        // never pollute subsequent turns.
+        if messages.isEmpty {
+            messages.append(["role": "system", "content": instructions])
+        }
+        messages.append(["role": "user", "content": userPrompt])
+        messages.append(["role": "assistant", "content": cleaned])
+        return cleaned
+    }
+
+    func release() async {
+        messages.removeAll()
     }
 }
