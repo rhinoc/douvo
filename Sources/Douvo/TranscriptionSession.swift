@@ -49,10 +49,95 @@ private struct WeakRef<T: AnyObject>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
 }
 
+struct AudioMeterSample: Equatable, Sendable {
+    let level: Float
+    let bands: AudioBandLevels?
+    let decibels: Float?
+}
+
+/// Throttles high-frequency (31–94Hz) audio meter updates directly on the caller's thread
+/// without spawning unstructured `Task`s or hopping onto an actor.
+final class AudioMeterThrottler: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: TimeInterval
+    private var lastDeliveredTime: TimeInterval = -1
+    private let clock: @Sendable () -> TimeInterval
+
+    init(
+        minInterval: TimeInterval = 1.0 / 30.0,
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.minInterval = minInterval
+        self.clock = clock
+    }
+
+    func shouldDeliver() -> Bool {
+        let now = clock()
+        lock.lock()
+        defer { lock.unlock() }
+        if lastDeliveredTime < 0 || (now - lastDeliveredTime) >= minInterval {
+            lastDeliveredTime = now
+            return true
+        }
+        return false
+    }
+
+    func reset() {
+        lock.lock()
+        lastDeliveredTime = -1
+        lock.unlock()
+    }
+}
+
+/// Coalesces fallback `.audioLevel` events so at most one `Task` is in flight to
+/// `TranscriptionSession` at a time instead of spawning 31–94 unstructured tasks/sec.
+private final class AudioLevelEventCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isDelivering = false
+    private var pendingSample: AudioMeterSample?
+    private let throttler: AudioMeterThrottler
+
+    init(minInterval: TimeInterval = 1.0 / 30.0) {
+        self.throttler = AudioMeterThrottler(minInterval: minInterval)
+    }
+
+    func push(_ sample: AudioMeterSample, deliver: @escaping @Sendable (AudioMeterSample) async -> Void) {
+        guard throttler.shouldDeliver() else { return }
+        lock.lock()
+        if isDelivering {
+            pendingSample = sample
+            lock.unlock()
+            return
+        }
+        isDelivering = true
+        lock.unlock()
+
+        Task { [weak self] in
+            var current: AudioMeterSample? = sample
+            while let next = current {
+                await deliver(next)
+                guard let self else { return }
+                current = self.takeNextPendingSampleOrFinish()
+            }
+        }
+    }
+
+    private func takeNextPendingSampleOrFinish() -> AudioMeterSample? {
+        lock.withLock {
+            if let queued = pendingSample {
+                pendingSample = nil
+                return queued
+            }
+            isDelivering = false
+            return nil
+        }
+    }
+}
+
 enum TranscriptionSessionEvent: Sendable {
     case audioStarted
     case audioStartFailed(TranscriptionSessionError)
-    case audioLevel(Float)
+    case audioLevel(Float, AudioBandLevels?, Float?)
     case recordingSaved(String)
     case asrOpened(String)
     case asrResult(ASRRecognitionResult)
@@ -63,6 +148,7 @@ enum TranscriptionSessionEvent: Sendable {
 
 actor TranscriptionSession {
     typealias EventHandler = @MainActor @Sendable (TranscriptionSessionEvent) -> Void
+    typealias AudioMeterHandler = @Sendable (AudioMeterSample) -> Void
 
     private let selection: ASRProviderSelection
     private let webASRClient: DoubaoASRClient?
@@ -71,14 +157,19 @@ actor TranscriptionSession {
     private let chatterflyASRClient: ChatterflyASRClient?
     private let audioCapture: AudioCaptureManager
     private let onEvent: EventHandler
+    private let onAudioMeter: AudioMeterHandler?
     private var audioStartTask: Task<Void, Never>?
 
-    init(selection: ASRProviderSelection, onEvent: @escaping EventHandler) {
+    init(
+        selection: ASRProviderSelection,
+        audioCapture: AudioCaptureManager = AudioCaptureManager(),
+        onAudioMeter: AudioMeterHandler? = nil,
+        onEvent: @escaping EventHandler
+    ) {
         let webASRClient = selection.usesWebASR ? DoubaoASRClient() : nil
         let bageshuoASRClient = selection.usesBageshuoASR ? BageshuoASRClient() : nil
         let androidASRClient = selection.usesAndroidASR ? DoubaoAndroidASRClient() : nil
         let chatterflyASRClient = selection.usesChatterflyASR ? ChatterflyASRClient() : nil
-        let audioCapture = AudioCaptureManager()
         self.selection = selection
         self.webASRClient = webASRClient
         self.bageshuoASRClient = bageshuoASRClient
@@ -86,6 +177,7 @@ actor TranscriptionSession {
         self.chatterflyASRClient = chatterflyASRClient
         self.audioCapture = audioCapture
         self.onEvent = onEvent
+        self.onAudioMeter = onAudioMeter
 
         let onResult: @Sendable (ASRRecognitionResult) -> Void = { [weak self] result in
             Task { await self?.emit(.asrResult(result)) }
@@ -156,9 +248,6 @@ actor TranscriptionSession {
             let info = TranscriptionSessionError(error)
             Task { await self?.emit(.asrAuthError("chatterfly", info)) }
         }
-        chatterflyASRClient?.onLevel = { [weak self] level in
-            Task { await self?.emit(.audioLevel(level)) }
-        }
 
         audioCapture.onWebPCMData = { [weak webASRClient] data in
             webASRClient?.sendAudio(data)
@@ -170,8 +259,31 @@ actor TranscriptionSession {
             androidASRClient?.sendAudio(data)
             chatterflyASRClient?.sendAudio(data)
         }
-        audioCapture.onLevel = { [weak self] level in
-            Task { await self?.emit(.audioLevel(level)) }
+
+        if let onAudioMeter {
+            let throttler = AudioMeterThrottler()
+            audioCapture.onAudioMeter = { level, bands, decibels in
+                guard throttler.shouldDeliver() else { return }
+                onAudioMeter(AudioMeterSample(level: level, bands: bands, decibels: decibels))
+            }
+            chatterflyASRClient?.onLevel = { level in
+                guard throttler.shouldDeliver() else { return }
+                onAudioMeter(AudioMeterSample(level: level, bands: nil, decibels: nil))
+            }
+        } else {
+            let coalescer = AudioLevelEventCoalescer()
+            audioCapture.onAudioMeter = { [weak self] level, bands, decibels in
+                let sample = AudioMeterSample(level: level, bands: bands, decibels: decibels)
+                coalescer.push(sample) { [weak self] latest in
+                    await self?.emit(.audioLevel(latest.level, latest.bands, latest.decibels))
+                }
+            }
+            chatterflyASRClient?.onLevel = { [weak self] level in
+                let sample = AudioMeterSample(level: level, bands: nil, decibels: nil)
+                coalescer.push(sample) { [weak self] latest in
+                    await self?.emit(.audioLevel(latest.level, latest.bands, latest.decibels))
+                }
+            }
         }
     }
 
@@ -185,53 +297,27 @@ actor TranscriptionSession {
         audioStartTask = nil
 
         if selection.usesWebASR {
-            guard let webParams, let webASRClient else {
+            guard webParams != nil, webASRClient != nil else {
                 throw NSError(domain: "Douvo.ASR", code: 10, userInfo: [NSLocalizedDescriptionKey: "Web recognition parameters are missing"])
             }
-            webASRClient.connect(params: webParams)
         }
 
         if selection.usesBageshuoASR {
-            guard let bageshuoParams, let bageshuoASRClient else {
+            guard bageshuoParams != nil, bageshuoASRClient != nil else {
                 throw NSError(domain: "Douvo.BageshuoASR", code: 10, userInfo: [NSLocalizedDescriptionKey: "Bage Shuo recognition parameters are missing"])
             }
-            bageshuoASRClient.connect(params: bageshuoParams)
         }
 
-        var androidConnected = false
         if selection.usesAndroidASR {
-            guard let androidASRClient else {
+            guard androidASRClient != nil else {
                 throw NSError(domain: "Douvo.ASR", code: 11, userInfo: [NSLocalizedDescriptionKey: "Android recognition client is unavailable"])
-            }
-            do {
-                let credentials = try await DoubaoAndroidCredentialStore.ensureCredentials()
-                let usePersonalLexicon = await preparePersonalLexicon(
-                    vocabulary: androidVocabulary,
-                    credentials: credentials
-                )
-                try await androidASRClient.connect(
-                    credentials: credentials,
-                    context: androidContext,
-                    usePersonalLexicon: usePersonalLexicon
-                )
-                androidConnected = true
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                guard !Task.isCancelled else { throw CancellationError() }
-                await emit(.asrError("android", TranscriptionSessionError(error)))
             }
         }
 
         if selection.usesChatterflyASR {
-            guard let chatterflyASRClient else {
+            guard chatterflyASRClient != nil else {
                 throw NSError(domain: "Douvo.ChatterflyASR", code: 10, userInfo: [NSLocalizedDescriptionKey: "Chatterfly recognition client is unavailable"])
             }
-            chatterflyASRClient.connect()
-        }
-
-        if !selection.usesWebASR && !selection.usesBageshuoASR && !androidConnected && !selection.usesChatterflyASR {
-            throw NSError(domain: "Douvo.ASR", code: 12, userInfo: [NSLocalizedDescriptionKey: "No ASR provider connected"])
         }
 
         var captureMode = AudioCaptureManager.CaptureMode()
@@ -240,10 +326,27 @@ actor TranscriptionSession {
         if selection.usesAndroidASR { captureMode.insert(.androidOpus) }
         if selection.usesChatterflyASR { captureMode.insert(.androidOpus) }
 
-        if captureMode.isEmpty {
-            return
+        guard !captureMode.isEmpty else {
+            throw NSError(domain: "Douvo.ASR", code: 12, userInfo: [NSLocalizedDescriptionKey: "No ASR provider connected"])
         }
 
+        // Transition non-blocking providers into `.connecting` / pre-connect buffering
+        // immediately so t=0 audio packets are queued cleanly while all network
+        // handshakes, ticket fetches, credentials, and session gates resolve in parallel.
+        if selection.usesWebASR, let webParams, let webASRClient {
+            webASRClient.connect(params: webParams)
+        }
+        if selection.usesBageshuoASR, let bageshuoParams, let bageshuoASRClient {
+            bageshuoASRClient.connect(params: bageshuoParams)
+        }
+        if selection.usesChatterflyASR, let chatterflyASRClient {
+            chatterflyASRClient.connect()
+        }
+        if selection.usesAndroidASR {
+            androidASRClient?.prepareForConnect()
+        }
+
+        // Launch microphone capture IMMEDIATELY in parallel with ASR provider connections.
         let audioCapture = self.audioCapture
         let weakSelf = WeakRef(self)
         let webASRClient = self.webASRClient
@@ -270,29 +373,68 @@ actor TranscriptionSession {
                 await weakSelf.value?.emit(.audioStartFailed(TranscriptionSessionError(error)))
             }
         }
-    }
 
-    private func preparePersonalLexicon(
-        vocabulary: String,
-        credentials: DoubaoAndroidCredentials
-    ) async -> Bool {
-        let words = DoubaoAndroidPersonalLexicon.words(from: vocabulary)
-        guard !words.isEmpty else { return false }
-        let startedAt = ProcessInfo.processInfo.systemUptime
-        do {
-            let result = try await DoubaoAndroidPersonalLexiconSynchronizer.shared.sync(
-                vocabulary: vocabulary,
-                credentials: credentials
-            )
-            let duration = Int(
-                (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000
-            )
-            AppLog.info("Android personal lexicon ready words=\(result.wordCount) uploaded=\(result.uploaded) durationMs=\(duration)")
-        } catch {
-            AppLog.error("Android personal lexicon sync failed words=\(words.count) error=\(error.localizedDescription)")
+        // Run asynchronous provider setup concurrently with microphone startup.
+        enum ProviderConnectOutcome: Sendable {
+            case android(connected: Bool, error: TranscriptionSessionError?)
+            case cancelled
         }
-        // Previously uploaded account words remain useful if a refresh fails.
-        return true
+
+        var androidConnected = false
+        var wasCancelled = false
+
+        if selection.usesAndroidASR, let androidASRClient {
+            await withTaskGroup(of: ProviderConnectOutcome.self) { group in
+                group.addTask {
+                    do {
+                        let credentials = try await DoubaoAndroidCredentialStore.ensureCredentials()
+                        let usePersonalLexicon = DoubaoAndroidPersonalLexiconSynchronizer.shared.prepareForRecording(
+                            vocabulary: androidVocabulary,
+                            credentials: credentials
+                        )
+                        try await androidASRClient.connect(
+                            credentials: credentials,
+                            context: androidContext,
+                            usePersonalLexicon: usePersonalLexicon
+                        )
+                        return .android(connected: true, error: nil)
+                    } catch is CancellationError {
+                        return .cancelled
+                    } catch {
+                        if Task.isCancelled {
+                            return .cancelled
+                        }
+                        return .android(connected: false, error: TranscriptionSessionError(error))
+                    }
+                }
+
+                for await outcome in group {
+                    switch outcome {
+                    case .android(let connected, let error):
+                        androidConnected = connected
+                        if let error {
+                            await emit(.asrError("android", error))
+                        }
+                    case .cancelled:
+                        wasCancelled = true
+                    }
+                }
+            }
+        }
+
+        if wasCancelled || Task.isCancelled {
+            audioStartTask?.cancel()
+            audioStartTask = nil
+            _ = audioCapture.stopCapture()
+            throw CancellationError()
+        }
+
+        if !selection.usesWebASR && !selection.usesBageshuoASR && !androidConnected && !selection.usesChatterflyASR {
+            audioStartTask?.cancel()
+            audioStartTask = nil
+            _ = audioCapture.stopCapture()
+            throw NSError(domain: "Douvo.ASR", code: 12, userInfo: [NSLocalizedDescriptionKey: "No ASR provider connected"])
+        }
     }
 
     func stop() async -> URL? {

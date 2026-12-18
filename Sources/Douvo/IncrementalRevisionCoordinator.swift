@@ -9,7 +9,7 @@ struct IncrementalRevisionPolicy: Sendable, Equatable {
     let requiredStableUpdates: Int
 
     static let `default` = IncrementalRevisionPolicy(
-        activationSeconds: 45,
+        activationSeconds: 15,
         minChunkChars: 60,
         maxChunkChars: 220,
         clauseFallbackChars: 140,
@@ -371,11 +371,13 @@ actor IncrementalRevisionCoordinator {
     private let turnClient: any IncrementalRevisionTurnClient
     private let basePromptConfiguration: LocalLLMPromptConfiguration
     private let intermediatePromptConfiguration: LocalLLMPromptConfiguration
+    private let continuationPromptConfiguration: LocalLLMPromptConfiguration
     private let policy: IncrementalRevisionPolicy
 
     private var chunker: IncrementalTranscriptChunker
     private var pendingChunks: [String] = []
     private var completedOutputs: [String] = []
+    private var cachedFirstTurnInstructions: String?
     private var workerTask: Task<Void, Never>?
     private var isBroken = false
     private var brokenReason: String?
@@ -390,9 +392,33 @@ actor IncrementalRevisionCoordinator {
     ) {
         self.turnClient = turnClient
         self.basePromptConfiguration = promptConfiguration
-        self.intermediatePromptConfiguration = Self.makeTurnPromptConfiguration(from: promptConfiguration)
+        let intermediate = Self.makeTurnPromptConfiguration(from: promptConfiguration)
+        self.intermediatePromptConfiguration = intermediate
+        self.continuationPromptConfiguration = Self.makeContinuationTurnPromptConfiguration(from: intermediate)
         self.policy = policy
         self.chunker = IncrementalTranscriptChunker(policy: policy)
+    }
+
+    static func makeContinuationTurnPromptConfiguration(
+        from firstTurnConfiguration: LocalLLMPromptConfiguration
+    ) -> LocalLLMPromptConfiguration {
+        LocalLLMPromptConfiguration(
+            systemPromptTemplate: firstTurnConfiguration.systemPromptTemplate,
+            userPromptTemplate: firstTurnConfiguration.userPromptTemplate,
+            vocabulary: firstTurnConfiguration.vocabulary,
+            punctuationStyle: firstTurnConfiguration.punctuationStyle,
+            removeFillerWords: firstTurnConfiguration.removeFillerWords,
+            softenEmotionalLanguage: firstTurnConfiguration.softenEmotionalLanguage,
+            outputStyle: firstTurnConfiguration.outputStyle,
+            outputStyleStrength: firstTurnConfiguration.outputStyleStrength,
+            customOutputStyleInstruction: firstTurnConfiguration.customOutputStyleInstruction,
+            environmentContext: "",
+            activeAppBundleID: firstTurnConfiguration.activeAppBundleID,
+            userIdentity: firstTurnConfiguration.userIdentity,
+            selectedText: "",
+            translationLanguage: "",
+            recentDictationContext: ""
+        )
     }
 
     static func makeTurnPromptConfiguration(
@@ -567,7 +593,7 @@ actor IncrementalRevisionCoordinator {
             timings: timings,
             metadata: metadata,
             debugInfo: LocalLLMPostprocessDebugInfo(
-                systemPrompt: LocalLLMPostProcessor.correctionInstructions(
+                systemPrompt: cachedFirstTurnInstructions ?? LocalLLMPostProcessor.correctionInstructions(
                     for: trimmedTail,
                     configuration: intermediatePromptConfiguration
                 ),
@@ -614,14 +640,25 @@ actor IncrementalRevisionCoordinator {
     }
 
     private func runSingleTurn(chunk: String, isFirstTurn: Bool) async throws -> String {
-        let instructions = LocalLLMPostProcessor.correctionInstructions(
-            for: chunk,
-            configuration: intermediatePromptConfiguration
-        )
-        let userPrompt = LocalLLMPostProcessor.correctionPrompt(
-            for: chunk,
-            configuration: intermediatePromptConfiguration
-        )
+        let instructions: String
+        let userPrompt: String
+        if isFirstTurn {
+            let promptBundle = LocalLLMPostProcessor.buildCorrectionPrompts(
+                for: chunk,
+                configuration: intermediatePromptConfiguration
+            )
+            instructions = promptBundle.instructions
+            userPrompt = promptBundle.userPrompt
+            cachedFirstTurnInstructions = instructions
+        } else {
+            // Turn 2+ reuses the system prompt and environment/recent context already established
+            // in Turn 1's conversation history / KV cache, avoiding O(turns) duplication.
+            instructions = ""
+            userPrompt = LocalLLMPostProcessor.correctionPrompt(
+                for: chunk,
+                configuration: continuationPromptConfiguration
+            )
+        }
         let profile = LocalLLMGenerationProfile.currentCorrection(for: chunk)
         let rawResponse = try await turnClient.reviseTurn(
             chunk: chunk,

@@ -1,19 +1,19 @@
 import Foundation
 
 enum AppLog {
-    private static let writer = AppLogWriter()
+    private static let writer = AppLogWriter(
+        directoryURL: directoryURL,
+        fileURL: fileURL
+    )
 
-    static var directoryURL: URL {
+    static let directoryURL: URL = {
         let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
         let directory = base.appendingPathComponent("Logs/Douvo", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
-    }
+    }()
 
-    static var fileURL: URL {
-        let directory = directoryURL
-        return directory.appendingPathComponent("douvo.log")
-    }
+    static let fileURL: URL = directoryURL.appendingPathComponent("douvo.log")
 
     static func info(_ message: String) {
         write(level: "INFO", message: message)
@@ -23,37 +23,70 @@ enum AppLog {
         write(level: "ERROR", message: message)
     }
 
+    static func flushForTesting() {
+        writer.flush()
+    }
+
     private static func write(level: String, message: String) {
         writer.write(level: level, message: message)
     }
 }
 
-private final class AppLogWriter: @unchecked Sendable {
+final class AppLogWriter: @unchecked Sendable {
     // 单个日志文件上限为 1 MB，超出后触发轮转
-    private static let maxFileBytes: UInt64 = 1 * 1024 * 1024
+    static let defaultMaxFileBytes: UInt64 = 1 * 1024 * 1024
     private static let maxArchivedFiles = 3
 
+    private let directoryURL: URL
+    private let fileURL: URL
+    private let maxFileBytes: UInt64
     private let queue = DispatchQueue(label: "Douvo.AppLogWriter", qos: .utility)
     private let formatter = ISO8601DateFormatter()
     private var handle: FileHandle?
+    private var currentFileSize: UInt64 = 0
     private var isUsingFallbackHandle = false
+    private var directoryPrepared = false
+
+    init(
+        directoryURL: URL,
+        fileURL: URL,
+        maxFileBytes: UInt64 = defaultMaxFileBytes
+    ) {
+        self.directoryURL = directoryURL
+        self.fileURL = fileURL
+        self.maxFileBytes = maxFileBytes
+    }
 
     func write(level: String, message: String) {
         queue.async { [self] in
             let timestamp = formatter.string(from: Date())
             let line = "\(timestamp) [\(level)] \(message)\n"
+            #if DEBUG
             print(line, terminator: "")
+            #endif
 
             guard let data = line.data(using: .utf8) else { return }
             do {
-                rotateIfNeeded(pendingByteCount: data.count)
-                let handle = logHandle()
-                try handle.seekToEnd()
-                try handle.write(contentsOf: data)
+                var activeHandle = logHandle()
+                if !isUsingFallbackHandle,
+                   currentFileSize > 0,
+                   currentFileSize + UInt64(data.count) > maxFileBytes {
+                    closeHandle()
+                    rotateFiles()
+                    activeHandle = logHandle()
+                }
+                try activeHandle.write(contentsOf: data)
+                if !isUsingFallbackHandle {
+                    currentFileSize += UInt64(data.count)
+                }
             } catch {
                 closeHandle()
             }
         }
+    }
+
+    func flush() {
+        queue.sync {}
     }
 
     private func logHandle() -> FileHandle {
@@ -61,31 +94,28 @@ private final class AppLogWriter: @unchecked Sendable {
             return handle
         }
 
-        let url = AppLog.fileURL
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        if !directoryPrepared {
+            try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            directoryPrepared = true
         }
 
-        if let handle = try? FileHandle(forWritingTo: url) {
+        if !FileManager.default.fileExists(atPath: fileURL.path) {
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        }
+
+        if let handle = try? FileHandle(forWritingTo: fileURL) {
+            let endOffset = (try? handle.seekToEnd()) ?? 0
             self.handle = handle
+            currentFileSize = endOffset
             isUsingFallbackHandle = false
             return handle
         }
 
         let fallback = FileHandle.standardError
         handle = fallback
+        currentFileSize = 0
         isUsingFallbackHandle = true
         return fallback
-    }
-
-    private func rotateIfNeeded(pendingByteCount: Int) {
-        guard !isUsingFallbackHandle else { return }
-        let url = AppLog.fileURL
-        let size = fileSize(at: url)
-        guard size > 0, size + UInt64(pendingByteCount) > Self.maxFileBytes else { return }
-
-        closeHandle()
-        rotateFiles()
     }
 
     private func rotateFiles() {
@@ -104,29 +134,21 @@ private final class AppLogWriter: @unchecked Sendable {
             }
         }
 
-        let currentURL = AppLog.fileURL
-        guard fileManager.fileExists(atPath: currentURL.path) else {
-            fileManager.createFile(atPath: currentURL.path, contents: nil)
+        currentFileSize = 0
+        guard fileManager.fileExists(atPath: fileURL.path) else {
+            fileManager.createFile(atPath: fileURL.path, contents: nil)
             return
         }
 
-        if let data = tailData(from: currentURL) {
+        if let data = tailData(from: fileURL) {
             try? data.write(to: rotatedFileURL(1), options: .atomic)
         }
-        try? fileManager.removeItem(at: currentURL)
-        fileManager.createFile(atPath: currentURL.path, contents: nil)
+        try? fileManager.removeItem(at: fileURL)
+        fileManager.createFile(atPath: fileURL.path, contents: nil)
     }
 
     private func rotatedFileURL(_ index: Int) -> URL {
-        AppLog.directoryURL.appendingPathComponent("douvo.\(index).log")
-    }
-
-    private func fileSize(at url: URL) -> UInt64 {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        if let size = attributes?[.size] as? NSNumber {
-            return size.uint64Value
-        }
-        return 0
+        directoryURL.appendingPathComponent("douvo.\(index).log")
     }
 
     private func tailData(from url: URL) -> Data? {
@@ -135,7 +157,7 @@ private final class AppLogWriter: @unchecked Sendable {
 
         do {
             let size = try handle.seekToEnd()
-            let readSize = min(size, Self.maxFileBytes)
+            let readSize = min(size, maxFileBytes)
             try handle.seek(toOffset: size - readSize)
             return try handle.read(upToCount: Int(readSize)) ?? Data()
         } catch {
@@ -146,11 +168,13 @@ private final class AppLogWriter: @unchecked Sendable {
     private func closeHandle() {
         guard let handle, !isUsingFallbackHandle else {
             self.handle = nil
+            currentFileSize = 0
             isUsingFallbackHandle = false
             return
         }
         try? handle.close()
         self.handle = nil
+        currentFileSize = 0
         isUsingFallbackHandle = false
     }
 }

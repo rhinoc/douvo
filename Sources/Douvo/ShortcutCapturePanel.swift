@@ -192,52 +192,82 @@ final class ShortcutCapturePanel: NSObject, NSWindowDelegate {
         holdShortcut: HotkeyShortcut?,
         translationShortcut: HotkeyShortcut?
     ) {
-        model?.toggleShortcut = toggleShortcut
-        model?.holdShortcut = holdShortcut
-        model?.translationShortcut = translationShortcut
-        model?.toggleShortcutName = Self.shortcutName(toggleShortcut)
-        model?.holdShortcutName = Self.holdShortcutName(holdShortcut)
-        model?.translationShortcutName = Self.shortcutName(translationShortcut)
-        model?.capturingShortcut = nil
-        model?.shortcutErrorMessage = nil
+        guard panel?.isVisible == true, let model else { return }
+        let nextToggleName = Self.shortcutName(toggleShortcut)
+        let nextHoldName = Self.holdShortcutName(holdShortcut)
+        let nextTranslationName = Self.shortcutName(translationShortcut)
+        if model.toggleShortcut != toggleShortcut { model.toggleShortcut = toggleShortcut }
+        if model.holdShortcut != holdShortcut { model.holdShortcut = holdShortcut }
+        if model.translationShortcut != translationShortcut { model.translationShortcut = translationShortcut }
+        if model.toggleShortcutName != nextToggleName { model.toggleShortcutName = nextToggleName }
+        if model.holdShortcutName != nextHoldName { model.holdShortcutName = nextHoldName }
+        if model.translationShortcutName != nextTranslationName { model.translationShortcutName = nextTranslationName }
+        if model.capturingShortcut != nil { model.capturingShortcut = nil }
+        if model.shortcutErrorMessage != nil { model.shortcutErrorMessage = nil }
     }
 
     func refreshLoginStatus(
         _ loginStatus: LoginStatus,
         providerStatuses: [ASRProvider: LoginStatus] = [:]
     ) {
-        model?.loginStatus = loginStatus
-        if !providerStatuses.isEmpty {
-            model?.providerLoginStatuses = providerStatuses
+        guard panel?.isVisible == true, let model else { return }
+        if model.loginStatus != loginStatus {
+            model.loginStatus = loginStatus
+        }
+        if !providerStatuses.isEmpty, model.providerLoginStatuses != providerStatuses {
+            model.providerLoginStatuses = providerStatuses
         }
     }
 
     func refreshBageshuoVocabularyWordCount(_ wordCount: Int) {
-        model?.bageshuoVocabularyWordCount = wordCount
+        guard panel?.isVisible == true, let model else { return }
+        if model.bageshuoVocabularyWordCount != wordCount {
+            model.bageshuoVocabularyWordCount = wordCount
+        }
     }
 
     func refreshKeyboardCaptureState(isActive: Bool, error: String?) {
-        model?.isKeyboardCaptureActive = isActive
-        model?.keyboardCaptureError = error
+        guard panel?.isVisible == true, let model else { return }
+        if model.isKeyboardCaptureActive != isActive {
+            model.isKeyboardCaptureActive = isActive
+        }
+        if model.keyboardCaptureError != error {
+            model.keyboardCaptureError = error
+        }
     }
 
     func refreshLanguage(_ language: AppLanguage) {
-        guard let model else { return }
-        model.selectedLanguage = language
-        model.toggleShortcutName = Self.shortcutName(model.toggleShortcut)
-        model.holdShortcutName = Self.holdShortcutName(model.holdShortcut)
-        model.translationShortcutName = Self.shortcutName(model.translationShortcut)
-        model.refreshMLXRuntimeDiagnostic()
-        panel?.title = L10n.text(en: "Settings", zh: "设置")
+        guard panel?.isVisible == true, let model else { return }
+        if model.selectedLanguage != language {
+            model.selectedLanguage = language
+        }
+        let nextToggleName = Self.shortcutName(model.toggleShortcut)
+        let nextHoldName = Self.holdShortcutName(model.holdShortcut)
+        let nextTranslationName = Self.shortcutName(model.translationShortcut)
+        if model.toggleShortcutName != nextToggleName { model.toggleShortcutName = nextToggleName }
+        if model.holdShortcutName != nextHoldName { model.holdShortcutName = nextHoldName }
+        if model.translationShortcutName != nextTranslationName { model.translationShortcutName = nextTranslationName }
+        if model.mlxRuntimeDiagnostic != nil {
+            model.refreshMLXRuntimeDiagnostic()
+        }
+        let title = L10n.text(en: "Settings", zh: "设置")
+        if panel?.title != title {
+            panel?.title = title
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
+        model?.flushPendingPromptWrites()
+        if model?.isPanelVisible == true {
+            model?.isPanelVisible = false
+        }
         if !isClosingFromCode {
             cancel()
         }
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        model?.flushPendingPromptWrites()
         guard model?.capturingShortcut != nil else { return }
         model?.capturingShortcut = nil
         stopLocalMonitor()
@@ -298,34 +328,50 @@ final class ShortcutCapturePanel: NSObject, NSWindowDelegate {
         providerLoginStatuses: [ASRProvider: LoginStatus],
         canCheckForUpdates: Bool
     ) {
-        model.toggleShortcut = currentToggleShortcut
-        model.holdShortcut = currentHoldShortcut
-        model.translationShortcut = currentTranslationShortcut
-        model.toggleShortcutName = Self.shortcutName(currentToggleShortcut)
-        model.holdShortcutName = Self.holdShortcutName(currentHoldShortcut)
-        model.translationShortcutName = Self.shortcutName(currentTranslationShortcut)
-        model.loginStatus = loginStatus
-        model.isKeyboardCaptureActive = isKeyboardCaptureActive
-        model.keyboardCaptureError = keyboardCaptureError
-        model.microphoneDevices = microphoneDevices
-        model.selectedMicrophoneUID = selectedMicrophoneUID
-        model.selectedASRProviders = selectedASRProviders
-        model.providerLoginStatuses = providerLoginStatuses
-        model.selectedLanguage = AppLanguageStore.selected
-        model.bageshuoVocabularyWordCount = BageshuoVocabularyStore.importedWordCount
-        model.canCheckForUpdates = canCheckForUpdates
-        model.launchAtLoginEnabled = LaunchAtLoginStore.isEnabled
+        let nextToggleName = Self.shortcutName(currentToggleShortcut)
+        let nextHoldName = Self.holdShortcutName(currentHoldShortcut)
+        let nextTranslationName = Self.shortcutName(currentTranslationShortcut)
+        let nextLanguage = AppLanguageStore.selected
+        let nextBageshuoCount = BageshuoVocabularyStore.importedWordCount
+        let nextLaunchAtLogin = LaunchAtLoginStore.isEnabled
+
+        if model.toggleShortcut != currentToggleShortcut { model.toggleShortcut = currentToggleShortcut }
+        if model.holdShortcut != currentHoldShortcut { model.holdShortcut = currentHoldShortcut }
+        if model.translationShortcut != currentTranslationShortcut { model.translationShortcut = currentTranslationShortcut }
+        if model.toggleShortcutName != nextToggleName { model.toggleShortcutName = nextToggleName }
+        if model.holdShortcutName != nextHoldName { model.holdShortcutName = nextHoldName }
+        if model.translationShortcutName != nextTranslationName { model.translationShortcutName = nextTranslationName }
+        if model.loginStatus != loginStatus { model.loginStatus = loginStatus }
+        if model.isKeyboardCaptureActive != isKeyboardCaptureActive { model.isKeyboardCaptureActive = isKeyboardCaptureActive }
+        if model.keyboardCaptureError != keyboardCaptureError { model.keyboardCaptureError = keyboardCaptureError }
+        if model.microphoneDevices != microphoneDevices { model.microphoneDevices = microphoneDevices }
+        if model.selectedMicrophoneUID != selectedMicrophoneUID { model.selectedMicrophoneUID = selectedMicrophoneUID }
+        if model.selectedASRProviders != selectedASRProviders { model.selectedASRProviders = selectedASRProviders }
+        if model.providerLoginStatuses != providerLoginStatuses { model.providerLoginStatuses = providerLoginStatuses }
+        if model.selectedLanguage != nextLanguage { model.selectedLanguage = nextLanguage }
+        if model.bageshuoVocabularyWordCount != nextBageshuoCount { model.bageshuoVocabularyWordCount = nextBageshuoCount }
+        if model.canCheckForUpdates != canCheckForUpdates { model.canCheckForUpdates = canCheckForUpdates }
+        if model.launchAtLoginEnabled != nextLaunchAtLogin { model.launchAtLoginEnabled = nextLaunchAtLogin }
         model.refreshLocalModelStatus()
-        model.refreshMLXRuntimeDiagnostic()
-        panel?.title = L10n.text(en: "Settings", zh: "设置")
+        let title = L10n.text(en: "Settings", zh: "设置")
+        if panel?.title != title {
+            panel?.title = title
+        }
     }
 
     private func bringPanelToFront(_ panel: NSPanel) {
+        if model?.isPanelVisible != true {
+            model?.isPanelVisible = true
+        }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func cancel() {
+        model?.flushPendingPromptWrites()
+        if model?.isPanelVisible == true {
+            model?.isPanelVisible = false
+        }
         stopLocalMonitor()
         isClosingFromCode = true
         panel?.orderOut(nil)
@@ -414,7 +460,9 @@ final class SettingsPanelWindow: NSPanel {
     }
 }
 
+@MainActor
 private final class SettingsPanelModel: ObservableObject {
+    @Published var isPanelVisible = false
     @Published var toggleShortcut: HotkeyShortcut?
     @Published var holdShortcut: HotkeyShortcut?
     @Published var translationShortcut: HotkeyShortcut?
@@ -470,8 +518,15 @@ private final class SettingsPanelModel: ObservableObject {
     @Published var localUserIdentity = LocalLLMSettingsStore.userIdentity
     @Published var localSystemPrompt = LocalLLMSettingsStore.customSystemPrompt
     @Published var localUserPromptTemplate = LocalLLMSettingsStore.customUserPromptTemplate
-    @Published var localModelStatusRevision = 0
-    @Published var mlxRuntimeDiagnostic = LocalMLXRuntimeDiagnostic.current()
+    @Published var allLocalModels: [LocalLLMModel] = []
+    @Published var downloadedLocalModelIDs: Set<String> = []
+    @Published var mlxRuntimeDiagnostic: LocalMLXRuntimeDiagnostic?
+
+    private var localModelStatusTask: Task<Void, Never>?
+    private var localModelStatusGeneration = 0
+    private var mlxDiagnosticTask: Task<Void, Never>?
+    private var mlxDiagnosticGeneration = 0
+    private var pendingPromptWrites: [String: (task: Task<Void, Never>, write: @MainActor () -> Void)] = [:]
 
     init(
         toggleShortcut: HotkeyShortcut?,
@@ -505,6 +560,7 @@ private final class SettingsPanelModel: ObservableObject {
         self.selectedASRProviders = selectedASRProviders
         self.providerLoginStatuses = providerLoginStatuses
         self.selectedLanguage = selectedLanguage
+        refreshLocalModelStatus()
     }
 
     var isLoggedIn: Bool {
@@ -517,9 +573,20 @@ private final class SettingsPanelModel: ObservableObject {
         providerLoginStatuses[provider] ?? .notLoggedIn
     }
 
+    func isLocalModelDownloaded(_ localModel: LocalLLMModel) -> Bool {
+        downloadedLocalModelIDs.contains(localModel.id)
+    }
+
+    var downloadedLocalModels: [LocalLLMModel] {
+        allLocalModels.filter { downloadedLocalModelIDs.contains($0.id) }
+    }
+
+    var downloadedLocalModelCount: Int {
+        downloadedLocalModelIDs.count
+    }
+
     var canEnableLocalPostProcessing: Bool {
-        _ = localModelStatusRevision
-        return selectedLocalLLMModel.isDownloaded
+        downloadedLocalModelIDs.contains(selectedLocalLLMModel.id)
     }
 
     var canEnablePostProcessing: Bool {
@@ -542,15 +609,71 @@ private final class SettingsPanelModel: ObservableObject {
     }
 
     func refreshLocalModelStatus() {
-        localModelStatusRevision += 1
-        if correctionBackend == .local, !selectedLocalLLMModel.isDownloaded {
-            localPostProcessingEnabled = false
-            CorrectionSettingsStore.postProcessingEnabled = false
+        localModelStatusGeneration += 1
+        let generation = localModelStatusGeneration
+        localModelStatusTask?.cancel()
+        localModelStatusTask = Task.detached(priority: .utility) { [weak self] in
+            let models = LocalLLMModel.allCases
+            var downloadedIDs = Set<String>()
+            downloadedIDs.reserveCapacity(models.count)
+            for localModel in models where localModel.isDownloaded {
+                downloadedIDs.insert(localModel.id)
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.localModelStatusGeneration == generation else { return }
+                if self.allLocalModels != models {
+                    self.allLocalModels = models
+                }
+                if self.downloadedLocalModelIDs != downloadedIDs {
+                    self.downloadedLocalModelIDs = downloadedIDs
+                }
+                if self.correctionBackend == .local,
+                   !downloadedIDs.contains(self.selectedLocalLLMModel.id),
+                   self.localPostProcessingEnabled {
+                    self.localPostProcessingEnabled = false
+                    CorrectionSettingsStore.postProcessingEnabled = false
+                }
+            }
         }
     }
 
     func refreshMLXRuntimeDiagnostic() {
-        mlxRuntimeDiagnostic = LocalMLXRuntimeDiagnostic.current()
+        mlxDiagnosticGeneration += 1
+        let generation = mlxDiagnosticGeneration
+        mlxDiagnosticTask?.cancel()
+        mlxDiagnosticTask = Task.detached(priority: .utility) { [weak self] in
+            let diagnostic = LocalMLXRuntimeDiagnostic.current()
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.mlxDiagnosticGeneration == generation else { return }
+                if self.mlxRuntimeDiagnostic?.isAvailable != diagnostic.isAvailable
+                    || self.mlxRuntimeDiagnostic?.message != diagnostic.message
+                    || self.mlxRuntimeDiagnostic?.detail != diagnostic.detail {
+                    self.mlxRuntimeDiagnostic = diagnostic
+                }
+            }
+        }
+    }
+
+    func schedulePromptWrite(key: String, _ write: @escaping @MainActor () -> Void) {
+        pendingPromptWrites[key]?.task.cancel()
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(130))
+            guard !Task.isCancelled else { return }
+            self?.pendingPromptWrites.removeValue(forKey: key)
+            write()
+        }
+        pendingPromptWrites[key] = (task, write)
+    }
+
+    func flushPendingPromptWrites() {
+        let pending = pendingPromptWrites
+        pendingPromptWrites.removeAll()
+        for (_, entry) in pending {
+            entry.task.cancel()
+            entry.write()
+        }
     }
 }
 
@@ -663,18 +786,29 @@ private struct CompatibleSystemImage: View {
     let systemName: String
     let fallbackSystemName: String
 
+    @MainActor
+    private static var imageCache: [String: NSImage] = [:]
+
     var body: some View {
-        Image(nsImage: resolvedImage)
+        Image(nsImage: Self.cachedImage(systemName: systemName, fallbackSystemName: fallbackSystemName))
     }
 
-    private var resolvedImage: NSImage {
+    @MainActor
+    private static func cachedImage(systemName: String, fallbackSystemName: String) -> NSImage {
+        let key = "\(systemName)|\(fallbackSystemName)"
+        if let cached = imageCache[key] {
+            return cached
+        }
         for name in [systemName, fallbackSystemName] {
             if let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) {
                 image.isTemplate = true
+                imageCache[key] = image
                 return image
             }
         }
-        return NSImage()
+        let empty = NSImage()
+        imageCache[key] = empty
+        return empty
     }
 }
 
@@ -740,6 +874,7 @@ private extension HotkeyShortcutSlot {
 enum SettingsPanelLayoutMetrics {
     static let localModelActionColumnWidth: CGFloat = 64
     static let localModelDownloadAccessoryWidth: CGFloat = 64
+    static let localModelProgressTextWidth: CGFloat = 68
 }
 
 private struct SettingsPanelView: View {
@@ -766,7 +901,7 @@ private struct SettingsPanelView: View {
     let onExportLogs: () -> Void
     let onCheckForUpdates: () -> Void
     let onRequestAccessibility: () -> Void
-    @ObservedObject var localLLMDownloadManager: LocalLLMDownloadManager
+    let localLLMDownloadManager: LocalLLMDownloadManager
     @State private var selectedTab: SettingsTab = .general
     @State private var deletingLocalModels: Set<LocalLLMModel> = []
     @State private var validatingLocalModels: Set<LocalLLMModel> = []
@@ -1073,7 +1208,7 @@ private struct SettingsPanelView: View {
                         .labelsHidden()
                         .id(model.selectedLanguage)
                         .pickerStyle(.segmented)
-                        .frame(width: 220, alignment: .trailing)
+                        .frame(width: Self.settingsRowContentWidth, alignment: .trailing)
                     }
 
                     settingsDivider()
@@ -1873,7 +2008,22 @@ private struct SettingsPanelView: View {
                     settingsDivider()
 
                     if model.correctionBackend == .local {
-                        localModelList
+                        if model.isPanelVisible {
+                            LocalModelListSectionView(
+                                model: model,
+                                localLLMDownloadManager: localLLMDownloadManager,
+                                deletingLocalModels: deletingLocalModels,
+                                validatingLocalModels: validatingLocalModels,
+                                isAddingLocalModel: isAddingLocalModel,
+                                onAddFolder: addLocalModelFolder,
+                                onSelectModel: selectLocalModel,
+                                onDeleteModel: deleteLocalModel,
+                                onRemoveModel: removeLocalModel,
+                                onValidateModel: validateLocalModel,
+                                onDismissToast: dismissSettingsToast,
+                                onPresentToast: presentSettingsToast
+                            )
+                        }
                     } else {
                         remoteModelSettings
                     }
@@ -1977,82 +2127,6 @@ private struct SettingsPanelView: View {
         .onAppear {
             model.refreshLocalModelStatus()
         }
-        .onReceive(localLLMDownloadManager.$downloadErrors) { errors in
-            guard let failedModel = errors.keys.first,
-                  let message = errors[failedModel] else { return }
-            presentSettingsToast(L10n.text(en: "Download failed: \(message)", zh: "下载失败：\(message)"), kind: .error)
-            localLLMDownloadManager.clearError(failedModel)
-            model.refreshLocalModelStatus()
-        }
-    }
-
-    private func localModelRow(_ localModel: LocalLLMModel) -> some View {
-        let isSelected = model.selectedLocalLLMModel == localModel
-        let isDownloaded = localModel.isDownloaded
-        let isDeleting = deletingLocalModels.contains(localModel)
-        let downloadState = localLLMDownloadManager.downloadStates[localModel]
-
-        return HStack(spacing: 8) {
-            Button {
-                selectLocalModel(localModel)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(isSelected ? .accentColor : .secondary)
-                        .frame(width: 22, height: 22)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(localModel.displayName)
-                            .font(.system(size: 13))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-                            .help(localModel.displayName)
-
-                        Text(localModelSubtitleText(localModel, downloadState: downloadState))
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .help(L10n.text(en: "Use \(localModel.displayName) for final processing", zh: "使用 \(localModel.displayName) 进行最终处理"))
-
-            if case .downloading(_, let progress) = downloadState {
-                downloadingModelAccessory(localModel, progress: progress)
-            } else if case .failed(let message) = downloadState {
-                failedDownloadAccessory(localModel, message: message)
-            } else if isDeleting {
-                localModelDeletingView
-            } else if localModel.isLocalDirectoryModel {
-                localDirectoryModelAccessory(localModel)
-            } else if isDownloaded {
-                downloadedModelAccessory(localModel)
-            } else {
-                Button {
-                    dismissSettingsToast()
-                    localLLMDownloadManager.startDownload(localModel)
-                } label: {
-                    Image(systemName: "icloud.and.arrow.down")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.accentColor)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .frame(width: Self.localModelActionColumnWidth, alignment: .trailing)
-                .help(L10n.text(en: "Download \(localModel.displayName)", zh: "下载 \(localModel.displayName)"))
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .contentShape(Rectangle())
     }
 
     private func selectLocalModel(_ localModel: LocalLLMModel) {
@@ -2075,93 +2149,6 @@ private struct SettingsPanelView: View {
             await LocalLLMPostProcessor.shared.retainOnly(localModel, reason: "settings_select")
         }
         prewarmLocalModelIfNeeded(localModel, reason: "select")
-    }
-
-    private func localModelDetailText(_ localModel: LocalLLMModel) -> String {
-        switch localModel.detailText {
-        case "Fastest · smallest":
-            L10n.text(en: "Fastest · smallest", zh: "最快 · 最小")
-        case "Fast · sharper":
-            L10n.text(en: "Fast · sharper", zh: "快速 · 更清晰")
-        case "Balanced quality":
-            L10n.text(en: "Balanced quality", zh: "质量均衡")
-        case "Best quality":
-            L10n.text(en: "Best quality", zh: "最佳质量")
-        case "English · ASR cleanup":
-            L10n.text(en: "English · ASR cleanup", zh: "英文 · ASR 清理")
-        case "Chinese · reasoning":
-            L10n.text(en: "Chinese · reasoning", zh: "中文 · 推理")
-        case "Chinese · quality":
-            L10n.text(en: "Chinese · quality", zh: "中文 · 质量")
-        case "Local MLX model":
-            L10n.text(en: "Local MLX model", zh: "本地 MLX 模型")
-        default:
-            localModel.detailText
-        }
-    }
-
-    private func localModelDownloadSizeText(_ localModel: LocalLLMModel) -> String {
-        localModel.downloadSizeText == "Local Folder"
-            ? L10n.text(en: "Local Folder", zh: "本地文件夹")
-            : localModel.downloadSizeText
-    }
-
-    private func localModelSubtitleText(_ localModel: LocalLLMModel, downloadState: LocalLLMDownloadState?) -> String {
-        if case .failed = downloadState {
-            return L10n.text(en: "Download failed · Click retry", zh: "下载失败 · 点击重试")
-        }
-        return "\(localModelDetailText(localModel)) · \(localModelDownloadSizeText(localModel))"
-    }
-
-    private var localModelList: some View {
-        let localModels = LocalLLMModel.allCases
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(L10n.text(en: "Models", zh: "模型"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 8)
-
-                if isAddingLocalModel {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(width: 16, height: 16)
-                }
-
-                Button {
-                    addLocalModelFolder()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .disabled(isAddingLocalModel)
-                .help(L10n.text(
-                    en: "Add a local MLX folder with config, tokenizer, and safetensors files.",
-                    zh: "添加包含 config、tokenizer 和 safetensors 文件的本地 MLX 文件夹。"
-                ))
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 2)
-
-            VStack(spacing: 0) {
-                ForEach(localModels) { localModel in
-                    localModelRow(localModel)
-                    if localModel != localModels.last {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.06))
-                            .frame(height: 1)
-                            .padding(.leading, 40)
-                            .padding(.trailing, 10)
-                    }
-                }
-            }
-        }
     }
 
     private var remoteModelSettings: some View {
@@ -2729,7 +2716,9 @@ private struct SettingsPanelView: View {
             },
             set: { newValue in
                 model.localCustomOutputStyleInstruction = newValue
-                LocalLLMSettingsStore.customOutputStyleInstruction = newValue
+                model.schedulePromptWrite(key: "customOutputStyleInstruction") {
+                    LocalLLMSettingsStore.customOutputStyleInstruction = newValue
+                }
             }
         )
     }
@@ -2927,7 +2916,9 @@ private struct SettingsPanelView: View {
             },
             set: { newValue in
                 model.localSystemPrompt = newValue
-                LocalLLMSettingsStore.customSystemPrompt = newValue
+                model.schedulePromptWrite(key: "customSystemPrompt") {
+                    LocalLLMSettingsStore.customSystemPrompt = newValue
+                }
             }
         )
     }
@@ -2939,7 +2930,9 @@ private struct SettingsPanelView: View {
             },
             set: { newValue in
                 model.localIncrementalSystemPrompt = newValue
-                LocalLLMSettingsStore.incrementalSystemPrompt = newValue
+                model.schedulePromptWrite(key: "incrementalSystemPrompt") {
+                    LocalLLMSettingsStore.incrementalSystemPrompt = newValue
+                }
             }
         )
     }
@@ -2951,7 +2944,9 @@ private struct SettingsPanelView: View {
             },
             set: { newValue in
                 model.localUserIdentity = newValue
-                LocalLLMSettingsStore.userIdentity = newValue
+                model.schedulePromptWrite(key: "userIdentity") {
+                    LocalLLMSettingsStore.userIdentity = newValue
+                }
             }
         )
     }
@@ -2963,7 +2958,9 @@ private struct SettingsPanelView: View {
             },
             set: { newValue in
                 model.localUserPromptTemplate = newValue
-                LocalLLMSettingsStore.customUserPromptTemplate = newValue
+                model.schedulePromptWrite(key: "customUserPromptTemplate") {
+                    LocalLLMSettingsStore.customUserPromptTemplate = newValue
+                }
             }
         )
     }
@@ -3038,12 +3035,14 @@ private struct SettingsPanelView: View {
 
     private func deleteLocalModel(_ selectedModel: LocalLLMModel) {
         guard selectedModel.isHuggingFaceModel else { return }
-        let selectedIsDownloaded = selectedModel.isDownloaded
+        let selectedIsDownloaded = model.isLocalModelDownloaded(selectedModel)
         let isDownloading = localLLMDownloadManager.isDownloading(selectedModel)
         let isDeleting = deletingLocalModels.contains(selectedModel)
-        let downloadedCount = downloadedLocalModels.count
-        let canDelete = canDeleteLocalModel(
+        let downloadedCount = model.downloadedLocalModelCount
+        let canDelete = Self.canDeleteLocalModel(
             selectedModel,
+            correctionBackend: model.correctionBackend,
+            localPostProcessingEnabled: model.localPostProcessingEnabled,
             isDownloaded: selectedIsDownloaded,
             isDownloading: isDownloading,
             isDeleting: isDeleting,
@@ -3053,7 +3052,16 @@ private struct SettingsPanelView: View {
         AppLog.info("Local LLM delete button pressed model=\(selectedModel.repositoryID) downloaded=\(selectedIsDownloaded) downloading=\(isDownloading) deleting=\(isDeleting) enabled=\(model.localPostProcessingEnabled) downloadedCount=\(downloadedCount) canDelete=\(canDelete)")
         guard canDelete else {
             AppLog.info("Local LLM delete button ignored model=\(selectedModel.repositoryID)")
-            presentSettingsToast(deleteHelpText(for: selectedModel), kind: .error)
+            presentSettingsToast(
+                Self.deleteHelpText(
+                    for: selectedModel,
+                    correctionBackend: model.correctionBackend,
+                    localPostProcessingEnabled: model.localPostProcessingEnabled,
+                    validatingModel: validatingLocalModels.first,
+                    downloadedCount: downloadedCount
+                ),
+                kind: .error
+            )
             return
         }
 
@@ -3085,7 +3093,7 @@ private struct SettingsPanelView: View {
     private func prewarmLocalModelIfNeeded(_ selectedModel: LocalLLMModel, reason: String) {
         guard model.correctionBackend == .local,
               model.localPostProcessingEnabled,
-              selectedModel.isDownloaded
+              model.isLocalModelDownloaded(selectedModel)
         else {
             return
         }
@@ -3103,7 +3111,7 @@ private struct SettingsPanelView: View {
     }
 
     private func validateLocalModel(_ selectedModel: LocalLLMModel) {
-        guard selectedModel.isDownloaded,
+        guard model.isLocalModelDownloaded(selectedModel),
               validatingLocalModels.isEmpty else { return }
         validatingLocalModels.insert(selectedModel)
         dismissSettingsToast()
@@ -3170,7 +3178,7 @@ private struct SettingsPanelView: View {
     private func selectFallbackModelIfNeeded(afterDeleting deletedModel: LocalLLMModel) {
         guard model.selectedLocalLLMModel == deletedModel else { return }
 
-        if let fallbackModel = downloadedLocalModels.first {
+        if let fallbackModel = model.downloadedLocalModels.first(where: { $0 != deletedModel }) {
             model.selectedLocalLLMModel = fallbackModel
             LocalLLMSettingsStore.selectedModel = fallbackModel
         } else if model.correctionBackend == .local {
@@ -3179,24 +3187,10 @@ private struct SettingsPanelView: View {
         }
     }
 
-    private var downloadedLocalModels: [LocalLLMModel] {
-        LocalLLMModel.allCases.filter { $0.isDownloaded }
-    }
-
-    private func canDeleteLocalModel(_ selectedModel: LocalLLMModel) -> Bool {
-        guard selectedModel.isHuggingFaceModel else { return false }
-        return canDeleteLocalModel(
-            selectedModel,
-            isDownloaded: selectedModel.isDownloaded,
-            isDownloading: localLLMDownloadManager.isDownloading(selectedModel),
-            isDeleting: deletingLocalModels.contains(selectedModel),
-            isValidating: !validatingLocalModels.isEmpty,
-            downloadedCount: downloadedLocalModels.count
-        )
-    }
-
-    private func canDeleteLocalModel(
+    static func canDeleteLocalModel(
         _ selectedModel: LocalLLMModel,
+        correctionBackend: CorrectionBackend,
+        localPostProcessingEnabled: Bool,
         isDownloaded: Bool,
         isDownloading: Bool,
         isDeleting: Bool,
@@ -3212,174 +3206,30 @@ private struct SettingsPanelView: View {
             return false
         }
 
-        if model.correctionBackend == .local, model.localPostProcessingEnabled, downloadedCount <= 1 {
+        if correctionBackend == .local, localPostProcessingEnabled, downloadedCount <= 1 {
             return false
         }
 
         return true
     }
 
-    private func deleteHelpText(for selectedModel: LocalLLMModel) -> String {
+    static func deleteHelpText(
+        for selectedModel: LocalLLMModel,
+        correctionBackend: CorrectionBackend,
+        localPostProcessingEnabled: Bool,
+        validatingModel: LocalLLMModel?,
+        downloadedCount: Int
+    ) -> String {
         guard selectedModel.isHuggingFaceModel else {
             return L10n.text(en: "Local folders are only removed from this list; files are not deleted.", zh: "本地文件夹只会从列表移除，不会删除文件。")
         }
-        if let validatingModel = validatingLocalModels.first {
+        if let validatingModel {
             return L10n.text(en: "Finish validating \(validatingModel.displayName) before deleting a model.", zh: "请等待 \(validatingModel.displayName) 验证完成后，再删除模型。")
         }
-        if model.correctionBackend == .local, model.localPostProcessingEnabled, downloadedLocalModels.count <= 1 {
+        if correctionBackend == .local, localPostProcessingEnabled, downloadedCount <= 1 {
             return L10n.text(en: "Turn off AI Post-processing or download another model before deleting this one.", zh: "删除前请先关闭 AI 后处理或下载另一个模型。")
         }
         return L10n.text(en: "Delete \(selectedModel.displayName) from the local Hugging Face cache.", zh: "从本地 Hugging Face 缓存删除 \(selectedModel.displayName)。")
-    }
-
-    private func downloadedModelAccessory(_ selectedModel: LocalLLMModel) -> some View {
-        HStack(spacing: 2) {
-            localModelValidationAccessory(selectedModel)
-
-            Button {
-                deleteLocalModel(selectedModel)
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(canDeleteLocalModel(selectedModel) ? .secondary : .secondary.opacity(0.45))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .disabled(!canDeleteLocalModel(selectedModel))
-            .help(deleteHelpText(for: selectedModel))
-        }
-        .frame(width: Self.localModelActionColumnWidth, alignment: .trailing)
-    }
-
-    private func localDirectoryModelAccessory(_ selectedModel: LocalLLMModel) -> some View {
-        HStack(spacing: selectedModel.isDownloaded ? 2 : 6) {
-            if !selectedModel.isDownloaded {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.orange)
-                    .frame(width: 28, height: 28)
-                    .help(L10n.text(en: "Local model folder is missing required files", zh: "本地模型文件夹缺少必要文件"))
-            } else {
-                localModelValidationAccessory(selectedModel)
-            }
-
-            Button {
-                removeLocalModel(selectedModel)
-            } label: {
-                Image(systemName: "xmark.circle")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(validatingLocalModels.isEmpty ? .secondary : .secondary.opacity(0.45))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .disabled(!validatingLocalModels.isEmpty)
-            .help(removeLocalModelHelpText(for: selectedModel))
-        }
-        .frame(width: Self.localModelActionColumnWidth, alignment: .trailing)
-    }
-
-    private func removeLocalModelHelpText(for selectedModel: LocalLLMModel) -> String {
-        if let validatingModel = validatingLocalModels.first {
-            return L10n.text(en: "Finish validating \(validatingModel.displayName) before removing a model.", zh: "请等待 \(validatingModel.displayName) 验证完成后，再移除模型。")
-        }
-        return L10n.text(en: "Remove \(selectedModel.displayName) from the model list", zh: "从模型列表中移除 \(selectedModel.displayName)")
-    }
-
-    @ViewBuilder
-    private func localModelValidationAccessory(_ selectedModel: LocalLLMModel) -> some View {
-        if validatingLocalModels.contains(selectedModel) {
-            ProgressView()
-                .controlSize(.small)
-                .frame(width: 28, height: 28)
-        } else {
-            let canValidate = selectedModel.isDownloaded && validatingLocalModels.isEmpty
-            Button {
-                validateLocalModel(selectedModel)
-            } label: {
-                Image(systemName: "speedometer")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(canValidate ? .secondary : .secondary.opacity(0.45))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .disabled(!canValidate)
-            .help(localModelValidationHelpText(for: selectedModel))
-        }
-    }
-
-    private func localModelValidationHelpText(for selectedModel: LocalLLMModel) -> String {
-        if !selectedModel.isDownloaded {
-            return L10n.text(en: "Download \(selectedModel.displayName) before validating it.", zh: "请先下载 \(selectedModel.displayName)，再进行验证。")
-        }
-        if let validatingModel = validatingLocalModels.first {
-            return L10n.text(en: "Finish validating \(validatingModel.displayName) before starting another model.", zh: "请等待 \(validatingModel.displayName) 验证完成后，再验证其他模型。")
-        }
-        return L10n.text(en: "Validate \(selectedModel.displayName)", zh: "验证 \(selectedModel.displayName)")
-    }
-
-    private var localModelDeletingView: some View {
-        HStack(spacing: 6) {
-            ProgressView()
-                .progressViewStyle(.circular)
-                .controlSize(.small)
-                .frame(width: 28, height: 28)
-
-            Text(L10n.text(en: "Deleting", zh: "删除中"))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(width: Self.localModelProgressTextWidth, alignment: .leading)
-        }
-        .frame(width: Self.localModelDownloadAccessoryWidth, alignment: .trailing)
-    }
-
-    private func downloadingModelAccessory(_ selectedModel: LocalLLMModel, progress: Double) -> some View {
-        HStack(spacing: 2) {
-            CircularDownloadProgress(progress: progress)
-                .frame(width: 28, height: 28)
-
-            Button {
-                localLLMDownloadManager.cancelDownload(selectedModel)
-                model.refreshLocalModelStatus()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .help(L10n.text(en: "Cancel download", zh: "取消下载"))
-        }
-        .frame(width: Self.localModelDownloadAccessoryWidth, alignment: .trailing)
-    }
-
-    private func failedDownloadAccessory(_ selectedModel: LocalLLMModel, message: String) -> some View {
-        HStack(spacing: 2) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.orange)
-                .frame(width: 28, height: 28)
-                .help(message)
-
-            Button {
-                dismissSettingsToast()
-                localLLMDownloadManager.startDownload(selectedModel)
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .help(L10n.text(en: "Retry download: \(message)", zh: "重试下载：\(message)"))
-        }
-        .frame(width: Self.localModelActionColumnWidth, alignment: .trailing)
     }
 
     private func compactStatusText(_ text: String, isHealthy: Bool) -> some View {
@@ -3405,7 +3255,7 @@ private struct SettingsPanelView: View {
 
             Divider()
 
-            ForEach(LocalLLMModel.allCases) { localModel in
+            ForEach(model.allLocalModels) { localModel in
                 Button {
                     correctionDebugBackend = .local
                     correctionDebugModel = localModel
@@ -3588,10 +3438,16 @@ private struct SettingsPanelView: View {
                         ),
                         height: 44
                     ) {
-                        statusText(
-                            model.mlxRuntimeDiagnostic.message,
-                            isHealthy: model.mlxRuntimeDiagnostic.isAvailable
-                        )
+                        if let diagnostic = model.mlxRuntimeDiagnostic {
+                            statusText(
+                                diagnostic.message,
+                                isHealthy: diagnostic.isAvailable
+                            )
+                        } else {
+                            Text(L10n.text(en: "Checking...", zh: "检查中..."))
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
                     }
 
                     settingsDivider()
@@ -3673,6 +3529,9 @@ private struct SettingsPanelView: View {
 
                 correctionDebugSection
             }
+        }
+        .onAppear {
+            model.refreshMLXRuntimeDiagnostic()
         }
     }
 
@@ -4336,6 +4195,399 @@ private struct ASRProviderSelectionMenu: View {
     }
 }
 
+private struct LocalModelListSectionView: View {
+    @ObservedObject var model: SettingsPanelModel
+    @ObservedObject var localLLMDownloadManager: LocalLLMDownloadManager
+    let deletingLocalModels: Set<LocalLLMModel>
+    let validatingLocalModels: Set<LocalLLMModel>
+    let isAddingLocalModel: Bool
+    let onAddFolder: () -> Void
+    let onSelectModel: (LocalLLMModel) -> Void
+    let onDeleteModel: (LocalLLMModel) -> Void
+    let onRemoveModel: (LocalLLMModel) -> Void
+    let onValidateModel: (LocalLLMModel) -> Void
+    let onDismissToast: () -> Void
+    let onPresentToast: (String, SettingsToastKind) -> Void
+
+    @State private var activeDownloadingModels: Set<LocalLLMModel> = []
+
+    var body: some View {
+        let localModels = model.allLocalModels
+        let downloadedIDs = model.downloadedLocalModelIDs
+        let downloadedCount = downloadedIDs.count
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(L10n.text(en: "Models", zh: "模型"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                if isAddingLocalModel {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 16, height: 16)
+                }
+
+                Button(action: onAddFolder) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(isAddingLocalModel)
+                .help(L10n.text(
+                    en: "Add a local MLX folder with config, tokenizer, and safetensors files.",
+                    zh: "添加包含 config、tokenizer 和 safetensors 文件的本地 MLX 文件夹。"
+                ))
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+
+            VStack(spacing: 0) {
+                ForEach(localModels) { localModel in
+                    let isDownloaded = downloadedIDs.contains(localModel.id)
+                    localModelRow(
+                        localModel,
+                        isDownloaded: isDownloaded,
+                        downloadedCount: downloadedCount
+                    )
+                    if localModel != localModels.last {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.06))
+                            .frame(height: 1)
+                            .padding(.leading, 40)
+                            .padding(.trailing, 10)
+                    }
+                }
+            }
+        }
+        .onReceive(localLLMDownloadManager.$downloadStates) { states in
+            var currentDownloading = Set<LocalLLMModel>()
+            for (localModel, state) in states {
+                if case .downloading = state {
+                    currentDownloading.insert(localModel)
+                }
+            }
+            let finishedOrCleared = activeDownloadingModels.subtracting(currentDownloading)
+            activeDownloadingModels = currentDownloading
+            if !finishedOrCleared.isEmpty {
+                model.refreshLocalModelStatus()
+            }
+        }
+        .onReceive(localLLMDownloadManager.$downloadErrors) { errors in
+            guard let failedModel = errors.keys.first,
+                  let message = errors[failedModel] else { return }
+            onPresentToast(L10n.text(en: "Download failed: \(message)", zh: "下载失败：\(message)"), .error)
+            localLLMDownloadManager.clearError(failedModel)
+            model.refreshLocalModelStatus()
+        }
+    }
+
+    private func localModelRow(
+        _ localModel: LocalLLMModel,
+        isDownloaded: Bool,
+        downloadedCount: Int
+    ) -> some View {
+        let isSelected = model.selectedLocalLLMModel == localModel
+        let isDeleting = deletingLocalModels.contains(localModel)
+        let downloadState = localLLMDownloadManager.downloadStates[localModel]
+        let isDownloading: Bool = {
+            if case .downloading = downloadState { return true }
+            return false
+        }()
+
+        return HStack(spacing: 8) {
+            Button {
+                onSelectModel(localModel)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(isSelected ? .accentColor : .secondary)
+                        .frame(width: 22, height: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(localModel.displayName)
+                            .font(.system(size: 13))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                            .help(localModel.displayName)
+
+                        Text(localModelSubtitleText(localModel, downloadState: downloadState))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(L10n.text(en: "Use \(localModel.displayName) for final processing", zh: "使用 \(localModel.displayName) 进行最终处理"))
+
+            if case .downloading(_, let progress) = downloadState {
+                downloadingModelAccessory(localModel, progress: progress)
+            } else if case .failed(let message) = downloadState {
+                failedDownloadAccessory(localModel, message: message)
+            } else if isDeleting {
+                localModelDeletingView
+            } else if localModel.isLocalDirectoryModel {
+                localDirectoryModelAccessory(localModel, isDownloaded: isDownloaded)
+            } else if isDownloaded {
+                downloadedModelAccessory(
+                    localModel,
+                    isDownloaded: isDownloaded,
+                    isDownloading: isDownloading,
+                    isDeleting: isDeleting,
+                    downloadedCount: downloadedCount
+                )
+            } else {
+                Button {
+                    onDismissToast()
+                    localLLMDownloadManager.startDownload(localModel)
+                } label: {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.accentColor)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+                .help(L10n.text(en: "Download \(localModel.displayName)", zh: "下载 \(localModel.displayName)"))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
+
+    private func localModelDetailText(_ localModel: LocalLLMModel) -> String {
+        switch localModel.detailText {
+        case "Fastest · smallest":
+            L10n.text(en: "Fastest · smallest", zh: "最快 · 最小")
+        case "Fast · sharper":
+            L10n.text(en: "Fast · sharper", zh: "快速 · 更清晰")
+        case "Balanced quality":
+            L10n.text(en: "Balanced quality", zh: "质量均衡")
+        case "Best quality":
+            L10n.text(en: "Best quality", zh: "最佳质量")
+        case "English · ASR cleanup":
+            L10n.text(en: "English · ASR cleanup", zh: "英文 · ASR 清理")
+        case "Chinese · reasoning":
+            L10n.text(en: "Chinese · reasoning", zh: "中文 · 推理")
+        case "Chinese · quality":
+            L10n.text(en: "Chinese · quality", zh: "中文 · 质量")
+        case "Local MLX model":
+            L10n.text(en: "Local MLX model", zh: "本地 MLX 模型")
+        default:
+            localModel.detailText
+        }
+    }
+
+    private func localModelDownloadSizeText(_ localModel: LocalLLMModel) -> String {
+        localModel.downloadSizeText == "Local Folder"
+            ? L10n.text(en: "Local Folder", zh: "本地文件夹")
+            : localModel.downloadSizeText
+    }
+
+    private func localModelSubtitleText(_ localModel: LocalLLMModel, downloadState: LocalLLMDownloadState?) -> String {
+        if case .failed = downloadState {
+            return L10n.text(en: "Download failed · Click retry", zh: "下载失败 · 点击重试")
+        }
+        return "\(localModelDetailText(localModel)) · \(localModelDownloadSizeText(localModel))"
+    }
+
+    private func downloadedModelAccessory(
+        _ selectedModel: LocalLLMModel,
+        isDownloaded: Bool,
+        isDownloading: Bool,
+        isDeleting: Bool,
+        downloadedCount: Int
+    ) -> some View {
+        let canDelete = SettingsPanelView.canDeleteLocalModel(
+            selectedModel,
+            correctionBackend: model.correctionBackend,
+            localPostProcessingEnabled: model.localPostProcessingEnabled,
+            isDownloaded: isDownloaded,
+            isDownloading: isDownloading,
+            isDeleting: isDeleting,
+            isValidating: !validatingLocalModels.isEmpty,
+            downloadedCount: downloadedCount
+        )
+        return HStack(spacing: 2) {
+            localModelValidationAccessory(selectedModel, isDownloaded: isDownloaded)
+
+            Button {
+                onDeleteModel(selectedModel)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(canDelete ? .secondary : .secondary.opacity(0.45))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .disabled(!canDelete)
+            .help(SettingsPanelView.deleteHelpText(
+                for: selectedModel,
+                correctionBackend: model.correctionBackend,
+                localPostProcessingEnabled: model.localPostProcessingEnabled,
+                validatingModel: validatingLocalModels.first,
+                downloadedCount: downloadedCount
+            ))
+        }
+        .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+    }
+
+    private func localDirectoryModelAccessory(
+        _ selectedModel: LocalLLMModel,
+        isDownloaded: Bool
+    ) -> some View {
+        HStack(spacing: isDownloaded ? 2 : 6) {
+            if !isDownloaded {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.orange)
+                    .frame(width: 28, height: 28)
+                    .help(L10n.text(en: "Local model folder is missing required files", zh: "本地模型文件夹缺少必要文件"))
+            } else {
+                localModelValidationAccessory(selectedModel, isDownloaded: isDownloaded)
+            }
+
+            Button {
+                onRemoveModel(selectedModel)
+            } label: {
+                Image(systemName: "xmark.circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(validatingLocalModels.isEmpty ? .secondary : .secondary.opacity(0.45))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .disabled(!validatingLocalModels.isEmpty)
+            .help(removeLocalModelHelpText(for: selectedModel))
+        }
+        .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+    }
+
+    private func removeLocalModelHelpText(for selectedModel: LocalLLMModel) -> String {
+        if let validatingModel = validatingLocalModels.first {
+            return L10n.text(en: "Finish validating \(validatingModel.displayName) before removing a model.", zh: "请等待 \(validatingModel.displayName) 验证完成后，再移除模型。")
+        }
+        return L10n.text(en: "Remove \(selectedModel.displayName) from the model list", zh: "从模型列表中移除 \(selectedModel.displayName)")
+    }
+
+    @ViewBuilder
+    private func localModelValidationAccessory(
+        _ selectedModel: LocalLLMModel,
+        isDownloaded: Bool
+    ) -> some View {
+        if validatingLocalModels.contains(selectedModel) {
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 28, height: 28)
+        } else {
+            let canValidate = isDownloaded && validatingLocalModels.isEmpty
+            Button {
+                onValidateModel(selectedModel)
+            } label: {
+                Image(systemName: "speedometer")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(canValidate ? .secondary : .secondary.opacity(0.45))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .disabled(!canValidate)
+            .help(localModelValidationHelpText(for: selectedModel, isDownloaded: isDownloaded))
+        }
+    }
+
+    private func localModelValidationHelpText(
+        for selectedModel: LocalLLMModel,
+        isDownloaded: Bool
+    ) -> String {
+        if !isDownloaded {
+            return L10n.text(en: "Download \(selectedModel.displayName) before validating it.", zh: "请先下载 \(selectedModel.displayName)，再进行验证。")
+        }
+        if let validatingModel = validatingLocalModels.first {
+            return L10n.text(en: "Finish validating \(validatingModel.displayName) before starting another model.", zh: "请等待 \(validatingModel.displayName) 验证完成后，再验证其他模型。")
+        }
+        return L10n.text(en: "Validate \(selectedModel.displayName)", zh: "验证 \(selectedModel.displayName)")
+    }
+
+    private var localModelDeletingView: some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .controlSize(.small)
+                .frame(width: 28, height: 28)
+
+            Text(L10n.text(en: "Deleting", zh: "删除中"))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: SettingsPanelLayoutMetrics.localModelProgressTextWidth, alignment: .leading)
+        }
+        .frame(width: SettingsPanelLayoutMetrics.localModelDownloadAccessoryWidth, alignment: .trailing)
+    }
+
+    private func downloadingModelAccessory(_ selectedModel: LocalLLMModel, progress: Double) -> some View {
+        HStack(spacing: 2) {
+            CircularDownloadProgress(progress: progress)
+                .frame(width: 28, height: 28)
+
+            Button {
+                localLLMDownloadManager.cancelDownload(selectedModel)
+                model.refreshLocalModelStatus()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help(L10n.text(en: "Cancel download", zh: "取消下载"))
+        }
+        .frame(width: SettingsPanelLayoutMetrics.localModelDownloadAccessoryWidth, alignment: .trailing)
+    }
+
+    private func failedDownloadAccessory(_ selectedModel: LocalLLMModel, message: String) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.orange)
+                .frame(width: 28, height: 28)
+                .help(message)
+
+            Button {
+                onDismissToast()
+                localLLMDownloadManager.startDownload(selectedModel)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help(L10n.text(en: "Retry download: \(message)", zh: "重试下载：\(message)"))
+        }
+        .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+    }
+}
+
 private struct SecureCredentialField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
@@ -4368,14 +4620,30 @@ private struct SecureCredentialField: NSViewRepresentable {
         textField.placeholderString = placeholder
     }
 
+    static func dismantleNSView(_ textField: FocusableSecureTextField, coordinator: Coordinator) {
+        textField.delegate = nil
+        coordinator.cleanup()
+    }
+
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var text: Binding<String>
         private weak var activeTextField: NSTextField?
-        private var keyMonitor: Any?
+        private nonisolated(unsafe) var keyMonitor: Any?
 
         init(text: Binding<String>) {
             self.text = text
+        }
+
+        deinit {
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+            }
+        }
+
+        func cleanup() {
+            activeTextField = nil
+            removeKeyMonitor()
         }
 
         func controlTextDidBeginEditing(_ notification: Notification) {
@@ -4695,13 +4963,30 @@ private struct HighlightedPromptTextEditor: NSViewRepresentable {
         context.coordinator.applyText(text, to: textView)
     }
 
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        if let textView = scrollView.documentView as? NSTextView {
+            textView.delegate = nil
+        }
+        coordinator.cancelPendingHighlighting()
+    }
+
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var text: Binding<String>
         private var isApplyingHighlight = false
+        private nonisolated(unsafe) var highlightTask: Task<Void, Never>?
 
         init(text: Binding<String>) {
             self.text = text
+        }
+
+        deinit {
+            highlightTask?.cancel()
+        }
+
+        func cancelPendingHighlighting() {
+            highlightTask?.cancel()
+            highlightTask = nil
         }
 
         func textDidChange(_ notification: Notification) {
@@ -4711,7 +4996,7 @@ private struct HighlightedPromptTextEditor: NSViewRepresentable {
             }
 
             text.wrappedValue = textView.string
-            applyHighlighting(to: textView)
+            scheduleHighlighting(for: textView)
         }
 
         func applyText(_ newText: String, to textView: NSTextView) {
@@ -4719,12 +5004,23 @@ private struct HighlightedPromptTextEditor: NSViewRepresentable {
                 return
             }
 
+            cancelPendingHighlighting()
             let selectedRanges = textView.selectedRanges
             isApplyingHighlight = true
             textView.string = newText
             restoreSelection(selectedRanges, in: textView)
             isApplyingHighlight = false
             applyHighlighting(to: textView)
+        }
+
+        private func scheduleHighlighting(for textView: NSTextView) {
+            highlightTask?.cancel()
+            highlightTask = Task { @MainActor [weak self, weak textView] in
+                try? await Task.sleep(for: .milliseconds(130))
+                guard !Task.isCancelled, let self, let textView else { return }
+                self.highlightTask = nil
+                self.applyHighlighting(to: textView)
+            }
         }
 
         private func applyHighlighting(to textView: NSTextView) {
@@ -4783,28 +5079,22 @@ private struct HighlightedPromptTextEditor: NSViewRepresentable {
             pattern: #"\{\{\s*(#if\s+(original|selected_text|translation_language|vocabularies|vocabulary_reference|recent_dictation_context|punctuation_style|punctuation_instruction|remove_filler_words|soften_emotional_language|output_style_instruction|environment_context|active_app_bundle_id|user_identity)(\s*==\s*"[^"]*")?|else|/if)\s*\}\}"#
         )
 
-        private static var baseAttributes: [NSAttributedString.Key: Any] {
-            [
-                .font: NSFont.systemFont(ofSize: 12),
-                .foregroundColor: NSColor.labelColor
-            ]
-        }
+        private static let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.labelColor
+        ]
 
-        private static var variableAttributes: [NSAttributedString.Key: Any] {
-            [
-                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor.controlAccentColor,
-                .backgroundColor: NSColor.controlAccentColor.withAlphaComponent(0.12)
-            ]
-        }
+        private static let variableAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.controlAccentColor,
+            .backgroundColor: NSColor.controlAccentColor.withAlphaComponent(0.12)
+        ]
 
-        private static var controlAttributes: [NSAttributedString.Key: Any] {
-            [
-                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor.systemPurple,
-                .backgroundColor: NSColor.systemPurple.withAlphaComponent(0.10)
-            ]
-        }
+        private static let controlAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.systemPurple,
+            .backgroundColor: NSColor.systemPurple.withAlphaComponent(0.10)
+        ]
     }
 }
 

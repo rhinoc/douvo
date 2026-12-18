@@ -77,6 +77,40 @@ private extension OverlayAppearanceStore.AnimationIntensity {
 }
 
 @MainActor
+final class AccessibilityMotionPreference: ObservableObject {
+    static let shared = AccessibilityMotionPreference()
+
+    @Published private(set) var shouldReduceMotion: Bool
+    private nonisolated(unsafe) var observer: NSObjectProtocol?
+
+    private init() {
+        self.shouldReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        self.observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+
+    deinit {
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    func refresh() {
+        let updated = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if shouldReduceMotion != updated {
+            shouldReduceMotion = updated
+        }
+    }
+}
+
+@MainActor
 private final class OverlayVisibilityState: ObservableObject {
     @Published var isDismissing = false
 }
@@ -191,13 +225,14 @@ final class OverlayPanel {
     private var animationIntensity: OverlayAppearanceStore.AnimationIntensity {
         let selectedIntensity = OverlayAppearanceStore.animationIntensity
         guard selectedIntensity != .none else { return .none }
-        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .reduced : selectedIntensity
+        return AccessibilityMotionPreference.shared.shouldReduceMotion ? .reduced : selectedIntensity
     }
 }
 
 private struct OverlayView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var visibilityState: OverlayVisibilityState
+    @ObservedObject private var motionPreference = AccessibilityMotionPreference.shared
     @AppStorage(OverlayAppearanceStore.showCancelControlKey) private var showCancelControl = true
     @AppStorage(OverlayAppearanceStore.showSubmitControlKey) private var showSubmitControl = true
     @AppStorage(OverlayAppearanceStore.showBorderLightKey) private var showBorderLight = true
@@ -326,10 +361,11 @@ private struct OverlayView: View {
                 )
 
             if waveformStyle == .gpt {
-                GPTFluidOrbView(
-                    activity: currentWaveformSamples.globalLevel,
-                    isActive: currentWaveformSamples.hasSound,
-                    animatesMotion: allowsMotionAnimation
+                LiveGPTFluidOrbView(
+                    audioMeter: appState.audioMeter,
+                    isLoading: isLoading,
+                    isRecording: appState.recordingState == .recording,
+                    animatesMotion: allowsAmbientMotion
                 )
                     .frame(width: overlaySurfaceWidth, height: overlaySurfaceHeight)
                     .clipShape(Capsule())
@@ -339,7 +375,10 @@ private struct OverlayView: View {
 
             Group {
                 if isLoading, surfacePhase == .loading {
-                    spinnerOrPlaceholder(accessibilityLabel: loadingAccessibilityLabel)
+                    spinnerOrPlaceholder(
+                        accessibilityLabel: loadingAccessibilityLabel,
+                        isCompactSurface: true
+                    )
                         .frame(width: overlaySurfaceWidth, height: overlaySurfaceHeight)
                         .transition(.opacity)
                 } else if isLoading || showPillContent {
@@ -389,7 +428,12 @@ private struct OverlayView: View {
                         Button(action: { appState.onCancelTapped?() }) {
                             Image(systemName: "xmark")
                                 .font(.system(size: overlayControlIconSize + 1, weight: .bold))
-                                .foregroundColor(Color.white.opacity(0.76))
+                                .foregroundColor(Color.white.opacity(waveformStyle == .gpt ? 0.90 : 0.76))
+                                .shadow(
+                                    color: waveformStyle == .gpt ? Color.black.opacity(0.28) : .clear,
+                                    radius: waveformStyle == .gpt ? 2 : 0,
+                                    y: 0.5
+                                )
                                 .frame(width: overlayControlButtonSize, height: overlayControlButtonSize)
                                 .contentShape(Rectangle())
                         }
@@ -404,10 +448,12 @@ private struct OverlayView: View {
                 Color.clear
                     .frame(width: overlayWaveformWidth, height: overlayWaveformHeight)
             } else {
-                WaveformView(
-                    levels: isLoading ? silentWaveformLevels : appState.audioLevels,
-                    isActive: appState.recordingState == .recording,
+                LiveWaveformView(
+                    audioMeter: appState.audioMeter,
+                    isLoading: isLoading,
+                    isRecording: appState.recordingState == .recording,
                     style: waveformStyle,
+                    barCount: overlaySize.waveformBarCount,
                     barWidth: overlaySize.waveformBarWidth,
                     maxHeight: overlayWaveformHeight,
                     animatesMotion: allowsMotionAnimation
@@ -461,18 +507,74 @@ private struct OverlayView: View {
     }
 
     @ViewBuilder
-    private func spinnerOrPlaceholder(accessibilityLabel: String) -> some View {
+    private func spinnerOrPlaceholder(
+        accessibilityLabel: String,
+        isCompactSurface: Bool = false
+    ) -> some View {
+        let siriThinkingSize = isCompactSurface
+            ? max(overlayControlButtonSize, overlaySurfaceHeight - 4)
+            : overlayControlButtonSize
         if showSpinner {
-            ProcessingIndicatorView(
-                accessibilityLabel: accessibilityLabel,
-                showsLightEffect: showBorderLight,
-                tint: overlayTint,
-                diameter: loadingIndicatorDiameter,
-                lineWidth: loadingIndicatorLineWidth,
-                animatesMotion: allowsAmbientMotion
-            )
-                .frame(width: overlayControlButtonSize, height: overlayControlButtonSize)
-                .transition(.opacity)
+            if waveformStyle == .siri {
+                SiriThinkingView(animatesMotion: allowsAmbientMotion)
+                    .frame(width: siriThinkingSize, height: siriThinkingSize)
+                    .clipShape(Circle())
+                    .accessibilityLabel(accessibilityLabel)
+                    .transition(.opacity)
+            } else if waveformStyle == .capsules {
+                CapsuleBarsThinkingView(
+                    barWidth: overlaySize.waveformBarWidth,
+                    maxHeight: isCompactSurface
+                        ? max(12, overlaySurfaceHeight * 0.44)
+                        : max(10, overlayControlButtonSize * 0.66),
+                    animatesMotion: allowsAmbientMotion
+                )
+                    .frame(
+                        width: isCompactSurface ? overlaySurfaceHeight : overlayControlButtonSize,
+                        height: isCompactSurface ? overlaySurfaceHeight : overlayControlButtonSize
+                    )
+                    .accessibilityLabel(accessibilityLabel)
+                    .transition(.opacity)
+            } else if waveformStyle == .dots {
+                HalftoneDotsThinkingView(
+                    diameter: isCompactSurface ? max(20, overlaySurfaceHeight * 0.56) : max(14, overlayControlButtonSize * 0.78),
+                    animatesMotion: allowsAmbientMotion
+                )
+                    .frame(
+                        width: isCompactSurface ? overlaySurfaceHeight : overlayControlButtonSize,
+                        height: isCompactSurface ? overlaySurfaceHeight : overlayControlButtonSize
+                    )
+                    .accessibilityLabel(accessibilityLabel)
+                    .transition(.opacity)
+            } else if waveformStyle == .particles {
+                ParticleOrbThinkingView(
+                    radius: isCompactSurface ? max(10, overlaySurfaceHeight * 0.31) : max(7, overlayControlButtonSize * 0.36),
+                    animatesMotion: allowsAmbientMotion
+                )
+                    .frame(
+                        width: isCompactSurface ? overlaySurfaceHeight : overlayControlButtonSize,
+                        height: isCompactSurface ? overlaySurfaceHeight : overlayControlButtonSize
+                    )
+                    .accessibilityLabel(accessibilityLabel)
+                    .transition(.opacity)
+            } else if waveformStyle == .gpt, isCompactSurface {
+                // In compact 42x42 loading mode, the full-bleed GPT sky-cloud orb itself animates thinking.
+                Color.clear
+                    .frame(width: overlaySurfaceHeight, height: overlaySurfaceHeight)
+                    .accessibilityLabel(accessibilityLabel)
+                    .transition(.opacity)
+            } else {
+                ProcessingIndicatorView(
+                    accessibilityLabel: accessibilityLabel,
+                    showsLightEffect: showBorderLight,
+                    tint: overlayTint,
+                    diameter: loadingIndicatorDiameter,
+                    lineWidth: loadingIndicatorLineWidth,
+                    animatesMotion: allowsAmbientMotion
+                )
+                    .frame(width: overlayControlButtonSize, height: overlayControlButtonSize)
+                    .transition(.opacity)
+            }
         } else {
             Color.clear
                 .frame(width: overlayControlButtonSize, height: overlayControlButtonSize)
@@ -497,13 +599,13 @@ private struct OverlayView: View {
 
     private var animationIntensity: OverlayAppearanceStore.AnimationIntensity {
         guard selectedAnimationIntensity != .none else { return .none }
-        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .reduced : selectedAnimationIntensity
+        return motionPreference.shouldReduceMotion ? .reduced : selectedAnimationIntensity
     }
 
     private static var initialAnimationIntensity: OverlayAppearanceStore.AnimationIntensity {
         let selectedIntensity = OverlayAppearanceStore.animationIntensity
         guard selectedIntensity != .none else { return .none }
-        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .reduced : selectedIntensity
+        return AccessibilityMotionPreference.shared.shouldReduceMotion ? .reduced : selectedIntensity
     }
 
     private var allowsOpacityAnimation: Bool {
@@ -519,7 +621,7 @@ private struct OverlayView: View {
     }
 
     private var systemAllowsMotion: Bool {
-        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        !motionPreference.shouldReduceMotion
     }
 
     private func usesCompactLoadingSurface(for state: RecordingState) -> Bool {
@@ -559,20 +661,11 @@ private struct OverlayView: View {
         switch waveformStyle {
         case .siri, .gpt:
             max(overlayControlButtonSize, overlaySurfaceHeight - 8)
+        case .particles:
+            max(overlayControlButtonSize, overlaySurfaceHeight - 10)
         case .capsules, .dots:
             overlayControlButtonSize
         }
-    }
-
-    private var silentWaveformLevels: [Float] {
-        Array(repeating: 0, count: max(appState.audioLevels.count, overlaySize.waveformBarCount))
-    }
-
-    private var currentWaveformSamples: WaveformSamples {
-        WaveformSamples(
-            levels: isLoading ? silentWaveformLevels : appState.audioLevels,
-            isActive: appState.recordingState == .recording
-        )
     }
 
     private var overlaySurfaceWidth: CGFloat {
@@ -796,6 +889,52 @@ private struct OverlayView: View {
     }
 }
 
+private struct LiveGPTFluidOrbView: View {
+    @ObservedObject var audioMeter: AudioMeterState
+    let isLoading: Bool
+    let isRecording: Bool
+    let animatesMotion: Bool
+
+    var body: some View {
+        let activity: CGFloat = isLoading
+            ? 0.15
+            : WaveformSamples(levelsBuffer: audioMeter.snapshot.levelsBuffer, isActive: isRecording).globalLevel
+        GPTFluidOrbView(
+            activity: activity,
+            bands: isLoading ? .zero : audioMeter.snapshot.bands,
+            isActive: isRecording,
+            isThinking: isLoading,
+            animatesMotion: animatesMotion
+        )
+    }
+}
+
+private struct LiveWaveformView: View {
+    @ObservedObject var audioMeter: AudioMeterState
+    let isLoading: Bool
+    let isRecording: Bool
+    let style: OverlayAppearanceStore.WaveformStyle
+    let barCount: Int
+    let barWidth: CGFloat
+    let maxHeight: CGFloat
+    let animatesMotion: Bool
+
+    var body: some View {
+        let levelsBuffer = isLoading
+            ? AudioMeterLevelsBuffer(repeating: 0, count: max(audioMeter.snapshot.levelsBuffer.count, barCount))
+            : audioMeter.snapshot.levelsBuffer
+        WaveformView(
+            levelsBuffer: levelsBuffer,
+            bands: isLoading ? .zero : audioMeter.snapshot.bands,
+            isActive: isRecording,
+            style: style,
+            barWidth: barWidth,
+            maxHeight: maxHeight,
+            animatesMotion: animatesMotion
+        )
+    }
+}
+
 private struct OverlayIconCircle: View {
     let systemName: String
     var fallbackSystemName: String?
@@ -805,6 +944,9 @@ private struct OverlayIconCircle: View {
     var sheenAngle: Angle?
     var diameter: CGFloat = 24
     var tint: Color = .cyan
+
+    @MainActor
+    private static var symbolImageCache: [String: NSImage] = [:]
 
     var body: some View {
         ZStack {
@@ -830,7 +972,7 @@ private struct OverlayIconCircle: View {
                     .blendMode(.screen)
             }
 
-            Image(nsImage: resolvedImage)
+            Image(nsImage: Self.cachedSymbolImage(systemName: systemName, fallbackSystemName: fallbackSystemName))
                 .font(.system(size: iconSize, weight: iconWeight))
                 .foregroundColor(Color.white.opacity(isPrimary ? 0.96 : 0.82))
         }
@@ -838,15 +980,23 @@ private struct OverlayIconCircle: View {
         .contentShape(Circle())
     }
 
-    private var resolvedImage: NSImage {
+    @MainActor
+    private static func cachedSymbolImage(systemName: String, fallbackSystemName: String?) -> NSImage {
+        let cacheKey = "\(systemName)|\(fallbackSystemName ?? "")"
+        if let cached = symbolImageCache[cacheKey] {
+            return cached
+        }
         let names = [systemName, fallbackSystemName].compactMap { $0 }
         for name in names {
             if let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) {
                 image.isTemplate = true
+                symbolImageCache[cacheKey] = image
                 return image
             }
         }
-        return NSImage()
+        let empty = NSImage()
+        symbolImageCache[cacheKey] = empty
+        return empty
     }
 }
 
@@ -855,60 +1005,59 @@ private struct BorderFlowLightView: View {
     let tint: Color
 
     var body: some View {
-        ZStack {
-            Capsule()
-                .strokeBorder(glowGradient.opacity(0.5), lineWidth: 4)
-                .blur(radius: 1.3)
+        Canvas { context, size in
+            let rect = CGRect(origin: .zero, size: size)
+            guard rect.width > 2, rect.height > 2 else { return }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
 
-            Capsule()
-                .inset(by: 0.7)
-                .strokeBorder(innerGlowGradient, lineWidth: 1.8)
-                .blur(radius: 0.75)
-                .opacity(0.82)
+            let outerRect = rect.insetBy(dx: 2.0, dy: 2.0)
+            let outerPath = Path(
+                roundedRect: outerRect,
+                cornerRadius: min(outerRect.width, outerRect.height) * 0.5
+            )
+            context.stroke(
+                outerPath,
+                with: .conicGradient(outerGlowGradient, center: center, angle: angle),
+                lineWidth: 4.0
+            )
 
-            Capsule()
-                .strokeBorder(coreGradient, lineWidth: 1.15)
+            let innerRect = rect.insetBy(dx: 1.6, dy: 1.6)
+            let innerPath = Path(
+                roundedRect: innerRect,
+                cornerRadius: min(innerRect.width, innerRect.height) * 0.5
+            )
+            context.stroke(
+                innerPath,
+                with: .conicGradient(innerGlowGradient, center: center, angle: angle),
+                lineWidth: 1.9
+            )
+
+            let coreRect = rect.insetBy(dx: 0.575, dy: 0.575)
+            let corePath = Path(
+                roundedRect: coreRect,
+                cornerRadius: min(coreRect.width, coreRect.height) * 0.5
+            )
+            context.stroke(
+                corePath,
+                with: .conicGradient(coreGradient, center: center, angle: angle),
+                lineWidth: 1.15
+            )
         }
-        .compositingGroup()
         .blendMode(.screen)
         .clipShape(Capsule(), style: FillStyle(antialiased: true))
         .allowsHitTesting(false)
     }
 
-    private var glowGradient: AngularGradient {
-        AngularGradient(
-            stops: gradientStops(
-                base: 0.02,
-                cyan: 0.1,
-                white: 0.18
-            ),
-            center: .center,
-            angle: angle
-        )
+    private var outerGlowGradient: Gradient {
+        Gradient(stops: gradientStops(base: 0.01, cyan: 0.05, white: 0.09))
     }
 
-    private var coreGradient: AngularGradient {
-        AngularGradient(
-            stops: gradientStops(
-                base: 0.035,
-                cyan: 0.16,
-                white: 0.32
-            ),
-            center: .center,
-            angle: angle
-        )
+    private var innerGlowGradient: Gradient {
+        Gradient(stops: gradientStops(base: 0.008, cyan: 0.123, white: 0.23))
     }
 
-    private var innerGlowGradient: AngularGradient {
-        AngularGradient(
-            stops: gradientStops(
-                base: 0.01,
-                cyan: 0.15,
-                white: 0.28
-            ),
-            center: .center,
-            angle: angle
-        )
+    private var coreGradient: Gradient {
+        Gradient(stops: gradientStops(base: 0.035, cyan: 0.16, white: 0.32))
     }
 
     private func gradientStops(
@@ -1074,7 +1223,8 @@ private extension View {
 }
 
 private struct WaveformView: View {
-    let levels: [Float]
+    let levelsBuffer: AudioMeterLevelsBuffer
+    let bands: AudioBandLevels
     let isActive: Bool
     let style: OverlayAppearanceStore.WaveformStyle
     let barWidth: CGFloat
@@ -1082,16 +1232,23 @@ private struct WaveformView: View {
     let animatesMotion: Bool
 
     var body: some View {
-        let samples = WaveformSamples(levels: levels, isActive: isActive)
+        let samples = WaveformSamples(levelsBuffer: levelsBuffer, isActive: isActive)
         GeometryReader { geo in
             switch style {
             case .capsules:
                 capsuleBars(in: geo.size, samples: samples)
             case .dots:
-                dotMatrix(in: geo.size, samples: samples)
+                halftoneDotMatrix(in: geo.size, samples: samples)
+            case .particles:
+                ParticleHelixView(
+                    samples: samples,
+                    animatesMotion: animatesMotion
+                )
+                .frame(width: geo.size.width, height: geo.size.height)
             case .siri:
                 SiriRibbonView(
                     activity: samples.globalLevel,
+                    bands: bands,
                     isActive: samples.hasSound,
                     animatesMotion: animatesMotion
                 )
@@ -1101,11 +1258,6 @@ private struct WaveformView: View {
         }
         .frame(height: maxHeight)
         .mask(waveformEdgeFade)
-        .animation(animatesLevelChanges ? .linear(duration: 0.025) : nil, value: levels)
-    }
-
-    private var animatesLevelChanges: Bool {
-        animatesMotion && style == .capsules
     }
 
     private func dynamicSpacing(for width: CGFloat, itemWidth: CGFloat, sampleCount: Int) -> CGFloat {
@@ -1114,87 +1266,82 @@ private struct WaveformView: View {
 
     private func capsuleBars(in size: CGSize, samples: WaveformSamples) -> some View {
         let spacing = dynamicSpacing(for: size.width, itemWidth: barWidth, sampleCount: samples.count)
-        return HStack(alignment: .center, spacing: spacing) {
-            ForEach(Array(samples.levels.enumerated()), id: \.offset) { _, level in
+        return Canvas { context, canvasSize in
+            let count = samples.count
+            guard count > 0 else { return }
+            let totalWidth = CGFloat(count) * barWidth + CGFloat(max(0, count - 1)) * spacing
+            let startX = (canvasSize.width - totalWidth) * 0.5
+            let centerY = canvasSize.height * 0.5
+            let cornerRadius = barWidth * 0.5
+
+            for index in 0..<count {
+                let level = samples.clampedLevel(at: index)
                 let activity = visualActivity(for: level)
                 let opacity = WaveformResponse.inactivePrimaryOpacity
                     + (WaveformResponse.activePrimaryOpacity - WaveformResponse.inactivePrimaryOpacity) * Double(activity)
-                Capsule()
-                    .fill(Color.white.opacity(opacity))
-                    .frame(
-                        width: barWidth,
-                        height: WaveformResponse.barHeight(
-                            for: level,
-                            in: size.height,
-                            minimumHeight: barWidth,
-                            activity: activity
-                        )
+                let barHeight = WaveformResponse.barHeight(
+                    for: level,
+                    in: canvasSize.height,
+                    minimumHeight: barWidth,
+                    activity: activity
+                )
+                let rect = CGRect(
+                    x: startX + CGFloat(index) * (barWidth + spacing),
+                    y: centerY - barHeight * 0.5,
+                    width: barWidth,
+                    height: barHeight
+                )
+                let path = Path(
+                    roundedRect: rect,
+                    cornerRadius: min(cornerRadius, barHeight * 0.5)
+                )
+                context.fill(path, with: .color(Color.white.opacity(opacity)))
+            }
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func halftoneDotMatrix(in size: CGSize, samples: WaveformSamples) -> some View {
+        let rows = 5
+        let midRow = CGFloat(rows - 1) / 2
+        let pitchY = min(4.5, max(3.4, size.height / (CGFloat(rows) + 0.5)))
+        let pitchX = pitchY
+        let columnCount = max(8, min(samples.count, Int(((size.width - pitchX * 0.4) / pitchX).rounded(.down)) + 1))
+        let sizeScale = max(0.76, min(1.05, pitchY / 4.3))
+
+        return Canvas { context, canvasSize in
+            let totalW = CGFloat(max(0, columnCount - 1)) * pitchX
+            let totalH = CGFloat(rows - 1) * pitchY
+            let startX = (canvasSize.width - totalW) * 0.5
+            let startY = (canvasSize.height - totalH) * 0.5
+
+            for col in 0..<columnCount {
+                let u = columnCount > 1 ? CGFloat(col) / CGFloat(columnCount - 1) : 0.5
+                let level = samples.suffixLevel(at: col, suffixCount: columnCount)
+                let edge = max(0.25, min(1, min(u / 0.10, (1 - u) / 0.10)))
+                let cx = startX + CGFloat(col) * pitchX
+
+                for row in 0..<rows {
+                    let cy = startY + CGFloat(row) * pitchY
+                    let distR = abs(CGFloat(row) - midRow) / max(midRow, 1)
+                    let reach = 0.18 + level * 1.05
+                    let coverage = max(0, min(1, (reach - distR) / 0.52))
+                    let restCenter: CGFloat = row == Int(midRow) ? 0.24 : 0.08
+                    let weight = max(restCenter, coverage * (0.30 + 0.70 * level)) * edge
+
+                    let diameter = (0.85 + weight * 2.25) * sizeScale
+                    let alpha = Double(0.20 + 0.78 * weight)
+                    let rect = CGRect(
+                        x: cx - diameter * 0.5,
+                        y: cy - diameter * 0.5,
+                        width: diameter,
+                        height: diameter
                     )
-            }
-        }
-        .frame(width: size.width, height: size.height, alignment: .center)
-    }
-
-    private func dotMatrix(in size: CGSize, samples: WaveformSamples) -> some View {
-        let dotRows = 7
-        let verticalGap = min(1.25, max(0.8, size.height / 22))
-        let dotSize = max(1.5, min(2.4, (size.height - verticalGap * CGFloat(dotRows - 1)) / CGFloat(dotRows)))
-        let columnCount = dotColumnCount(width: size.width, dotSize: dotSize, samples: samples)
-        let levels = samples.discreteLevels(suffixCount: columnCount)
-        let horizontalGap = dotHorizontalGap(width: size.width, dotSize: dotSize, columnCount: columnCount)
-        return HStack(alignment: .center, spacing: horizontalGap) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
-                VStack(spacing: verticalGap) {
-                    ForEach(0..<dotRows, id: \.self) { row in
-                        Circle()
-                            .fill(Color.white.opacity(dotOpacity(row: row, rowCount: dotRows, level: level)))
-                            .frame(width: dotSize, height: dotSize)
-                    }
+                    context.fill(Path(ellipseIn: rect), with: .color(Color.white.opacity(alpha)))
                 }
-                .frame(width: dotSize, height: size.height, alignment: .center)
             }
         }
-        .frame(width: size.width, height: size.height, alignment: .center)
-    }
-
-    private func dotColumnCount(width: CGFloat, dotSize: CGFloat, samples: WaveformSamples) -> Int {
-        let minimumGap: CGFloat = 0.9
-        let capacity = max(1, Int(((width + minimumGap) / (dotSize + minimumGap)).rounded(.down)))
-        return min(capacity, max(1, samples.count))
-    }
-
-    private func dotHorizontalGap(width: CGFloat, dotSize: CGFloat, columnCount: Int) -> CGFloat {
-        guard columnCount > 1 else { return 0 }
-        let availableSpacing = (width - dotSize * CGFloat(columnCount)) / CGFloat(columnCount - 1)
-        return max(0.9, min(2.4, availableSpacing))
-    }
-
-    private func dotOpacity(row: Int, rowCount: Int, level: CGFloat) -> Double {
-        let midpoint = CGFloat(rowCount - 1) / 2
-        let distance = abs(CGFloat(row) - midpoint) / max(midpoint, 1)
-        let isCenterRow = row == Int(midpoint.rounded())
-        let inactiveOpacity: CGFloat = isCenterRow ? WaveformResponse.inactiveDotCenterOpacity : 0
-        let activity = smoothstep(
-            edge0: WaveformResponse.soundThreshold,
-            edge1: WaveformResponse.residualActivityThreshold,
-            x: level
-        )
-        guard activity > 0.001 else { return Double(inactiveOpacity) }
-
-        let band = 0.08 + pow(level, 0.70) * 0.92
-        let edgeWidth: CGFloat = 0.18
-        let coverage = 1 - smoothstep(edge0: band, edge1: band + edgeWidth, x: distance)
-        let baseline = isCenterRow ? WaveformResponse.activeDotCenterBaselineOpacity : 0
-        guard coverage > 0.001 else {
-            return Double(inactiveOpacity + (baseline - inactiveOpacity) * activity)
-        }
-
-        let rowFalloff = 1 - distance * 0.28
-        let activeOpacity = max(baseline, min(
-            WaveformResponse.maximumDotOpacity,
-            WaveformResponse.dotCoverageBaseOpacity + coverage * rowFalloff * WaveformResponse.dotCoverageOpacityScale
-        ))
-        return Double(inactiveOpacity + (activeOpacity - inactiveOpacity) * activity)
+        .frame(width: size.width, height: size.height)
     }
 
     private func smoothstep(edge0: CGFloat, edge1: CGFloat, x: CGFloat) -> CGFloat {
@@ -1227,11 +1374,307 @@ private struct WaveformView: View {
     }
 }
 
+private struct CapsuleBarsThinkingView: View {
+    let barWidth: CGFloat
+    let maxHeight: CGFloat
+    let animatesMotion: Bool
+
+    private static let barCount = 5
+    private static let staticProfile: [CGFloat] = [0.22, 0.56, 0.92, 0.56, 0.22]
+
+    var body: some View {
+        if animatesMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                bars(at: timeline.date.timeIntervalSinceReferenceDate)
+            }
+        } else {
+            bars(profile: Self.staticProfile)
+        }
+    }
+
+    private func bars(at time: TimeInterval) -> some View {
+        let phase = (time * 1.45).truncatingRemainder(dividingBy: 1.0)
+        let profile = (0..<Self.barCount).map { index -> CGFloat in
+            let u = Double(index) / Double(max(1, Self.barCount - 1))
+            let distance = abs(u - phase)
+            let wrappedDistance = min(distance, 1.0 - distance)
+            let pulse = exp(-pow(wrappedDistance / 0.24, 2.0))
+            return CGFloat(0.14 + 0.86 * pulse)
+        }
+        return bars(profile: profile)
+    }
+
+    private func bars(profile: [CGFloat]) -> some View {
+        let spacing = max(1.8, barWidth * 1.15)
+        let minHeight = barWidth
+        return HStack(alignment: .center, spacing: spacing) {
+            ForEach(Array(profile.enumerated()), id: \.offset) { _, value in
+                let clamped = max(0, min(1, value))
+                let opacity = WaveformResponse.inactivePrimaryOpacity
+                    + (WaveformResponse.activePrimaryOpacity - WaveformResponse.inactivePrimaryOpacity) * Double(clamped)
+                Capsule()
+                    .fill(Color.white.opacity(opacity))
+                    .frame(
+                        width: barWidth,
+                        height: minHeight + clamped * max(0, maxHeight - minHeight)
+                    )
+            }
+        }
+    }
+}
+
+private struct HalftoneDotsThinkingView: View {
+    let diameter: CGFloat
+    let animatesMotion: Bool
+
+    private static let gridSize = 5
+
+    var body: some View {
+        if animatesMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                canvas(time: timeline.date.timeIntervalSinceReferenceDate)
+            }
+        } else {
+            canvas(time: 0.35)
+        }
+    }
+
+    private func canvas(time: TimeInterval) -> some View {
+        Canvas { context, size in
+            let step = diameter / CGFloat(Self.gridSize - 1)
+            let scale = max(0.72, min(1.05, step / 4.4))
+            let originX = (size.width - diameter) * 0.5
+            let originY = (size.height - diameter) * 0.5
+            let t = Float(time)
+
+            for col in 0..<Self.gridSize {
+                for row in 0..<Self.gridSize {
+                    let dx = (Float(col) - 2.0) / 2.0
+                    let dy = (Float(row) - 2.0) / 2.0
+                    let radial = sqrtf(dx * dx + dy * dy)
+                    guard radial <= 1.25 else { continue }
+
+                    let weight: Float
+                    if animatesMotion {
+                        let ripple = 0.5 + 0.5 * sin(t * 5.2 - radial * 4.2)
+                        weight = 0.18 + 0.82 * pow(ripple, 1.8)
+                    } else {
+                        weight = max(0.22, 0.92 - radial * 0.52)
+                    }
+
+                    let dotDiameter = (0.85 + CGFloat(weight) * 2.25) * scale
+                    let alpha = Double(0.20 + 0.78 * weight)
+                    let cx = originX + CGFloat(col) * step
+                    let cy = originY + CGFloat(row) * step
+                    let rect = CGRect(
+                        x: cx - dotDiameter * 0.5,
+                        y: cy - dotDiameter * 0.5,
+                        width: dotDiameter,
+                        height: dotDiameter
+                    )
+                    context.fill(Path(ellipseIn: rect), with: .color(Color.white.opacity(alpha)))
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private final class ParticleHelixPhaseState: ObservableObject {
+    var phase: Float = 0
+    var smoothedLevel: Float = 0
+    var lastDate: Date?
+
+    func advance(to date: Date, targetLevel: Float) -> Float {
+        let dt: Float
+        if let lastDate {
+            dt = Float(max(1.0 / 240.0, min(0.05, date.timeIntervalSince(lastDate))))
+        } else {
+            dt = 1.0 / 60.0
+        }
+        lastDate = date
+
+        let tau: Float = targetLevel > smoothedLevel ? 0.035 : 0.10
+        smoothedLevel += (targetLevel - smoothedLevel) * (1 - exp(-dt / tau))
+        phase += dt * (2.6 + smoothedLevel * 7.2)
+        if phase > 10_000 {
+            phase.formTruncatingRemainder(dividingBy: Float.pi * 2)
+        }
+        return phase
+    }
+}
+
+private struct ParticleHelixView: View {
+    let samples: WaveformSamples
+    let animatesMotion: Bool
+
+    @StateObject private var phaseState = ParticleHelixPhaseState()
+
+    private struct ProjectedDot {
+        let x: CGFloat
+        let y: CGFloat
+        let z: Float
+        let radius: CGFloat
+        let alpha: Double
+    }
+
+    var body: some View {
+        if animatesMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                canvas(date: timeline.date)
+            }
+        } else {
+            canvas(date: nil)
+        }
+    }
+
+    private func canvas(date: Date?) -> some View {
+        let targetLevel = Float(samples.globalLevel)
+        return Canvas { context, size in
+            let phase: Float = if let date {
+                phaseState.advance(to: date, targetLevel: targetLevel)
+            } else {
+                0.4
+            }
+            let cols = max(18, min(28, Int((size.width / 3.4).rounded())))
+            let strands = 3
+            let spanW = max(10, size.width - 4)
+            let maxAmp = max(4, size.height * 0.5 - 2.2)
+            let sizeScale = max(0.75, min(1.05, size.height / 26))
+            let centerY = size.height * 0.5
+
+            var dots: [ProjectedDot] = []
+            dots.reserveCapacity(cols * strands)
+
+            for col in 0..<cols {
+                let u = cols > 1 ? Float(col) / Float(cols - 1) : 0.5
+                let level = Float(samples.level(at: CGFloat(u)))
+                let edge = sin(u * Float.pi)
+                let x = size.width * 0.5 + CGFloat(u - 0.5) * spanW
+
+                for strand in 0..<strands {
+                    let strandOffset = Float(strand) * (Float.pi * 2 / Float(strands))
+                    let angle = u * 7.5 - phase * 1.05 + strandOffset
+                    let radius = (0.14 + level * 0.92) * (0.28 + 0.72 * edge)
+                    let yNorm = sin(angle) * radius
+                    let zNorm = cos(angle)
+                    let depth = (zNorm + 1) * 0.5
+
+                    let dotRadius = (0.72 + CGFloat(depth) * 1.02 + CGFloat(level) * 0.34) * sizeScale
+                    let alpha = Double((0.16 + 0.80 * pow(depth, 1.25)) * max(0.25, edge))
+                    dots.append(ProjectedDot(
+                        x: x,
+                        y: centerY + CGFloat(yNorm) * maxAmp,
+                        z: zNorm,
+                        radius: dotRadius,
+                        alpha: alpha
+                    ))
+                }
+            }
+
+            dots.sort { $0.z < $1.z }
+            for dot in dots {
+                let rect = CGRect(
+                    x: dot.x - dot.radius,
+                    y: dot.y - dot.radius,
+                    width: dot.radius * 2,
+                    height: dot.radius * 2
+                )
+                context.fill(Path(ellipseIn: rect), with: .color(Color.white.opacity(dot.alpha)))
+            }
+        }
+    }
+}
+
+struct ParticleOrbThinkingView: View {
+    let radius: CGFloat
+    let animatesMotion: Bool
+
+    static let dotCount = 56
+    private static let goldenAngle = Float.pi * (3.0 - sqrtf(5.0))
+    static let unitSpherePoints: [SIMD3<Float>] = (0..<dotCount).map { index in
+        let y0 = 1.0 - (Float(index) / Float(dotCount - 1)) * 2.0
+        let sliceRadius = sqrtf(max(0, 1.0 - y0 * y0))
+        let theta = goldenAngle * Float(index)
+        return SIMD3<Float>(cosf(theta) * sliceRadius, y0, sinf(theta) * sliceRadius)
+    }
+
+    private struct SphereDot {
+        let x: CGFloat
+        let y: CGFloat
+        let z: Float
+        let radius: CGFloat
+        let alpha: Double
+    }
+
+    var body: some View {
+        if animatesMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                canvas(time: timeline.date.timeIntervalSinceReferenceDate)
+            }
+        } else {
+            canvas(time: 0.45)
+        }
+    }
+
+    private func canvas(time: TimeInterval) -> some View {
+        Canvas { context, size in
+            let t = Float(time)
+            let rotY = animatesMotion ? t * 1.35 : 0.45
+            let rotX = animatesMotion ? sin(t * 0.7) * 0.45 : 0.25
+            let breathe: Float = animatesMotion ? (1.0 + 0.08 * sin(t * 3.8)) : 1.0
+            let cosY = cos(rotY)
+            let sinY = sin(rotY)
+            let cosX = cos(rotX)
+            let sinX = sin(rotX)
+            let centerX = size.width * 0.5
+            let centerY = size.height * 0.5
+            let scale = max(0.68, min(1.05, radius / 13.0))
+
+            var dots: [SphereDot] = []
+            dots.reserveCapacity(Self.dotCount)
+
+            for point in Self.unitSpherePoints {
+                let x0 = point.x
+                let y0 = point.y
+                let z0 = point.z
+
+                let x1 = x0 * cosY + z0 * sinY
+                let z1 = -x0 * sinY + z0 * cosY
+                let y2 = y0 * cosX - z1 * sinX
+                let z2 = y0 * sinX + z1 * cosX
+
+                let depth = (z2 + 1.0) * 0.5
+                let dotRadius = (0.72 + CGFloat(depth) * 1.10) * scale
+                let alpha = Double(0.14 + 0.84 * pow(depth, 1.3))
+                dots.append(SphereDot(
+                    x: centerX + CGFloat(x1 * breathe) * radius,
+                    y: centerY + CGFloat(y2 * breathe) * radius,
+                    z: z2,
+                    radius: dotRadius,
+                    alpha: alpha
+                ))
+            }
+
+            dots.sort { $0.z < $1.z }
+            for dot in dots {
+                let rect = CGRect(
+                    x: dot.x - dot.radius,
+                    y: dot.y - dot.radius,
+                    width: dot.radius * 2,
+                    height: dot.radius * 2
+                )
+                context.fill(Path(ellipseIn: rect), with: .color(Color.white.opacity(dot.alpha)))
+            }
+        }
+    }
+}
+
 private enum WaveformResponse {
     static let recentSampleCount = 5
     static let soundThreshold: CGFloat = 0.001
     static let activePrimaryOpacity = 0.96
-    static let inactivePrimaryOpacity = 0.42
+    static let inactivePrimaryOpacity = 0.36
 
     static let inactiveDotCenterOpacity = 0.30
     static let activeDotCenterBaselineOpacity = 0.42
@@ -1267,7 +1710,7 @@ private enum WaveformResponse {
         minimumHeight: CGFloat,
         activity: CGFloat
     ) -> CGFloat {
-        let eased = pow(level, 0.78)
+        let eased = pow(level, 0.90)
         let activeHeight = minimumHeight + eased * (maxHeight - minimumHeight)
         return minimumHeight + (activeHeight - minimumHeight) * activity
     }
@@ -1275,7 +1718,7 @@ private enum WaveformResponse {
 }
 
 private struct WaveformSamples {
-    let levels: [CGFloat]
+    let levelsBuffer: AudioMeterLevelsBuffer
     let hasSound: Bool
     let peak: CGFloat
     let average: CGFloat
@@ -1284,7 +1727,7 @@ private struct WaveformSamples {
     let recentAverage: CGFloat
 
     var count: Int {
-        levels.count
+        levelsBuffer.count
     }
 
     var globalLevel: CGFloat {
@@ -1296,40 +1739,73 @@ private struct WaveformSamples {
     }
 
     init(levels: [Float], isActive: Bool) {
-        let clampedLevels = levels.map { CGFloat(max(0, min(1, $0))) }
-        let recentLevels = WaveformResponse.recentLevels(from: clampedLevels)
-        self.levels = clampedLevels
-        self.peak = clampedLevels.max() ?? 0
-        self.average = clampedLevels.reduce(0, +) / CGFloat(max(clampedLevels.count, 1))
-        self.current = clampedLevels.last ?? 0
-        self.recentPeak = recentLevels.max() ?? 0
-        self.recentAverage = recentLevels.reduce(0, +) / CGFloat(max(recentLevels.count, 1))
-        self.hasSound = WaveformResponse.hasSound(isActive: isActive, recentPeak: recentPeak)
+        self.init(levelsBuffer: AudioMeterLevelsBuffer(levels: levels), isActive: isActive)
     }
 
-    func discreteLevels(suffixCount: Int) -> [CGFloat] {
-        guard !levels.isEmpty else { return [0] }
-        let count = max(1, min(suffixCount, levels.count))
-        return Array(levels.suffix(count))
+    init(levelsBuffer: AudioMeterLevelsBuffer, isActive: Bool) {
+        self.levelsBuffer = levelsBuffer
+        let totalCount = levelsBuffer.count
+        let recentCount = min(WaveformResponse.recentSampleCount, totalCount)
+        let recentStart = totalCount - recentCount
+
+        var maxVal: CGFloat = 0
+        var sumVal: CGFloat = 0
+        var recentMaxVal: CGFloat = 0
+        var recentSumVal: CGFloat = 0
+        var lastVal: CGFloat = 0
+
+        for index in 0..<totalCount {
+            let value = CGFloat(max(0, min(1, levelsBuffer[index])))
+            if value > maxVal { maxVal = value }
+            sumVal += value
+            if index >= recentStart {
+                if value > recentMaxVal { recentMaxVal = value }
+                recentSumVal += value
+            }
+            if index == totalCount - 1 {
+                lastVal = value
+            }
+        }
+
+        self.peak = maxVal
+        self.average = sumVal / CGFloat(max(totalCount, 1))
+        self.current = lastVal
+        self.recentPeak = recentMaxVal
+        self.recentAverage = recentSumVal / CGFloat(max(recentCount, 1))
+        self.hasSound = WaveformResponse.hasSound(isActive: isActive, recentPeak: recentMaxVal)
+    }
+
+    func clampedLevel(at index: Int) -> CGFloat {
+        guard index >= 0, index < levelsBuffer.count else { return 0 }
+        return CGFloat(max(0, min(1, levelsBuffer[index])))
+    }
+
+    func suffixLevel(at column: Int, suffixCount: Int) -> CGFloat {
+        guard levelsBuffer.count > 0 else { return 0 }
+        let count = max(1, min(suffixCount, levelsBuffer.count))
+        let start = levelsBuffer.count - count
+        let clampedCol = min(count - 1, max(0, column))
+        return clampedLevel(at: start + clampedCol)
     }
 
     func level(at column: Int, count columnCount: Int) -> CGFloat {
-        guard columnCount > 1 else { return levels.first ?? 0 }
+        guard columnCount > 1 else { return clampedLevel(at: 0) }
         let progress = CGFloat(column) / CGFloat(columnCount - 1)
         return level(at: progress)
     }
 
     func level(at progress: CGFloat) -> CGFloat {
-        guard let firstLevel = levels.first else { return 0 }
-        guard levels.count > 1 else { return firstLevel }
+        let count = levelsBuffer.count
+        guard count > 0 else { return 0 }
+        guard count > 1 else { return clampedLevel(at: 0) }
 
         let clampedProgress = max(0, min(1, progress))
-        let scaledIndex = clampedProgress * CGFloat(levels.count - 1)
-        let lowerIndex = min(levels.count - 1, max(0, Int(floor(scaledIndex))))
-        let upperIndex = min(levels.count - 1, lowerIndex + 1)
+        let scaledIndex = clampedProgress * CGFloat(count - 1)
+        let lowerIndex = min(count - 1, max(0, Int(floor(scaledIndex))))
+        let upperIndex = min(count - 1, lowerIndex + 1)
         let fraction = scaledIndex - CGFloat(lowerIndex)
-        let lowerValue = levels[lowerIndex]
-        let upperValue = levels[upperIndex]
+        let lowerValue = clampedLevel(at: lowerIndex)
+        let upperValue = clampedLevel(at: upperIndex)
         return lowerValue + (upperValue - lowerValue) * fraction
     }
 }

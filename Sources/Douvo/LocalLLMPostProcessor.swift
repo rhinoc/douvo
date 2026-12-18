@@ -84,7 +84,11 @@ struct LocalLLMModel: Hashable, Identifiable, Sendable {
     init?(
         rawValue: String
     ) {
-        guard let model = Self.allCases.first(where: { $0.rawValue == rawValue }) else {
+        if let builtIn = Self.builtInCasesByRawValue[rawValue] {
+            self = builtIn
+            return
+        }
+        guard let model = LocalLLMSettingsStore.customModels.first(where: { $0.rawValue == rawValue }) else {
             return nil
         }
         self = model
@@ -143,7 +147,11 @@ struct LocalLLMModel: Hashable, Identifiable, Sendable {
         promptFormat: .spark2_5
     )
     static var allCases: [LocalLLMModel] {
-        builtInCases + LocalLLMSettingsStore.customModels
+        let custom = LocalLLMSettingsStore.customModels
+        if custom.isEmpty {
+            return builtInCases
+        }
+        return builtInCases + custom
     }
 
     static func localDirectory(
@@ -230,6 +238,10 @@ struct LocalLLMModel: Hashable, Identifiable, Sendable {
         .qwen35EightBit2B,
         .quality
     ]
+
+    private static let builtInCasesByRawValue: [String: LocalLLMModel] = Dictionary(
+        uniqueKeysWithValues: builtInCases.map { ($0.rawValue, $0) }
+    )
 
     private var isHuggingFaceModelDownloaded: Bool {
         guard let cacheURL else { return false }
@@ -349,11 +361,36 @@ struct LocalLLMPromptConfiguration: Sendable {
         )
     }
 
-    static var current: LocalLLMPromptConfiguration {
-        let environmentSnapshot = PromptEnvironmentContext.capture()
+    static let multiRouteSystemPromptAddition = """
+    # 多路 ASR 合并
+    - 本次输入包含多路 ASR 识别结果；请综合所有信号，合并成一个最终文本
+    - 各路内容可能有重叠、漏字、错词或标点差异；优先保留共同语义
+    - 用其他结果补足明显漏识别或错识别的片段
+    - 不要重复输出同一内容
+    - 不要输出“识别结果”“Web”“Android”“Bage Shuo”“叭哥说”“Chatterfly”等输入标签
+    """
+
+    static func fromSettings(
+        contextSnapshot: DictationContextSnapshot,
+        selectedText: String = "",
+        translationLanguage: String = "",
+        isMultiRoute: Bool = false
+    ) -> LocalLLMPromptConfiguration {
+        let baseSystemPrompt = LocalLLMSettingsStore.systemPrompt
+        let systemPromptTemplate = isMultiRoute
+            ? "\(baseSystemPrompt)\n\n\(multiRouteSystemPromptAddition)"
+            : baseSystemPrompt
+        let userPromptTemplate = isMultiRoute
+            ? LocalLLMSettingsStore.dynamicContextUserPromptPrefix + """
+            多路 ASR 输入：
+            {{original}}
+
+            只输出合并后的最终正文：
+            """
+            : LocalLLMSettingsStore.userPromptTemplate
         return LocalLLMPromptConfiguration(
-            systemPromptTemplate: LocalLLMSettingsStore.systemPrompt,
-            userPromptTemplate: LocalLLMSettingsStore.userPromptTemplate,
+            systemPromptTemplate: systemPromptTemplate,
+            userPromptTemplate: userPromptTemplate,
             vocabulary: LocalLLMSettingsStore.effectiveVocabulary,
             punctuationStyle: LocalLLMSettingsStore.punctuationStyle,
             removeFillerWords: LocalLLMSettingsStore.removeFillerWords,
@@ -361,11 +398,23 @@ struct LocalLLMPromptConfiguration: Sendable {
             outputStyle: LocalLLMSettingsStore.outputStyle,
             outputStyleStrength: LocalLLMSettingsStore.outputStyleStrength,
             customOutputStyleInstruction: LocalLLMSettingsStore.customOutputStyleInstruction,
-            environmentContext: environmentSnapshot.text,
-            activeAppBundleID: environmentSnapshot.activeAppBundleID,
+            environmentContext: contextSnapshot.environmentContext,
+            activeAppBundleID: contextSnapshot.activeAppBundleID,
             userIdentity: LocalLLMSettingsStore.userIdentity,
-            selectedText: "",
-            translationLanguage: ""
+            selectedText: selectedText,
+            translationLanguage: translationLanguage,
+            recentDictationContext: contextSnapshot.recentDictationContext
+        )
+    }
+
+    static var current: LocalLLMPromptConfiguration {
+        let environmentSnapshot = PromptEnvironmentContext.capture()
+        return fromSettings(
+            contextSnapshot: DictationContextSnapshot(
+                environmentContext: environmentSnapshot.text,
+                recentDictationContext: "",
+                activeAppBundleID: environmentSnapshot.activeAppBundleID
+            )
         )
     }
 }
@@ -450,10 +499,58 @@ enum LocalLLMPrefixCacheStatus: String, Sendable {
     case fallback
 }
 
+struct LocalLLMPrefixLRUCache<Key: Hashable, Value> {
+    private var entries: [(key: Key, value: Value)] = []
+    let capacity: Int
+
+    init(capacity: Int = 4) {
+        self.capacity = max(1, capacity)
+    }
+
+    var count: Int { entries.count }
+
+    var keys: [Key] { entries.map(\.key) }
+
+    mutating func get(_ key: Key) -> Value? {
+        guard let index = entries.firstIndex(where: { $0.key == key }) else {
+            return nil
+        }
+        let entry = entries.remove(at: index)
+        entries.append(entry)
+        return entry.value
+    }
+
+    func contains(_ key: Key) -> Bool {
+        entries.contains(where: { $0.key == key })
+    }
+
+    mutating func insert(_ value: Value, forKey key: Key) {
+        if let index = entries.firstIndex(where: { $0.key == key }) {
+            entries.remove(at: index)
+        } else if entries.count >= capacity {
+            entries.removeFirst(entries.count - capacity + 1)
+        }
+        entries.append((key: key, value: value))
+    }
+
+    @discardableResult
+    mutating func removeAll(where shouldRemove: (Key) -> Bool) -> Int {
+        let before = entries.count
+        entries.removeAll(where: { shouldRemove($0.key) })
+        return before - entries.count
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+    }
+}
+
 actor LocalLLMPostProcessor {
     static let shared = LocalLLMPostProcessor()
     typealias ProgressHandler = @Sendable (Double) -> Void
     static let mlxCacheLimitBytes = 512 * 1024 * 1024
+    static let systemPrefixCacheCapacity = 4
+    static let defaultIdleCacheReclaimDelayNanoseconds: UInt64 = 90_000_000_000
     private enum State {
         case idle
         case loading(UUID, Task<ModelContainer, Error>)
@@ -472,7 +569,7 @@ actor LocalLLMPostProcessor {
         }
     }
 
-    private final class PrefixCacheBox: @unchecked Sendable {
+    final class PrefixCacheBox: @unchecked Sendable {
         let caches: [KVCache]
 
         init(_ caches: [KVCache]) {
@@ -480,10 +577,20 @@ actor LocalLLMPostProcessor {
         }
     }
 
+    struct ClonedSystemPrefix: Sendable {
+        let prefixTokens: [Int]
+        let cacheBox: PrefixCacheBox
+    }
+
     private struct CachedSystemPrefix {
         let key: LocalLLMPrefixCacheKey
         let prefixTokens: [Int]
         let cacheBox: PrefixCacheBox
+    }
+
+    private struct InFlightPrefixBuild {
+        let id: UUID
+        let task: Task<CachedSystemPrefix?, Error>
     }
 
     private struct GenerationOutput {
@@ -498,7 +605,11 @@ actor LocalLLMPostProcessor {
     static let prefixSentinelB = "OMEGA_SENTINEL_B"
 
     private var states: [LocalLLMModel: State] = [:]
-    private var cachedSystemPrefix: CachedSystemPrefix?
+    private var systemPrefixCache = LocalLLMPrefixLRUCache<LocalLLMPrefixCacheKey, CachedSystemPrefix>(
+        capacity: LocalLLMPostProcessor.systemPrefixCacheCapacity
+    )
+    private var inFlightPrefixBuilds: [LocalLLMPrefixCacheKey: InFlightPrefixBuild] = [:]
+    private var idleReclaimTask: Task<Void, Never>?
     private var runtimeUnavailableReason: String?
 
     private init() {
@@ -629,7 +740,12 @@ actor LocalLLMPostProcessor {
             )
         }
 
-        let isDownloaded = model.isDownloaded
+        let isDownloaded: Bool
+        if case .loaded = states[model] {
+            isDownloaded = true
+        } else {
+            isDownloaded = model.isDownloaded
+        }
         traceMetadata["model_downloaded"] = String(isDownloaded)
         timings.append(TraceTiming(name: "correction.prepare", milliseconds: Self.milliseconds(since: prepareStart)))
 
@@ -653,6 +769,7 @@ actor LocalLLMPostProcessor {
             )
         }
 
+        var precomputedSafeCandidates: [VocabularyCandidate]?
         do {
             let loadStart = Self.now()
             let container = try await modelContainer(for: model)
@@ -663,16 +780,14 @@ actor LocalLLMPostProcessor {
             ))
 
             let promptStart = Self.now()
-            let instructions = Self.instructions(
+            let promptBundle = Self.buildCorrectionPrompts(
                 for: input,
                 configuration: promptConfiguration,
                 model: model
             )
-            let userPrompt = Self.prompt(
-                for: input,
-                configuration: promptConfiguration,
-                model: model
-            )
+            let instructions = promptBundle.instructions
+            let userPrompt = promptBundle.userPrompt
+            precomputedSafeCandidates = promptBundle.safeCandidates
             debugInfo = LocalLLMPostprocessDebugInfo(
                 systemPrompt: instructions,
                 userPrompt: userPrompt,
@@ -707,6 +822,7 @@ actor LocalLLMPostProcessor {
             ))
 
             AppLog.info("Local LLM postprocess start model=\(model.repositoryID) inputChars=\(input.count)")
+            cancelIdleMLXCacheReclaim()
             let generateStart = Self.now()
             Self.logMLXMemory(reason: "generation_start")
             let generationOutput: GenerationOutput
@@ -725,7 +841,7 @@ actor LocalLLMPostProcessor {
             let response = generationOutput.text
             traceMetadata["prefix_cache"] = generationOutput.prefixCacheStatus.rawValue
             traceMetadata["prefix_cache_tokens"] = String(generationOutput.prefixCacheTokens)
-            Self.reclaimMLXCache(reason: "generation_complete")
+            scheduleIdleMLXCacheReclaim()
             debugInfo = LocalLLMPostprocessDebugInfo(
                 systemPrompt: instructions,
                 userPrompt: userPrompt,
@@ -755,11 +871,17 @@ actor LocalLLMPostProcessor {
                 original: Self.validationOriginal(input: input, fallbackRawText: fallbackRawText),
                 allowEmpty: model.isS1Mini && Self.isS1MiniEmptyOutputCandidate(input)
             ) else {
-                let finalText = Self.fallbackText(
-                    for: fallbackRawText,
-                    vocabulary: promptConfiguration.vocabulary,
-                    punctuationStyle: punctuationStyle
-                )
+                let finalText: String
+                if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
+                    let normalized = Self.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
+                    finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
+                } else {
+                    finalText = Self.fallbackText(
+                        for: fallbackRawText,
+                        vocabulary: promptConfiguration.vocabulary,
+                        punctuationStyle: punctuationStyle
+                    )
+                }
                 timings.append(TraceTiming(
                     name: "correction.clean_validate",
                     milliseconds: Self.milliseconds(since: cleanStart),
@@ -781,10 +903,15 @@ actor LocalLLMPostProcessor {
                 )
             }
 
-            let vocabularyNormalized = Self.applyVocabularyNormalizations(
-                to: cleaned,
-                vocabulary: promptConfiguration.vocabulary
-            )
+            let vocabularyNormalized: String
+            if cleaned == input, let cachedSafe = precomputedSafeCandidates {
+                vocabularyNormalized = Self.applyVocabularyCandidates(cachedSafe, to: cleaned)
+            } else {
+                vocabularyNormalized = Self.applyVocabularyNormalizations(
+                    to: cleaned,
+                    vocabulary: promptConfiguration.vocabulary
+                )
+            }
             let finalText = Self.applyPunctuationStyle(to: vocabularyNormalized, style: punctuationStyle)
 
             timings.append(TraceTiming(
@@ -808,11 +935,17 @@ actor LocalLLMPostProcessor {
                 debugInfo: debugInfo
             )
         } catch {
-            let finalText = Self.fallbackText(
-                for: fallbackRawText,
-                vocabulary: promptConfiguration.vocabulary,
-                punctuationStyle: punctuationStyle
-            )
+            let finalText: String
+            if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
+                let normalized = Self.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
+                finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
+            } else {
+                finalText = Self.fallbackText(
+                    for: fallbackRawText,
+                    vocabulary: promptConfiguration.vocabulary,
+                    punctuationStyle: punctuationStyle
+                )
+            }
             markRuntimeUnavailableIfNeeded(error)
             timings.append(TraceTiming(name: "correction.total", milliseconds: Self.milliseconds(since: totalStart)))
             traceMetadata["outcome"] = "failed"
@@ -834,6 +967,13 @@ actor LocalLLMPostProcessor {
         onProgress: ProgressHandler? = nil
     ) async throws {
         _ = try await modelContainer(for: model, onProgress: onProgress)
+        let promptConfiguration = LocalLLMPromptConfiguration.fromSettings(contextSnapshot: .empty)
+        Task(priority: .utility) { [weak self] in
+            await self?.prewarmSystemPrefixIfLoaded(
+                model: model,
+                promptConfiguration: promptConfiguration
+            )
+        }
     }
 
     func downloadModel(
@@ -958,6 +1098,7 @@ actor LocalLLMPostProcessor {
             cleanupURL = nil
         }
 
+        cancelIdleMLXCacheReclaim()
         invalidateSystemPrefixCache(for: model, reason: "delete_model")
         let removedState = states.removeValue(forKey: model)
         if case .loading(_, let task) = removedState {
@@ -990,6 +1131,7 @@ actor LocalLLMPostProcessor {
     }
 
     func releaseAll(reason: String) {
+        cancelIdleMLXCacheReclaim()
         invalidateSystemPrefixCache(reason: reason)
         let staleModels = Array(states.keys)
         guard !staleModels.isEmpty else { return }
@@ -1090,9 +1232,7 @@ actor LocalLLMPostProcessor {
     }
 
     private func releaseCachedModels(except retainedModel: LocalLLMModel, reason: String) {
-        if let cached = cachedSystemPrefix, cached.key.model != retainedModel {
-            invalidateSystemPrefixCache(reason: reason)
-        }
+        invalidateSystemPrefixCache(except: retainedModel, reason: reason)
         let staleModels = states.keys.filter { $0 != retainedModel }
         guard !staleModels.isEmpty else { return }
 
@@ -1117,15 +1257,23 @@ actor LocalLLMPostProcessor {
 
     func prewarmSystemPrefixIfLoaded(
         model: LocalLLMModel = LocalLLMPostProcessor.configuredModel,
-        promptConfiguration: LocalLLMPromptConfiguration = .current,
+        promptConfiguration: LocalLLMPromptConfiguration? = nil,
         generationProfile: LocalLLMGenerationProfile = .currentCorrection
     ) async {
         guard case .loaded(let container) = states[model] else { return }
-        guard Self.isStaticSystemPromptTemplate(promptConfiguration.systemPromptTemplate) else { return }
+        let resolvedPromptConfiguration: LocalLLMPromptConfiguration
+        if let promptConfiguration {
+            resolvedPromptConfiguration = promptConfiguration
+        } else if LocalLLMSettingsStore.systemPrompt.contains("active_app_bundle_id") {
+            resolvedPromptConfiguration = .current
+        } else {
+            resolvedPromptConfiguration = .fromSettings(contextSnapshot: .empty)
+        }
+        guard Self.isStaticSystemPromptTemplate(resolvedPromptConfiguration.systemPromptTemplate) else { return }
         let effectiveProfile = Self.effectiveGenerationProfile(generationProfile, for: model)
         let instructions = Self.instructions(
             for: "",
-            configuration: promptConfiguration,
+            configuration: resolvedPromptConfiguration,
             model: model
         )
         let key = LocalLLMPrefixCacheKey(
@@ -1133,32 +1281,138 @@ actor LocalLLMPostProcessor {
             instructions: instructions,
             enableThinking: effectiveProfile.reasoningMode.modelEnableThinking
         )
-        if cachedSystemPrefix?.key == key {
+        if systemPrefixCache.contains(key) {
+            _ = systemPrefixCache.get(key)
             return
         }
         let started = Self.now()
-        do {
-            if let built = try await Self.buildSystemPrefixCache(
-                container: container,
-                key: key,
-                additionalContext: effectiveProfile.additionalContext,
-                parameters: GenerateParameters(maxTokens: effectiveProfile.maxTokens, temperature: 0)
-            ) {
-                cachedSystemPrefix = built
-                AppLog.info("Local LLM prefix cache prewarmed model=\(model.repositoryID) tokens=\(built.prefixTokens.count) ms=\(Self.milliseconds(since: started))")
-            }
-        } catch {
-            AppLog.info("Local LLM prefix cache prewarm skipped model=\(model.repositoryID) error=\(error.localizedDescription)")
+        let result = await getOrBuildSystemPrefix(
+            container: container,
+            key: key,
+            additionalContext: effectiveProfile.additionalContext,
+            parameters: GenerateParameters(maxTokens: effectiveProfile.maxTokens, temperature: 0)
+        )
+        if let built = result.prefix, result.status == .miss {
+            AppLog.info("Local LLM prefix cache prewarmed model=\(model.repositoryID) tokens=\(built.prefixTokens.count) ms=\(Self.milliseconds(since: started))")
         }
     }
 
+    func clonedSystemPrefix(for key: LocalLLMPrefixCacheKey) -> ClonedSystemPrefix? {
+        guard let cached = systemPrefixCache.get(key) else { return nil }
+        let clonedCaches = cached.cacheBox.caches.map { $0.copy() }
+        return ClonedSystemPrefix(
+            prefixTokens: cached.prefixTokens,
+            cacheBox: PrefixCacheBox(clonedCaches)
+        )
+    }
+
     private func invalidateSystemPrefixCache(for model: LocalLLMModel? = nil, reason: String) {
-        guard let cached = cachedSystemPrefix else { return }
-        if let model, cached.key.model != model {
-            return
+        let removedCount: Int
+        if let model {
+            removedCount = systemPrefixCache.removeAll { $0.model == model }
+            for (key, inFlight) in inFlightPrefixBuilds where key.model == model {
+                inFlight.task.cancel()
+                inFlightPrefixBuilds.removeValue(forKey: key)
+            }
+        } else {
+            removedCount = systemPrefixCache.count
+            systemPrefixCache.removeAll()
+            for (_, inFlight) in inFlightPrefixBuilds {
+                inFlight.task.cancel()
+            }
+            inFlightPrefixBuilds.removeAll()
         }
-        cachedSystemPrefix = nil
-        AppLog.info("Local LLM prefix cache invalidated model=\(cached.key.model.repositoryID) reason=\(reason)")
+        if removedCount > 0 {
+            AppLog.info("Local LLM prefix cache invalidated model=\(model?.repositoryID ?? "all") count=\(removedCount) reason=\(reason)")
+        }
+    }
+
+    private func invalidateSystemPrefixCache(except retainedModel: LocalLLMModel, reason: String) {
+        let removedCount = systemPrefixCache.removeAll { $0.model != retainedModel }
+        for (key, inFlight) in inFlightPrefixBuilds where key.model != retainedModel {
+            inFlight.task.cancel()
+            inFlightPrefixBuilds.removeValue(forKey: key)
+        }
+        if removedCount > 0 {
+            AppLog.info("Local LLM prefix cache invalidated retained=\(retainedModel.repositoryID) count=\(removedCount) reason=\(reason)")
+        }
+    }
+
+    private func getOrBuildSystemPrefix(
+        container: ModelContainer,
+        key: LocalLLMPrefixCacheKey,
+        additionalContext: [String: any Sendable]?,
+        parameters: GenerateParameters
+    ) async -> (prefix: CachedSystemPrefix?, status: LocalLLMPrefixCacheStatus) {
+        if let existing = systemPrefixCache.get(key) {
+            return (existing, .hit)
+        }
+
+        if let existingBuild = inFlightPrefixBuilds[key] {
+            if let built = try? await existingBuild.task.value {
+                return (built, .hit)
+            }
+            return (nil, .fallback)
+        }
+
+        let buildID = UUID()
+        let task = Task<CachedSystemPrefix?, Error> {
+            try await Self.buildSystemPrefixCache(
+                container: container,
+                key: key,
+                additionalContext: additionalContext,
+                parameters: parameters
+            )
+        }
+        inFlightPrefixBuilds[key] = InFlightPrefixBuild(id: buildID, task: task)
+
+        do {
+            let built = try await task.value
+            let isStillCurrentBuild = inFlightPrefixBuilds[key]?.id == buildID
+            if isStillCurrentBuild {
+                inFlightPrefixBuilds.removeValue(forKey: key)
+            }
+            guard let built else {
+                return (nil, .fallback)
+            }
+            if isStillCurrentBuild, case .loaded = states[key.model] {
+                systemPrefixCache.insert(built, forKey: key)
+            }
+            return (built, .miss)
+        } catch {
+            if inFlightPrefixBuilds[key]?.id == buildID {
+                inFlightPrefixBuilds.removeValue(forKey: key)
+            }
+            AppLog.info("Local LLM prefix cache build skipped model=\(key.model.repositoryID) error=\(error.localizedDescription)")
+            return (nil, .fallback)
+        }
+    }
+
+    private func cancelIdleMLXCacheReclaim() {
+        idleReclaimTask?.cancel()
+        idleReclaimTask = nil
+    }
+
+    private func scheduleIdleMLXCacheReclaim(
+        delayNanoseconds: UInt64 = LocalLLMPostProcessor.defaultIdleCacheReclaimDelayNanoseconds
+    ) {
+        idleReclaimTask?.cancel()
+        idleReclaimTask = Task(priority: .utility) { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delayNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.performIdleMLXCacheReclaim()
+        }
+    }
+
+    private func performIdleMLXCacheReclaim() {
+        idleReclaimTask = nil
+        Task.detached(priority: .utility) {
+            Self.reclaimMLXCache(reason: "idle_timeout")
+        }
     }
 
     private func generateResponse(
@@ -1178,29 +1432,14 @@ actor LocalLLMPostProcessor {
             enableThinking: generationProfile.reasoningMode.modelEnableThinking
         )
 
-        let prefix: CachedSystemPrefix?
-        let status: LocalLLMPrefixCacheStatus
-        if let existing = cachedSystemPrefix, existing.key == key {
-            prefix = existing
-            status = .hit
-        } else {
-            let built = try? await Self.buildSystemPrefixCache(
-                container: container,
-                key: key,
-                additionalContext: generationProfile.additionalContext,
-                parameters: parameters
-            )
-            if let built {
-                cachedSystemPrefix = built
-                prefix = built
-                status = .miss
-            } else {
-                prefix = nil
-                status = .fallback
-            }
-        }
+        let prefixResult = await getOrBuildSystemPrefix(
+            container: container,
+            key: key,
+            additionalContext: generationProfile.additionalContext,
+            parameters: parameters
+        )
 
-        if let prefix,
+        if let prefix = prefixResult.prefix,
            let cachedResponse = try await Self.generateWithPrefixCache(
                container: container,
                prefix: prefix,
@@ -1211,7 +1450,7 @@ actor LocalLLMPostProcessor {
            ) {
             return GenerationOutput(
                 text: cachedResponse,
-                prefixCacheStatus: status,
+                prefixCacheStatus: prefixResult.status,
                 prefixCacheTokens: prefix.prefixTokens.count
             )
         }
@@ -1262,11 +1501,11 @@ actor LocalLLMPostProcessor {
             let input = LMInput(tokens: MLXArray(prefixTokens))
             switch try context.model.prepare(input, cache: cache, windowSize: parameters.prefillStepSize) {
             case .tokens(let remainder):
-                let stepResult = context.model(remainder[text: .newAxis], cache: cache, state: nil)
-                eval(stepResult.logits)
-            case .logits(let prepared):
-                eval(prepared.logits)
+                _ = context.model(remainder[text: .newAxis], cache: cache, state: nil)
+            case .logits:
+                break
             }
+            // Only evaluate the KV cache tensors so MLX dead-code-eliminates the unused lm_head projection.
             eval(cache)
             return (prefixTokens, PrefixCacheBox(cache))
         }
@@ -1376,7 +1615,13 @@ actor LocalLLMPostProcessor {
     }
 
     func containerForIncrementalRevision(model: LocalLLMModel) async throws -> ModelContainer {
-        guard runtimeUnavailableReason == nil, model.isDownloaded else {
+        let isAvailable: Bool
+        if case .loaded = states[model] {
+            isAvailable = true
+        } else {
+            isAvailable = model.isDownloaded
+        }
+        guard runtimeUnavailableReason == nil, isAvailable else {
             throw IncrementalRevisionError.localModelUnavailable
         }
         return try await modelContainer(for: model)
@@ -1440,6 +1685,117 @@ actor LocalLLMPostProcessor {
         isCorrectionEnabled
     }
 
+    struct CorrectionPromptBundle: Sendable {
+        let instructions: String
+        let userPrompt: String
+        let safeCandidates: [VocabularyCandidate]
+    }
+
+    struct VocabularyCandidate: Hashable, Sendable {
+        let source: String
+        let target: String
+    }
+
+    static func buildCorrectionPrompts(
+        for text: String,
+        configuration: LocalLLMPromptConfiguration,
+        model: LocalLLMModel? = nil
+    ) -> CorrectionPromptBundle {
+        if model?.isS1Mini == true {
+            let safeCandidates = safeVocabularyCandidates(in: text, vocabulary: configuration.vocabulary)
+            let transcript = applyVocabularyCandidates(safeCandidates, to: text)
+            let userPrompt = s1MiniPrompt(fromNormalizedTranscript: transcript, configuration: configuration)
+            return CorrectionPromptBundle(
+                instructions: s1MiniSystemPrompt,
+                userPrompt: userPrompt,
+                safeCandidates: safeCandidates
+            )
+        }
+
+        let systemTemplate = configuration.systemPromptTemplate
+        let userTemplate = configuration.userPromptTemplate
+        let systemNeedsCandidates = templateReferencesVariable(systemTemplate, name: "vocabularies")
+        let userNeedsCandidates = templateReferencesVariable(userTemplate, name: "vocabularies")
+        let systemNeedsReference = templateReferencesVariable(systemTemplate, name: "vocabulary_reference")
+        let userNeedsReference = templateReferencesVariable(userTemplate, name: "vocabulary_reference")
+
+        let index: CompiledVocabularyIndex? = (systemNeedsCandidates || userNeedsCandidates || systemNeedsReference || userNeedsReference)
+            ? CompiledVocabularyIndex.cached(for: configuration.vocabulary)
+            : nil
+
+        let safeCandidates: [VocabularyCandidate]
+        let formattedVocabulary: String
+        if let index, systemNeedsCandidates || userNeedsCandidates {
+            let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
+            safeCandidates = safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+            let hints = hintVocabularyCandidates(
+                in: text,
+                index: index,
+                analysis: analysis,
+                safeCandidates: safeCandidates
+            )
+            let allCandidates = mergeCandidates(safeCandidates + hints)
+            formattedVocabulary = formatVocabularyCandidates(allCandidates)
+        } else {
+            safeCandidates = []
+            formattedVocabulary = ""
+        }
+
+        let formattedReference = (systemNeedsReference || userNeedsReference)
+            ? (index?.formattedFullReference ?? "")
+            : ""
+
+        let instructions = renderPromptTemplate(
+            systemTemplate,
+            original: text,
+            formattedVocabulary: systemNeedsCandidates ? formattedVocabulary : "",
+            formattedVocabularyReference: systemNeedsReference ? formattedReference : "",
+            punctuationStyle: configuration.punctuationStyle,
+            removeFillerWords: configuration.removeFillerWords,
+            softenEmotionalLanguage: configuration.softenEmotionalLanguage,
+            outputStyleInstruction: configuration.outputStyleInstruction,
+            environmentContext: configuration.environmentContext,
+            activeAppBundleID: configuration.activeAppBundleID,
+            userIdentity: configuration.userIdentity,
+            selectedText: configuration.selectedText,
+            translationLanguage: configuration.translationLanguage,
+            recentDictationContext: configuration.recentDictationContext
+        )
+
+        let userPrompt = renderPromptTemplate(
+            userTemplate,
+            original: text,
+            formattedVocabulary: userNeedsCandidates ? formattedVocabulary : "",
+            formattedVocabularyReference: userNeedsReference ? formattedReference : "",
+            punctuationStyle: configuration.punctuationStyle,
+            removeFillerWords: configuration.removeFillerWords,
+            softenEmotionalLanguage: configuration.softenEmotionalLanguage,
+            outputStyleInstruction: configuration.outputStyleInstruction,
+            environmentContext: configuration.environmentContext,
+            activeAppBundleID: configuration.activeAppBundleID,
+            userIdentity: configuration.userIdentity,
+            selectedText: configuration.selectedText,
+            translationLanguage: configuration.translationLanguage,
+            recentDictationContext: configuration.recentDictationContext
+        )
+
+        return CorrectionPromptBundle(
+            instructions: instructions,
+            userPrompt: userPrompt,
+            safeCandidates: safeCandidates
+        )
+    }
+
+    static func applyVocabularyCandidates(
+        _ candidates: [VocabularyCandidate],
+        to text: String
+    ) -> String {
+        guard !candidates.isEmpty else { return text }
+        return candidates.reduce(text) { output, candidate in
+            output.replacingOccurrences(of: candidate.source, with: candidate.target)
+        }
+    }
+
     static func correctionInstructions(
         for text: String,
         configuration: LocalLLMPromptConfiguration,
@@ -1491,6 +1847,16 @@ actor LocalLLMPostProcessor {
         cleanResponse(response)
     }
 
+    static func hasBlockedStreamPrefix(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        return blockedResponsePrefixes.contains(where: { trimmed.hasPrefix($0) })
+    }
+
+    private static func templateReferencesVariable(_ template: String, name: String) -> Bool {
+        template.contains("{{") && template.contains(name)
+    }
+
     private static func instructions(
         for text: String,
         configuration: LocalLLMPromptConfiguration,
@@ -1500,11 +1866,18 @@ actor LocalLLMPostProcessor {
             return s1MiniSystemPrompt
         }
 
-        let formattedVocabulary = formatVocabularyForPrompt(configuration.vocabulary, in: text)
-        let formattedVocabularyReference = formatFullVocabularyForPrompt(configuration.vocabulary)
+        let template = configuration.systemPromptTemplate
+        let needsCandidates = templateReferencesVariable(template, name: "vocabularies")
+        let needsReference = templateReferencesVariable(template, name: "vocabulary_reference")
+        let formattedVocabulary = needsCandidates
+            ? formatVocabularyForPrompt(configuration.vocabulary, in: text)
+            : ""
+        let formattedVocabularyReference = needsReference
+            ? formatFullVocabularyForPrompt(configuration.vocabulary)
+            : ""
         let punctuationStyle = configuration.punctuationStyle
         return renderPromptTemplate(
-            configuration.systemPromptTemplate,
+            template,
             original: text,
             formattedVocabulary: formattedVocabulary,
             formattedVocabularyReference: formattedVocabularyReference,
@@ -1530,12 +1903,21 @@ actor LocalLLMPostProcessor {
             return s1MiniPrompt(for: text, configuration: configuration)
         }
 
+        let template = configuration.userPromptTemplate
+        let needsCandidates = templateReferencesVariable(template, name: "vocabularies")
+        let needsReference = templateReferencesVariable(template, name: "vocabulary_reference")
+        let formattedVocabulary = needsCandidates
+            ? formatVocabularyForPrompt(configuration.vocabulary, in: text)
+            : ""
+        let formattedVocabularyReference = needsReference
+            ? formatFullVocabularyForPrompt(configuration.vocabulary)
+            : ""
         let punctuationStyle = configuration.punctuationStyle
         return renderPromptTemplate(
-            configuration.userPromptTemplate,
+            template,
             original: text,
-            formattedVocabulary: formatVocabularyForPrompt(configuration.vocabulary, in: text),
-            formattedVocabularyReference: formatFullVocabularyForPrompt(configuration.vocabulary),
+            formattedVocabulary: formattedVocabulary,
+            formattedVocabularyReference: formattedVocabularyReference,
             punctuationStyle: punctuationStyle,
             removeFillerWords: configuration.removeFillerWords,
             softenEmotionalLanguage: configuration.softenEmotionalLanguage,
@@ -1596,6 +1978,17 @@ actor LocalLLMPostProcessor {
         for text: String,
         configuration: LocalLLMPromptConfiguration
     ) -> String {
+        let transcript = applyVocabularyNormalizations(
+            to: text,
+            vocabulary: configuration.vocabulary
+        )
+        return s1MiniPrompt(fromNormalizedTranscript: transcript, configuration: configuration)
+    }
+
+    private static func s1MiniPrompt(
+        fromNormalizedTranscript transcript: String,
+        configuration: LocalLLMPromptConfiguration
+    ) -> String {
         let styling: String
         switch configuration.punctuationStyle {
         case .complete:
@@ -1607,10 +2000,6 @@ actor LocalLLMPostProcessor {
         }
 
         let structure = configuration.outputStyle == .structured ? "lists" : "prose"
-        let transcript = applyVocabularyNormalizations(
-            to: text,
-            vocabulary: configuration.vocabulary
-        )
         return "[Styling: \(styling)] [Structure: \(structure)] [Context: general]\n\(transcript)"
     }
 
@@ -1622,18 +2011,19 @@ actor LocalLLMPostProcessor {
         return LocalLLMGenerationProfile(reasoningMode: .disabled, maxTokens: profile.maxTokens)
     }
 
-    private static func formatVocabularyForPrompt(_ vocabulary: String, in text: String) -> String {
-        let candidates = correctionCandidates(in: text, vocabulary: vocabulary)
+    private static func formatVocabularyCandidates(_ candidates: [VocabularyCandidate]) -> String {
         guard !candidates.isEmpty else { return "" }
         return candidates
             .map { "- \($0.source) => \($0.target)" }
             .joined(separator: "\n")
     }
 
+    private static func formatVocabularyForPrompt(_ vocabulary: String, in text: String) -> String {
+        formatVocabularyCandidates(correctionCandidates(in: text, vocabulary: vocabulary))
+    }
+
     private static func formatFullVocabularyForPrompt(_ vocabulary: String) -> String {
-        let phrases = vocabularyPhrases(from: vocabulary)
-        guard !phrases.isEmpty, phrases.count <= 80, vocabulary.count <= 4000 else { return "" }
-        return phrases.map { "- \($0)" }.joined(separator: "\n")
+        CompiledVocabularyIndex.cached(for: vocabulary).formattedFullReference
     }
 
     private static func fallbackText(
@@ -1649,18 +2039,24 @@ actor LocalLLMPostProcessor {
         to text: String,
         vocabulary: String
     ) -> String {
-        safeVocabularyCandidates(in: text, vocabulary: vocabulary).reduce(text) { output, candidate in
-            output.replacingOccurrences(of: candidate.source, with: candidate.target)
-        }
+        applyVocabularyCandidates(
+            safeVocabularyCandidates(in: text, vocabulary: vocabulary),
+            to: text
+        )
     }
 
     private static func correctionCandidates(in text: String, vocabulary: String) -> [VocabularyCandidate] {
-        mergeCandidates(safeVocabularyCandidates(in: text, vocabulary: vocabulary) + hintVocabularyCandidates(in: text, vocabulary: vocabulary))
-    }
-
-    private struct VocabularyCandidate: Hashable {
-        let source: String
-        let target: String
+        let index = CompiledVocabularyIndex.cached(for: vocabulary)
+        guard !index.phrases.isEmpty else { return [] }
+        let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
+        let safe = safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+        let hints = hintVocabularyCandidates(
+            in: text,
+            index: index,
+            analysis: analysis,
+            safeCandidates: safe
+        )
+        return mergeCandidates(safe + hints)
     }
 
     private struct VocabularyCandidateKey: Hashable {
@@ -1668,28 +2064,426 @@ actor LocalLLMPostProcessor {
         let target: String
     }
 
+    final class CompiledVocabularyIndex: @unchecked Sendable {
+        struct CodeEntry {
+            let phrase: String
+            let targetKey: String
+            let maxWindow: Int
+        }
+
+        struct LatinEntry {
+            let phrase: String
+            let regex: NSRegularExpression
+        }
+
+        struct ChineseEntry {
+            let phrase: String
+            let phrasePinyin: String
+            let phrasePinyinBytes: [UInt8]
+            let phrasePinyinMask: UInt32
+            let phraseCharacterCount: Int
+            let allowedCharacterDifference: Int
+            let orderedWindowSizes: [Int]
+        }
+
+        enum SafeEntry {
+            case code(CodeEntry)
+            case latin(LatinEntry)
+            case chinese(ChineseEntry)
+
+            var phrase: String {
+                switch self {
+                case .code(let entry): entry.phrase
+                case .latin(let entry): entry.phrase
+                case .chinese(let entry): entry.phrase
+                }
+            }
+        }
+
+        struct HintEntry {
+            let phrase: String
+            let phraseTokenCount: Int
+            let comparableKey: String
+            let nearSoundTargetKeys: [Set<String>]?
+            let transliterationTargetKey: String?
+            let transliterationTargetBytes: [UInt8]
+            let transliterationTargetMask: UInt32
+            let transliterationDistanceLimit: Int
+        }
+
+        let phrases: [String]
+        let formattedFullReference: String
+        let safeEntries: [SafeEntry]
+        let hintEntries: [HintEntry]
+        let hasCodeEntries: Bool
+        let hasLatinEntries: Bool
+        let hasChineseEntries: Bool
+        let hasNearSoundEntries: Bool
+        let hasTransliterationEntries: Bool
+
+        private final class IndexCache: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lru = LocalLLMPrefixLRUCache<String, CompiledVocabularyIndex>(capacity: 8)
+            private var compileCount = 0
+
+            func index(for vocabulary: String) -> CompiledVocabularyIndex {
+                lock.lock()
+                if let cached = lru.get(vocabulary) {
+                    lock.unlock()
+                    return cached
+                }
+                lock.unlock()
+
+                let compiled = CompiledVocabularyIndex(vocabulary: vocabulary)
+
+                lock.lock()
+                if let existing = lru.get(vocabulary) {
+                    lock.unlock()
+                    return existing
+                }
+                lru.insert(compiled, forKey: vocabulary)
+                compileCount += 1
+                lock.unlock()
+                return compiled
+            }
+
+            func clear() {
+                lock.lock()
+                lru.removeAll()
+                lock.unlock()
+            }
+
+            var debugCompileCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return compileCount
+            }
+        }
+
+        private static let cache = IndexCache()
+
+        static func cached(for vocabulary: String) -> CompiledVocabularyIndex {
+            cache.index(for: vocabulary)
+        }
+
+        static var debugCompileCount: Int {
+            cache.debugCompileCount
+        }
+
+        static func clearCache() {
+            cache.clear()
+        }
+
+        private init(vocabulary: String) {
+            let phrases = LocalLLMPostProcessor.vocabularyPhrases(from: vocabulary)
+            self.phrases = phrases
+            if !phrases.isEmpty, phrases.count <= 80, vocabulary.count <= 4000 {
+                self.formattedFullReference = phrases.map { "- \($0)" }.joined(separator: "\n")
+            } else {
+                self.formattedFullReference = ""
+            }
+
+            var safeEntries: [SafeEntry] = []
+            var hintEntries: [HintEntry] = []
+            var hasCode = false
+            var hasLatin = false
+            var hasChinese = false
+            var hasNearSound = false
+            var hasTransliteration = false
+
+            for phrase in phrases {
+                if LocalLLMPostProcessor.isCodeVocabularyPhrase(phrase) {
+                    let targetKey = LocalLLMPostProcessor.codeVocabularyKey(for: phrase)
+                    if !targetKey.isEmpty {
+                        let maxWindow = max(LocalLLMPostProcessor.phraseCodeComponentCount(phrase) * 3, 6)
+                        safeEntries.append(.code(CodeEntry(
+                            phrase: phrase,
+                            targetKey: targetKey,
+                            maxWindow: maxWindow
+                        )))
+                        hasCode = true
+                    }
+                } else if LocalLLMPostProcessor.isLatinVocabularyPhrase(phrase) {
+                    let pattern = phrase
+                        .map { NSRegularExpression.escapedPattern(for: String($0)) }
+                        .joined(separator: "[\\s_-]*")
+                    if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                        safeEntries.append(.latin(LatinEntry(phrase: phrase, regex: regex)))
+                        hasLatin = true
+                    }
+                } else if LocalLLMPostProcessor.isChineseVocabularyPhrase(phrase) {
+                    let phrasePinyin = LocalLLMPostProcessor.pinyinKey(for: phrase)
+                    let phraseCharacterCount = LocalLLMPostProcessor.cjkCharacterCount(in: phrase)
+                    if !phrasePinyin.isEmpty,
+                       phraseCharacterCount >= 2,
+                       phraseCharacterCount <= LocalLLMPostProcessor.chinesePinyinMaximumWindowSize {
+                        let allowedDiff = phraseCharacterCount <= 2 ? 0 : 1
+                        let orderedSizes = LocalLLMPostProcessor.chinesePinyinWindowSizes(
+                            upTo: LocalLLMPostProcessor.chinesePinyinMaximumWindowSize,
+                            preferredSize: phraseCharacterCount
+                        ).filter { size in
+                            size >= 2 && abs(size - phraseCharacterCount) <= allowedDiff
+                        }
+                        let phrasePinyinBytes = Array(phrasePinyin.utf8)
+                        safeEntries.append(.chinese(ChineseEntry(
+                            phrase: phrase,
+                            phrasePinyin: phrasePinyin,
+                            phrasePinyinBytes: phrasePinyinBytes,
+                            phrasePinyinMask: LocalLLMPostProcessor.asciiLowercaseLetterMask(phrasePinyinBytes),
+                            phraseCharacterCount: phraseCharacterCount,
+                            allowedCharacterDifference: allowedDiff,
+                            orderedWindowSizes: orderedSizes
+                        )))
+                        hasChinese = true
+                    }
+                }
+
+                if LocalLLMPostProcessor.isLatinHintVocabularyPhrase(phrase) {
+                    let phraseTokens = LocalLLMPostProcessor.latinVocabularyTokens(in: phrase)
+                    var nearSoundKeys: [Set<String>]?
+                    if !phraseTokens.isEmpty,
+                       phraseTokens.count <= 4,
+                       phraseTokens.count > 1 || phraseTokens[0].count >= 5 {
+                        let keys = phraseTokens.map(LocalLLMPostProcessor.doubleMetaphoneKeys(for:))
+                        if keys.allSatisfy({ !$0.isEmpty }) {
+                            nearSoundKeys = keys
+                            hasNearSound = true
+                        }
+                    }
+
+                    var transliterationKey: String?
+                    var transliterationBytes: [UInt8] = []
+                    var transliterationLimit = 0
+                    if phraseTokens.count == 1 {
+                        let key = LocalLLMPostProcessor.englishTransliterationKey(for: phraseTokens[0])
+                        if key.count >= 4 {
+                            transliterationKey = key
+                            transliterationBytes = Array(key.utf8)
+                            transliterationLimit = max(1, key.count / 5)
+                            hasTransliteration = true
+                        }
+                    }
+
+                    if nearSoundKeys != nil || transliterationKey != nil {
+                        hintEntries.append(HintEntry(
+                            phrase: phrase,
+                            phraseTokenCount: phraseTokens.count,
+                            comparableKey: LocalLLMPostProcessor.latinComparableKey(for: phraseTokens),
+                            nearSoundTargetKeys: nearSoundKeys,
+                            transliterationTargetKey: transliterationKey,
+                            transliterationTargetBytes: transliterationBytes,
+                            transliterationTargetMask: LocalLLMPostProcessor.asciiLowercaseLetterMask(transliterationBytes),
+                            transliterationDistanceLimit: transliterationLimit
+                        ))
+                    }
+                }
+            }
+
+            self.safeEntries = safeEntries
+            self.hintEntries = hintEntries
+            self.hasCodeEntries = hasCode
+            self.hasLatinEntries = hasLatin
+            self.hasChineseEntries = hasChinese
+            self.hasNearSoundEntries = hasNearSound
+            self.hasTransliterationEntries = hasTransliteration
+        }
+    }
+
+    private struct PrecomputedCJKWindow {
+        let text: String
+        let pinyin: String
+        let pinyinBytes: [UInt8]
+        let pinyinMask: UInt32
+    }
+
+    private struct PrecomputedCJKSpan {
+        let characterCount: Int
+        /// Indexed by `[windowSize - 2][startIndex]` for windowSize in 2...min(4, characterCount).
+        let windowsByLength: [[PrecomputedCJKWindow]]
+
+        init(characters: [Character]) {
+            self.characterCount = characters.count
+            guard characters.count >= 2 else {
+                self.windowsByLength = []
+                return
+            }
+            let maxWindow = min(LocalLLMPostProcessor.chinesePinyinMaximumWindowSize, characters.count)
+            var byLength: [[PrecomputedCJKWindow]] = []
+            byLength.reserveCapacity(maxWindow - 1)
+            for windowSize in 2...maxWindow {
+                let count = characters.count - windowSize + 1
+                var row: [PrecomputedCJKWindow] = []
+                row.reserveCapacity(count)
+                for startIndex in 0..<count {
+                    let candidate = String(characters[startIndex..<(startIndex + windowSize)])
+                    let pinyin = LocalLLMPostProcessor.pinyinKey(for: candidate)
+                    let pinyinBytes = Array(pinyin.utf8)
+                    row.append(PrecomputedCJKWindow(
+                        text: candidate,
+                        pinyin: pinyin,
+                        pinyinBytes: pinyinBytes,
+                        pinyinMask: LocalLLMPostProcessor.asciiLowercaseLetterMask(pinyinBytes)
+                    ))
+                }
+                byLength.append(row)
+            }
+            self.windowsByLength = byLength
+        }
+
+        func window(start: Int, length: Int) -> PrecomputedCJKWindow? {
+            let lengthIndex = length - 2
+            guard lengthIndex >= 0,
+                  lengthIndex < windowsByLength.count,
+                  start >= 0,
+                  start < windowsByLength[lengthIndex].count
+            else {
+                return nil
+            }
+            return windowsByLength[lengthIndex][start]
+        }
+    }
+
+    private struct UtteranceVocabularyAnalysis {
+        let fullNSRange: NSRange
+        let hasASCIIAlphanumerics: Bool
+        let whitespaceRanges: [Range<String.Index>]
+        let whitespaceTokenCodeKeys: [String]
+        let cjkSpans: [PrecomputedCJKSpan]
+        let latinRanges: [Range<String.Index>]
+        let latinTokens: [String]
+        let latinMetaphoneKeys: [Set<String>]
+
+        init(text: String, index: CompiledVocabularyIndex) {
+            self.fullNSRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            self.hasASCIIAlphanumerics = text.utf8.contains { byte in
+                (byte >= 48 && byte <= 57)
+                    || (byte >= 65 && byte <= 90)
+                    || (byte >= 97 && byte <= 122)
+            }
+
+            if index.hasCodeEntries {
+                let ranges = LocalLLMPostProcessor.whitespaceTokenRanges(in: text)
+                self.whitespaceRanges = ranges
+                self.whitespaceTokenCodeKeys = ranges.map { range in
+                    LocalLLMPostProcessor.codeVocabularyKey(for: String(text[range]))
+                }
+            } else {
+                self.whitespaceRanges = []
+                self.whitespaceTokenCodeKeys = []
+            }
+
+            if index.hasChineseEntries || index.hasTransliterationEntries {
+                self.cjkSpans = LocalLLMPostProcessor.cjkTokenRanges(in: text).map { tokenRange in
+                    PrecomputedCJKSpan(characters: Array(text[tokenRange]))
+                }
+            } else {
+                self.cjkSpans = []
+            }
+
+            if index.hasNearSoundEntries {
+                let ranges = LocalLLMPostProcessor.latinTokenRanges(in: text)
+                let tokens = ranges.map { String(text[$0]).lowercased() }
+                self.latinRanges = ranges
+                self.latinTokens = tokens
+                self.latinMetaphoneKeys = tokens.map(LocalLLMPostProcessor.doubleMetaphoneKeys(for:))
+            } else {
+                self.latinRanges = []
+                self.latinTokens = []
+                self.latinMetaphoneKeys = []
+            }
+        }
+    }
+
+    private final class PinyinMemoCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String: String] = [:]
+        private let maxEntries = 4096
+        private var transformCount = 0
+
+        func pinyin(for text: String) -> String {
+            lock.lock()
+            if let cached = storage[text] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let mutable = NSMutableString(string: text)
+            CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
+            CFStringTransform(mutable, nil, kCFStringTransformStripCombiningMarks, false)
+            let computed = String(mutable)
+                .lowercased()
+                .filter { character in
+                    character >= "a" && character <= "z"
+                }
+
+            lock.lock()
+            if storage.count >= maxEntries {
+                storage.removeAll(keepingCapacity: true)
+            }
+            storage[text] = computed
+            transformCount += 1
+            lock.unlock()
+            return computed
+        }
+
+        func clear() {
+            lock.lock()
+            storage.removeAll()
+            lock.unlock()
+        }
+
+        var debugTransformCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return transformCount
+        }
+    }
+
+    private static let pinyinCache = PinyinMemoCache()
+
+    static var debugPinyinTransformCount: Int {
+        pinyinCache.debugTransformCount
+    }
+
+    static func clearVocabularyCachesForTesting() {
+        CompiledVocabularyIndex.clearCache()
+        pinyinCache.clear()
+    }
+
     private static func safeVocabularyCandidates(in text: String, vocabulary: String) -> [VocabularyCandidate] {
+        let index = CompiledVocabularyIndex.cached(for: vocabulary)
+        guard !index.safeEntries.isEmpty else { return [] }
+        let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
+        return safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+    }
+
+    private static func safeVocabularyCandidates(
+        in text: String,
+        index: CompiledVocabularyIndex,
+        analysis: UtteranceVocabularyAnalysis
+    ) -> [VocabularyCandidate] {
+        guard !index.safeEntries.isEmpty else { return [] }
         var candidates: [VocabularyCandidate] = []
         var seen = Set<VocabularyCandidateKey>()
 
-        for phrase in vocabularyPhrases(from: vocabulary) {
+        for entry in index.safeEntries {
+            let phrase = entry.phrase
             let matches: [String]
-            if isCodeVocabularyPhrase(phrase) {
-                matches = codeVocabularyMatches(for: phrase, in: text)
-            } else if isLatinVocabularyPhrase(phrase) {
-                matches = latinVocabularyMatches(for: phrase, in: text)
-            } else if isChineseVocabularyPhrase(phrase) {
-                matches = chineseVocabularyMatches(for: phrase, in: text)
-            } else {
-                matches = []
+            switch entry {
+            case .code(let codeEntry):
+                matches = codeVocabularyMatches(for: codeEntry, in: text, analysis: analysis)
+            case .latin(let latinEntry):
+                matches = latinVocabularyMatches(for: latinEntry, in: text, analysis: analysis)
+            case .chinese(let chineseEntry):
+                matches = chineseVocabularyMatches(for: chineseEntry, analysis: analysis)
             }
 
             for match in matches where match != phrase && !isInsideExactVocabularyPhrase(match, phrase: phrase, text: text) {
                 let key = VocabularyCandidateKey(source: match, target: phrase)
                 guard !seen.contains(key) else { continue }
                 seen.insert(key)
-                let candidate = VocabularyCandidate(source: match, target: phrase)
-                candidates.append(candidate)
+                candidates.append(VocabularyCandidate(source: match, target: phrase))
             }
         }
 
@@ -1714,21 +2508,27 @@ actor LocalLLMPostProcessor {
         return false
     }
 
-    private static func hintVocabularyCandidates(in text: String, vocabulary: String) -> [VocabularyCandidate] {
+    private static func hintVocabularyCandidates(
+        in text: String,
+        index: CompiledVocabularyIndex,
+        analysis: UtteranceVocabularyAnalysis,
+        safeCandidates: [VocabularyCandidate]
+    ) -> [VocabularyCandidate] {
+        guard !index.hintEntries.isEmpty else { return [] }
         var candidates: [VocabularyCandidate] = []
         var seen = Set<VocabularyCandidateKey>()
-        let safeKeys = Set(safeVocabularyCandidates(in: text, vocabulary: vocabulary).map {
+        let safeKeys = Set(safeCandidates.map {
             VocabularyCandidateKey(source: $0.source, target: $0.target)
         })
 
-        for phrase in vocabularyPhrases(from: vocabulary) {
-            guard isLatinHintVocabularyPhrase(phrase) else { continue }
-            let matches = latinNearSoundMatches(for: phrase, in: text) + chineseTransliterationMatches(for: phrase, in: text)
-            for match in matches where match != phrase {
-                let key = VocabularyCandidateKey(source: match, target: phrase)
+        for entry in index.hintEntries {
+            let matches = latinNearSoundMatches(for: entry, in: text, analysis: analysis)
+                + chineseTransliterationMatches(for: entry, analysis: analysis)
+            for match in matches where match != entry.phrase {
+                let key = VocabularyCandidateKey(source: match, target: entry.phrase)
                 guard !seen.contains(key), !safeKeys.contains(key) else { continue }
                 seen.insert(key)
-                candidates.append(VocabularyCandidate(source: match, target: phrase))
+                candidates.append(VocabularyCandidate(source: match, target: entry.phrase))
             }
         }
 
@@ -1789,25 +2589,31 @@ actor LocalLLMPostProcessor {
         return hasAlphanumeric
     }
 
-    private static func codeVocabularyMatches(for phrase: String, in text: String) -> [String] {
-        let targetKey = codeVocabularyKey(for: phrase)
-        guard !targetKey.isEmpty else { return [] }
-
-        let ranges = whitespaceTokenRanges(in: text)
+    private static func codeVocabularyMatches(
+        for entry: CompiledVocabularyIndex.CodeEntry,
+        in text: String,
+        analysis: UtteranceVocabularyAnalysis
+    ) -> [String] {
+        let ranges = analysis.whitespaceRanges
         guard !ranges.isEmpty else { return [] }
+        let tokenKeys = analysis.whitespaceTokenCodeKeys
+        let targetKey = entry.targetKey
+        let targetCount = targetKey.count
 
-        let maxWindow = max(phraseCodeComponentCount(phrase) * 3, 6)
         var matches: [String] = []
         for startIndex in ranges.indices {
-            let endLimit = min(ranges.count - 1, startIndex + maxWindow - 1)
+            let endLimit = min(ranges.count - 1, startIndex + entry.maxWindow - 1)
+            var runningKey = ""
+            runningKey.reserveCapacity(targetCount + 16)
             for endIndex in startIndex...endLimit {
+                runningKey += tokenKeys[endIndex]
+                if runningKey.count > targetCount {
+                    break
+                }
+                guard runningKey == targetKey else { continue }
                 let range = ranges[startIndex].lowerBound..<ranges[endIndex].upperBound
                 let candidate = String(text[range])
-                guard candidate != phrase,
-                      codeVocabularyKey(for: candidate) == targetKey
-                else {
-                    continue
-                }
+                guard candidate != entry.phrase else { continue }
                 matches.append(candidate)
             }
         }
@@ -1849,118 +2655,112 @@ actor LocalLLMPostProcessor {
             }
     }
 
-    private static func latinVocabularyMatches(for phrase: String, in text: String) -> [String] {
-        let pattern = phrase
-            .map { NSRegularExpression.escapedPattern(for: String($0)) }
-            .joined(separator: "[\\s_-]*")
-        guard let regex = try? NSRegularExpression(
-            pattern: pattern,
-            options: [.caseInsensitive]
-        ) else {
-            return []
-        }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.matches(in: text, options: [], range: range).compactMap { match in
+    private static func latinVocabularyMatches(
+        for entry: CompiledVocabularyIndex.LatinEntry,
+        in text: String,
+        analysis: UtteranceVocabularyAnalysis
+    ) -> [String] {
+        guard analysis.hasASCIIAlphanumerics else { return [] }
+        return entry.regex.matches(in: text, options: [], range: analysis.fullNSRange).compactMap { match in
             guard let matchRange = Range(match.range, in: text) else { return nil }
             return String(text[matchRange])
         }
     }
 
-    private static func latinNearSoundMatches(for phrase: String, in text: String) -> [String] {
-        let phraseTokens = latinVocabularyTokens(in: phrase)
-        guard !phraseTokens.isEmpty, phraseTokens.count <= 4 else { return [] }
-        guard phraseTokens.count > 1 || (phraseTokens[0].count >= 5) else { return [] }
-        let targetKeys = phraseTokens.map(doubleMetaphoneKeys(for:))
-        guard targetKeys.allSatisfy({ !$0.isEmpty }) else { return [] }
+    private static func latinNearSoundMatches(
+        for entry: CompiledVocabularyIndex.HintEntry,
+        in text: String,
+        analysis: UtteranceVocabularyAnalysis
+    ) -> [String] {
+        guard let targetKeys = entry.nearSoundTargetKeys else { return [] }
+        let windowSize = entry.phraseTokenCount
+        let ranges = analysis.latinRanges
+        guard ranges.count >= windowSize else { return [] }
 
-        let ranges = latinTokenRanges(in: text)
-        guard ranges.count >= phraseTokens.count else { return [] }
-
+        let tokens = analysis.latinTokens
+        let metaphoneKeys = analysis.latinMetaphoneKeys
         var matches: [String] = []
-        let windowSize = phraseTokens.count
         for startIndex in 0...(ranges.count - windowSize) {
-            let endIndex = startIndex + windowSize - 1
-            let range = ranges[startIndex].lowerBound..<ranges[endIndex].upperBound
-            let candidate = String(text[range])
-            let candidateTokens = latinVocabularyTokens(in: candidate)
-            guard candidateTokens.count == phraseTokens.count,
-                  latinComparableKey(for: candidateTokens) != latinComparableKey(for: phraseTokens),
-                  doubleMetaphonePhraseMatches(candidateTokens, targetKeys: targetKeys)
-            else {
-                continue
+            var phoneticMatch = true
+            for offset in 0..<windowSize {
+                if metaphoneKeys[startIndex + offset].isDisjoint(with: targetKeys[offset]) {
+                    phoneticMatch = false
+                    break
+                }
             }
-            matches.append(candidate)
+            guard phoneticMatch else { continue }
+
+            let endIndex = startIndex + windowSize - 1
+            let candidateComparableKey = tokens[startIndex...endIndex].joined()
+            guard candidateComparableKey != entry.comparableKey else { continue }
+
+            let range = ranges[startIndex].lowerBound..<ranges[endIndex].upperBound
+            matches.append(String(text[range]))
         }
         return matches
     }
 
-    private static func chineseTransliterationMatches(for phrase: String, in text: String) -> [String] {
-        let phraseTokens = latinVocabularyTokens(in: phrase)
-        guard phraseTokens.count == 1 else { return [] }
+    private static func chineseTransliterationMatches(
+        for entry: CompiledVocabularyIndex.HintEntry,
+        analysis: UtteranceVocabularyAnalysis
+    ) -> [String] {
+        guard entry.transliterationTargetKey != nil else { return [] }
+        let targetBytes = entry.transliterationTargetBytes
+        let targetMask = entry.transliterationTargetMask
+        let distanceLimit = entry.transliterationDistanceLimit
 
-        let targetKey = englishTransliterationKey(for: phraseTokens[0])
-        guard targetKey.count >= 4 else { return [] }
-
-        let ranges = cjkTokenRanges(in: text)
         var matches: [String] = []
-        for tokenRange in ranges {
-            let token = String(text[tokenRange])
-            let characters = Array(token)
-            guard characters.count >= 2 else { continue }
-
-            let maxWindow = min(4, characters.count)
-            for windowSize in 2...maxWindow {
-                guard windowSize <= characters.count else { continue }
-                for startIndex in 0...(characters.count - windowSize) {
-                    let candidate = String(characters[startIndex..<(startIndex + windowSize)])
-                    let candidateKey = pinyinKey(for: candidate)
-                    guard candidateKey.count >= 4,
-                          isNearTransliteration(candidateKey, targetKey: targetKey)
+        for span in analysis.cjkSpans {
+            for row in span.windowsByLength {
+                for window in row {
+                    guard window.pinyinBytes.count >= 4,
+                          abs(window.pinyinBytes.count - targetBytes.count) <= distanceLimit,
+                          asciiLetterMaskLowerBound(window.pinyinMask, targetMask) <= distanceLimit,
+                          asciiLevenshteinDistance(window.pinyinBytes, targetBytes, maxDistance: distanceLimit) <= distanceLimit
                     else {
                         continue
                     }
-                    matches.append(candidate)
+                    matches.append(window.text)
                 }
             }
         }
         return matches
     }
 
-    private static func chineseVocabularyMatches(for phrase: String, in text: String) -> [String] {
-        let phrasePinyin = pinyinKey(for: phrase)
-        guard !phrasePinyin.isEmpty else { return [] }
-        let phraseCharacterCount = cjkCharacterCount(in: phrase)
-        guard phraseCharacterCount >= 2, phraseCharacterCount <= chinesePinyinMaximumWindowSize else { return [] }
-
+    private static func chineseVocabularyMatches(
+        for entry: CompiledVocabularyIndex.ChineseEntry,
+        analysis: UtteranceVocabularyAnalysis
+    ) -> [String] {
         var matches: [String] = []
         var seen = Set<String>()
-        for tokenRange in cjkTokenRanges(in: text) {
-            let token = String(text[tokenRange])
-            let characters = Array(token)
+        let entryMask = entry.phrasePinyinMask
+        for span in analysis.cjkSpans {
             var startIndex = 0
-
-            while startIndex < characters.count {
+            while startIndex < span.characterCount {
                 var matched = false
-                let maxWindow = min(chinesePinyinMaximumWindowSize, characters.count - startIndex)
+                let maxWindow = min(chinesePinyinMaximumWindowSize, span.characterCount - startIndex)
 
-                for windowSize in chinesePinyinWindowSizes(
-                    upTo: maxWindow,
-                    preferredSize: phraseCharacterCount
-                ) {
-                    let candidate = String(characters[startIndex..<(startIndex + windowSize)])
-                    guard candidate != phrase,
-                          isNearPinyin(
-                              candidate,
-                              phrasePinyin: phrasePinyin,
-                              phraseCharacterCount: phraseCharacterCount
-                          )
+                for windowSize in entry.orderedWindowSizes where windowSize <= maxWindow {
+                    guard let window = span.window(start: startIndex, length: windowSize),
+                          window.text != entry.phrase,
+                          !window.pinyinBytes.isEmpty
+                    else {
+                        continue
+                    }
+                    let limit = chinesePinyinDistanceLimit(
+                        candidateLength: window.pinyinBytes.count,
+                        phraseLength: entry.phrasePinyinBytes.count
+                    )
+                    guard abs(window.pinyinBytes.count - entry.phrasePinyinBytes.count) <= limit,
+                          asciiLetterMaskLowerBound(window.pinyinMask, entryMask) <= limit,
+                          asciiLevenshteinDistance(window.pinyinBytes, entry.phrasePinyinBytes, maxDistance: limit) <= limit
                     else {
                         continue
                     }
 
-                    if !seen.contains(candidate) {
-                        seen.insert(candidate)
-                        matches.append(candidate)
+                    if !seen.contains(window.text) {
+                        seen.insert(window.text)
+                        matches.append(window.text)
                     }
                     startIndex += windowSize
                     matched = true
@@ -2218,45 +3018,17 @@ actor LocalLLMPostProcessor {
         ["A", "E", "I", "O", "U", "Y"].contains(character)
     }
 
-    private static func isNearTransliteration(_ candidateKey: String, targetKey: String) -> Bool {
-        let distance = levenshteinDistance(candidateKey, targetKey)
-        return distance <= max(1, targetKey.count / 5)
-    }
-
     private static func isASCIIAlphanumeric(_ character: Character) -> Bool {
         character.unicodeScalars.allSatisfy { scalar in
             scalar.isASCII && CharacterSet.alphanumerics.contains(scalar)
         }
     }
 
-    private static func isNearPinyin(
-        _ candidate: String,
-        phrasePinyin: String,
-        phraseCharacterCount: Int
-    ) -> Bool {
-        let candidateCharacterCount = cjkCharacterCount(in: candidate)
-        let allowedCharacterDifference = phraseCharacterCount <= 2 ? 0 : 1
-        guard candidateCharacterCount >= 2,
-              candidateCharacterCount <= chinesePinyinMaximumWindowSize,
-              abs(candidateCharacterCount - phraseCharacterCount) <= allowedCharacterDifference
-        else {
-            return false
-        }
-
-        let candidatePinyin = pinyinKey(for: candidate)
-        guard !candidatePinyin.isEmpty else { return false }
-        let distance = levenshteinDistance(candidatePinyin, phrasePinyin)
-        return distance <= chinesePinyinDistanceLimit(
-            candidatePinyin: candidatePinyin,
-            phrasePinyin: phrasePinyin
-        )
-    }
-
     private static func chinesePinyinDistanceLimit(
-        candidatePinyin: String,
-        phrasePinyin: String
+        candidateLength: Int,
+        phraseLength: Int
     ) -> Int {
-        let maxLength = max(candidatePinyin.count, phrasePinyin.count)
+        let maxLength = max(candidateLength, phraseLength)
         guard maxLength >= 9 else {
             return max(1, maxLength / 4)
         }
@@ -2264,39 +3036,79 @@ actor LocalLLMPostProcessor {
     }
 
     private static func pinyinKey(for text: String) -> String {
-        let mutable = NSMutableString(string: text)
-        CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
-        CFStringTransform(mutable, nil, kCFStringTransformStripCombiningMarks, false)
-        return String(mutable)
-            .lowercased()
-            .filter { character in
-                character >= "a" && character <= "z"
-            }
+        pinyinCache.pinyin(for: text)
     }
 
-    private static func levenshteinDistance(_ lhs: String, _ rhs: String) -> Int {
-        let left = Array(lhs)
-        let right = Array(rhs)
-        guard !left.isEmpty else { return right.count }
-        guard !right.isEmpty else { return left.count }
+    private static func asciiLowercaseLetterMask(_ bytes: [UInt8]) -> UInt32 {
+        var mask: UInt32 = 0
+        for byte in bytes where byte >= 97 && byte <= 122 {
+            mask |= 1 << UInt32(byte - 97)
+        }
+        return mask
+    }
 
-        var previous = Array(0...right.count)
-        var current = Array(repeating: 0, count: right.count + 1)
+    @inline(__always)
+    private static func asciiLetterMaskLowerBound(_ leftMask: UInt32, _ rightMask: UInt32) -> Int {
+        max((leftMask & ~rightMask).nonzeroBitCount, (rightMask & ~leftMask).nonzeroBitCount)
+    }
 
-        for leftIndex in 1...left.count {
-            current[0] = leftIndex
-            for rightIndex in 1...right.count {
-                let substitutionCost = left[leftIndex - 1] == right[rightIndex - 1] ? 0 : 1
-                current[rightIndex] = min(
-                    previous[rightIndex] + 1,
-                    current[rightIndex - 1] + 1,
-                    previous[rightIndex - 1] + substitutionCost
-                )
-            }
-            swap(&previous, &current)
+    private static func asciiLevenshteinDistance(
+        _ left: [UInt8],
+        _ right: [UInt8],
+        maxDistance: Int = Int.max
+    ) -> Int {
+        let leftCount = left.count
+        let rightCount = right.count
+        guard leftCount > 0 else { return rightCount }
+        guard rightCount > 0 else { return leftCount }
+        if maxDistance < Int.max, abs(leftCount - rightCount) > maxDistance {
+            return maxDistance + 1
         }
 
-        return previous[right.count]
+        let rowWidth = rightCount + 1
+        return withUnsafeTemporaryAllocation(of: Int.self, capacity: rowWidth * 2) { buffer in
+            var prevOffset = 0
+            var currOffset = rowWidth
+            for j in 0...rightCount {
+                buffer[j] = j
+            }
+
+            let infinity = maxDistance < Int.max ? (maxDistance + 1) : (leftCount + rightCount + 1)
+            for i in 1...leftCount {
+                let leftByte = left[i - 1]
+                buffer[currOffset] = i
+
+                let bandStart = maxDistance < Int.max ? max(1, i - maxDistance) : 1
+                let bandEnd = maxDistance < Int.max ? min(rightCount, i + maxDistance) : rightCount
+                if bandStart > 1 {
+                    buffer[currOffset + bandStart - 1] = infinity
+                }
+                if bandEnd < rightCount {
+                    buffer[currOffset + bandEnd + 1] = infinity
+                }
+
+                var rowMin = i
+                if bandStart <= bandEnd {
+                    for j in bandStart...bandEnd {
+                        let cost = leftByte == right[j - 1] ? 0 : 1
+                        let del = buffer[prevOffset + j] + 1
+                        let ins = buffer[currOffset + j - 1] + 1
+                        let sub = buffer[prevOffset + j - 1] + cost
+                        let best = min(del, min(ins, sub))
+                        buffer[currOffset + j] = best
+                        if best < rowMin {
+                            rowMin = best
+                        }
+                    }
+                }
+                if maxDistance < Int.max, rowMin > maxDistance {
+                    return maxDistance + 1
+                }
+                swap(&prevOffset, &currOffset)
+            }
+
+            return buffer[prevOffset + rightCount]
+        }
     }
 
     private static func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
@@ -2927,28 +3739,110 @@ actor LocalMLXIncrementalTurnClient: IncrementalRevisionTurnClient {
             temperature: 0
         )
 
-        let box: ChatSessionBox
         if let existing = chatSessionBox {
-            box = existing
-        } else {
-            let container = try await LocalLLMPostProcessor.shared.containerForIncrementalRevision(model: model)
+            return try await existing.respond(to: userPrompt, parameters: parameters)
+        }
+
+        let container = try await LocalLLMPostProcessor.shared.containerForIncrementalRevision(model: model)
+        let prefixKey = LocalLLMPrefixCacheKey(
+            model: model,
+            instructions: instructions,
+            enableThinking: generationProfile.reasoningMode.modelEnableThinking
+        )
+
+        if let seededPrefix = await LocalLLMPostProcessor.shared.clonedSystemPrefix(for: prefixKey),
+           let turn1Result = try await Self.runTurn1WithPrefixCache(
+               container: container,
+               prefix: seededPrefix,
+               instructions: instructions,
+               userPrompt: userPrompt,
+               additionalContext: generationProfile.additionalContext,
+               parameters: parameters
+           ) {
             let created = ChatSession(
                 container,
-                instructions: instructions,
+                instructions: nil,
+                cache: Array(turn1Result.updatedCache.caches),
                 generateParameters: parameters,
                 additionalContext: generationProfile.additionalContext
             )
-            let wrapped = ChatSessionBox(created)
-            chatSessionBox = wrapped
-            box = wrapped
+            chatSessionBox = ChatSessionBox(created)
+            return turn1Result.output
         }
 
-        return try await box.respond(to: userPrompt, parameters: parameters)
+        let created = ChatSession(
+            container,
+            instructions: instructions,
+            generateParameters: parameters,
+            additionalContext: generationProfile.additionalContext
+        )
+        let wrapped = ChatSessionBox(created)
+        chatSessionBox = wrapped
+        return try await wrapped.respond(to: userPrompt, parameters: parameters)
+    }
+
+    private static func runTurn1WithPrefixCache(
+        container: ModelContainer,
+        prefix: LocalLLMPostProcessor.ClonedSystemPrefix,
+        instructions: String,
+        userPrompt: String,
+        additionalContext: [String: any Sendable]?,
+        parameters: GenerateParameters
+    ) async throws -> (output: String, updatedCache: LocalLLMPostProcessor.PrefixCacheBox)? {
+        let streamAndTask: (AsyncStream<Generation>, Task<Void, Never>)? = try await container.perform { context in
+            let messages: [[String: any Sendable]] = [
+                ["role": "system", "content": instructions],
+                ["role": "user", "content": userPrompt]
+            ]
+            let fullTokens = try context.tokenizer.applyChatTemplate(
+                messages: messages,
+                tools: nil,
+                additionalContext: additionalContext
+            )
+            guard fullTokens.count > prefix.prefixTokens.count,
+                  fullTokens.starts(with: prefix.prefixTokens)
+            else {
+                return nil
+            }
+            let suffixTokens = Array(fullTokens.dropFirst(prefix.prefixTokens.count))
+            let input = LMInput(tokens: MLXArray(suffixTokens))
+            let iterator = try TokenIterator(
+                input: input,
+                model: context.model,
+                cache: prefix.cacheBox.caches,
+                parameters: parameters
+            )
+            return MLXLMCommon.generateTask(
+                promptTokenCount: suffixTokens.count,
+                modelConfiguration: context.configuration,
+                tokenizer: context.tokenizer,
+                iterator: iterator
+            )
+        }
+        guard let (stream, task) = streamAndTask else {
+            return nil
+        }
+
+        var output = ""
+        for await item in stream {
+            if Task.isCancelled {
+                task.cancel()
+                break
+            }
+            if let chunk = item.chunk {
+                output += chunk
+            }
+        }
+        await task.value
+        try Task.checkCancellation()
+        return (output, prefix.cacheBox)
     }
 
     func release() async {
         guard chatSessionBox != nil else { return }
         chatSessionBox = nil
-        LocalLLMPostProcessor.reclaimMLXCache(reason: "incremental_session_release")
+        Task.detached(priority: .utility) {
+            LocalLLMPostProcessor.reclaimMLXCache(reason: "incremental_session_release")
+        }
     }
 }

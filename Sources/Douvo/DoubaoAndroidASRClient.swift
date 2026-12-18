@@ -155,11 +155,10 @@ struct AndroidASRShutdownCoordinator {
     }
 }
 
-final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Sendable {
     private typealias Identity = DoubaoAndroidClientIdentity
 
     private struct Connection {
-        let session: URLSession
         let socket: URLSessionWebSocketTask
     }
 
@@ -182,8 +181,8 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
     private static let unexpectedCloseErrorCode = 7
 
     private let sessionGate: AndroidASRSessionGate
+    private let webSocketSession: SharedWebSocketSession
     private let disconnectSignal = AndroidASRDisconnectSignal()
-    private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var sessionLease: AndroidASRSessionGate.Lease?
     private var socketCloseCoordinator = AndroidASRSocketCloseCoordinator()
@@ -195,12 +194,14 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
     private var forcedTransportShutdownTimeoutTask: Task<Void, Never>?
     private var gracefulShutdownTimeoutTask: Task<Void, Never>?
     private var state: State = .idle
+    private var preConnectBuffering = false
     private var credentials: DoubaoAndroidCredentials?
     private var sessionContext = ""
     private var usePersonalLexicon = false
     private var requestID = ""
     private var pendingAudio: [Data] = []
     private var queuedAudio: [Data] = []
+    private var queuedAudioHead = 0
     private var latestAudioFrame: Data?
     private var isSendingAudio = false
     private var finishRequested = false
@@ -227,9 +228,29 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
     var onError: ((Error?) -> Void)?
     var onAuthError: ((Error) -> Void)?
 
-    init(sessionGate: AndroidASRSessionGate = .shared) {
+    init(
+        sessionGate: AndroidASRSessionGate = .shared,
+        webSocketSession: SharedWebSocketSession = .shared
+    ) {
         self.sessionGate = sessionGate
-        super.init()
+        self.webSocketSession = webSocketSession
+    }
+
+    /// Enables buffering audio frames arriving before `connect(...)` finishes
+    /// credential lookup or session-gate acquisition, so t=0 speech is never dropped.
+    func prepareForConnect() {
+        lock.lock()
+        if state == .idle {
+            preConnectBuffering = true
+            pendingAudio.removeAll(keepingCapacity: true)
+            queuedAudio.removeAll(keepingCapacity: true)
+            queuedAudioHead = 0
+            latestAudioFrame = nil
+            finishRequested = false
+            pendingAudioCount = 0
+            queuedAudioCount = 0
+        }
+        lock.unlock()
     }
 
     func connect(
@@ -269,16 +290,17 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         lease: AndroidASRSessionGate.Lease
     ) throws {
         let request = try makeWebSocketRequest(credentials: credentials)
-        let activeSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-        let socket = activeSession.webSocketTask(with: request)
+        let socket = webSocketSession.makeWebSocketTask(with: request, delegate: self)
 
         lock.lock()
         guard !Task.isCancelled, state == .idle else {
             lock.unlock()
-            activeSession.invalidateAndCancel()
+            webSocketSession.unregister(task: socket)
+            socket.cancel()
             throw CancellationError()
         }
-        self.session = activeSession
+        let preservePreConnectBuffer = preConnectBuffering
+        preConnectBuffering = false
         self.credentials = credentials
         sessionContext = context
         self.usePersonalLexicon = usePersonalLexicon
@@ -288,10 +310,13 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         appKeyFallbackCoordinator.reset(primaryAppKey: credentials.token)
         deferredFallbackFailure = nil
         disconnectSignal.reset()
-        pendingAudio.removeAll()
-        queuedAudio.removeAll()
-        latestAudioFrame = nil
-        finishRequested = false
+        if !preservePreConnectBuffer {
+            pendingAudio.removeAll(keepingCapacity: true)
+            latestAudioFrame = nil
+            finishRequested = false
+        }
+        queuedAudio.removeAll(keepingCapacity: true)
+        queuedAudioHead = 0
         resetAttemptStateLocked()
         lock.unlock()
 
@@ -359,7 +384,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         frameIndex = 0
         receivedMessageCount = 0
         recognitionMessageCount = 0
-        queuedAudioCount = queuedAudio.count
+        queuedAudioCount = queuedAudioCountLocked
         pendingAudioCount = pendingAudio.count
         summaryLogged = false
         pendingAudioSamples.removeAll(keepingCapacity: true)
@@ -382,14 +407,14 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
             queuedAudio.append(data)
             queuedAudioCount += 1
             if Self.shouldSampleProgress(queuedAudioCount) {
-                Self.appendSummarySample("\(queuedAudioCount):queued=\(queuedAudio.count):bytes=\(data.count)", to: &queuedAudioSamples)
+                Self.appendSummarySample("\(queuedAudioCount):queued=\(queuedAudioCountLocked):bytes=\(data.count)", to: &queuedAudioSamples)
             }
             let shouldStartSending = !isSendingAudio
             lock.unlock()
             if shouldStartSending {
                 sendNextAudio()
             }
-        } else if state == .connecting || appKeyFallbackCoordinator.isRetryPending {
+        } else if preConnectBuffering || state == .connecting || appKeyFallbackCoordinator.isRetryPending {
             latestAudioFrame = data
             pendingAudio.append(data)
             pendingAudioCount += 1
@@ -405,7 +430,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
     func finishSending() {
         lock.lock()
         finishRequested = true
-        if state == .connecting || appKeyFallbackCoordinator.isRetryPending {
+        if preConnectBuffering || state == .connecting || appKeyFallbackCoordinator.isRetryPending {
             let pendingCount = pendingAudio.count
             lock.unlock()
             AppLog.info("Android ASR finish deferred until session opens pendingAudio=\(pendingCount)")
@@ -426,7 +451,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
     func finishSessionThenDisconnect() {
         lock.lock()
         let currentState = state
-        let sessionIsActive = currentState == .connecting || currentState == .open || currentState == .finishing
+        let sessionIsActive = preConnectBuffering || currentState == .connecting || currentState == .open || currentState == .finishing
         let action = shutdownCoordinator.requestGracefulShutdown(sessionIsActive: sessionIsActive)
         lock.unlock()
 
@@ -452,6 +477,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
 
     private func disconnect(cancelFallback: Bool, preservePendingRequest: Bool) {
         lock.lock()
+        preConnectBuffering = false
         if cancelFallback {
             appKeyFallbackCoordinator.cancel()
             deferredFallbackFailure = nil
@@ -464,8 +490,12 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         if !preservePendingRequest {
             pendingAudio.removeAll()
             queuedAudio.removeAll()
+            queuedAudioHead = 0
             latestAudioFrame = nil
             finishRequested = false
+        } else {
+            queuedAudio.removeAll(keepingCapacity: true)
+            queuedAudioHead = 0
         }
         isSendingAudio = false
         finishFramesSent = false
@@ -530,8 +560,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
             guard let connection, isCurrentConnection(connection) else { return }
             AppLog.info("Android ASR WebSocket close acknowledgement timed out; forcing transport shutdown")
             scheduleForcedTransportShutdownTimeout(for: connection)
-            connection.socket.cancel(with: .goingAway, reason: nil)
-            connection.session.invalidateAndCancel()
+            connection.socket.cancel()
         case .releaseSlot:
             releaseSessionSlot(for: connection)
         case .unexpectedClose:
@@ -605,14 +634,13 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
                 return
             }
         } else {
-            guard task == nil, session == nil else {
+            guard task == nil else {
                 lock.unlock()
                 return
             }
         }
         let lease = sessionLease
-        let releasedSession = session
-        session = nil
+        let releasedTask = task
         task = nil
         let timeoutTask = closeAcknowledgementTimeoutTask
         closeAcknowledgementTimeoutTask = nil
@@ -632,10 +660,9 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
 
         timeoutTask?.cancel()
         forcedTimeoutTask?.cancel()
-        // URLSession retains its delegate until invalidated. Prefer a Close ACK or
-        // confirmed completion; forced invalidation has a bounded final fallback so
-        // a missing delegate callback cannot block future recordings forever.
-        releasedSession?.invalidateAndCancel()
+        if let releasedTask {
+            webSocketSession.unregister(task: releasedTask)
+        }
         AppLog.info(
             "Android ASR disconnected attempt=\(completedAttempt.rawValue) closeAcknowledged=\(closeAcknowledged)"
         )
@@ -671,12 +698,10 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
             return
         }
 
-        let activeSession: URLSession
         let socket: URLSessionWebSocketTask
         do {
             let request = try makeWebSocketRequest(credentials: credentials)
-            activeSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-            socket = activeSession.webSocketTask(with: request)
+            socket = webSocketSession.makeWebSocketTask(with: request, delegate: self)
         } catch {
             finishFallbackBeforeSocket(lease: lease, error: error)
             return
@@ -691,7 +716,6 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
                   appKeyFallbackCoordinator.canStartFallback else {
                 return false
             }
-            session = activeSession
             task = socket
             activeAppKey = appKey
             resetAttemptStateLocked()
@@ -699,7 +723,8 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         }
 
         guard shouldStart else {
-            activeSession.invalidateAndCancel()
+            webSocketSession.unregister(task: socket)
+            socket.cancel()
             finishFallbackBeforeSocket(lease: lease, error: nil)
             return
         }
@@ -761,8 +786,8 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
     }
 
     private func currentConnectionLocked() -> Connection? {
-        guard let session, let task else { return nil }
-        return Connection(session: session, socket: task)
+        guard let task else { return nil }
+        return Connection(socket: task)
     }
 
     private func isCurrentConnection(_ connection: Connection) -> Bool {
@@ -770,7 +795,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
     }
 
     private func isCurrentConnectionLocked(_ connection: Connection) -> Bool {
-        session === connection.session && task === connection.socket
+        task === connection.socket
     }
 
     private func sendStartTask() {
@@ -848,30 +873,41 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         }
     }
 
+    private var queuedAudioCountLocked: Int {
+        queuedAudio.count - queuedAudioHead
+    }
+
     @discardableResult
     private func movePendingAudioToQueueLocked() -> Int {
         let count = pendingAudio.count
         guard count > 0 else { return 0 }
         queuedAudio.append(contentsOf: pendingAudio)
-        pendingAudio.removeAll()
+        pendingAudio.removeAll(keepingCapacity: true)
         return count
     }
 
     private func sendNextAudio() {
-        lock.lock()
-        guard !isSendingAudio, (state == .open || state == .finishing), let socket = task else {
-            lock.unlock()
-            return
-        }
+        // Pipeline all currently queued Opus frames into URLSessionWebSocketTask's
+        // ordered send queue while holding `isSendingAudio` to guarantee FIFO ordering.
+        while true {
+            lock.lock()
+            guard !isSendingAudio, (state == .open || state == .finishing), let socket = task else {
+                lock.unlock()
+                return
+            }
 
-        if finishRequested, !finishFramesSent {
-            // Burst-enqueue all remaining tail Opus frames followed by the final frame
-            // and FinishSession into URLSessionWebSocketTask's ordered send queue,
-            // avoiding per-frame async completion roundtrips at stop time.
-            var tailMessages: [(Data, Int64)] = []
-            tailMessages.reserveCapacity(queuedAudio.count)
-            while !queuedAudio.isEmpty {
-                let audio = queuedAudio.removeFirst()
+            let pendingCount = queuedAudioCountLocked
+            let shouldSendFinish = finishRequested && !finishFramesSent
+            guard pendingCount > 0 || shouldSendFinish else {
+                lock.unlock()
+                return
+            }
+
+            var messages: [(Data, Int64)] = []
+            messages.reserveCapacity(pendingCount)
+            while queuedAudioHead < queuedAudio.count {
+                let audio = queuedAudio[queuedAudioHead]
+                queuedAudioHead += 1
                 let isFirst = frameIndex == 0
                 let timestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
                 frameIndex += 1
@@ -883,33 +919,40 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
                     requestID: requestID,
                     frameState: isFirst ? 1 : 3
                 )
-                tailMessages.append((message, frameIndex))
+                messages.append((message, frameIndex))
             }
-            finishFramesSent = true
-            isSendingAudio = true
-            let finalAudioFrame = latestAudioFrame
-            let finalTimestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
-            let lastFrameMessage: Data?
-            let finishTrigger: AndroidASRFinishTrigger?
-            if let finalAudioFrame {
-                lastFrameMessage = AndroidASRProtobuf.request(
-                    appKey: "",
-                    methodName: "TaskRequest",
-                    payload: AndroidASRTaskRequestPayload.make(timestampMillis: finalTimestamp, isFinal: true),
-                    audioData: finalAudioFrame,
-                    requestID: requestID,
-                    frameState: 9
-                )
-                finishTrigger = finishCoordinator.finalFrameDidSend()
-            } else {
-                lastFrameMessage = nil
-                finishTrigger = finishCoordinator.finishWithoutAudio()
-            }
+            queuedAudio.removeAll(keepingCapacity: true)
+            queuedAudioHead = 0
+
+            var lastFrameMessage: Data?
+            var finalAudioFrame: Data?
+            var finishTrigger: AndroidASRFinishTrigger?
             let appKey = activeAppKey
             let reqID = requestID
+
+            if shouldSendFinish {
+                finishFramesSent = true
+                finalAudioFrame = latestAudioFrame
+                let finalTimestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
+                if let finalAudioFrame {
+                    lastFrameMessage = AndroidASRProtobuf.request(
+                        appKey: "",
+                        methodName: "TaskRequest",
+                        payload: AndroidASRTaskRequestPayload.make(timestampMillis: finalTimestamp, isFinal: true),
+                        audioData: finalAudioFrame,
+                        requestID: requestID,
+                        frameState: 9
+                    )
+                    finishTrigger = finishCoordinator.finalFrameDidSend()
+                } else {
+                    finishTrigger = finishCoordinator.finishWithoutAudio()
+                }
+            }
+
+            isSendingAudio = true
             lock.unlock()
 
-            for (message, sentFrameCount) in tailMessages {
+            for (message, sentFrameCount) in messages {
                 socket.send(.data(message)) { [weak self] error in
                     guard let self, self.isCurrentActiveTask(socket) else { return }
                     if let error {
@@ -925,88 +968,54 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
                 }
             }
 
-            if let lastFrameMessage, let finalAudioFrame {
-                socket.send(.data(lastFrameMessage)) { [weak self] error in
-                    guard let self, self.isCurrentActiveTask(socket) else { return }
-                    if let error {
-                        AppLog.error("Android ASR last frame send failed error=\(error.localizedDescription)")
-                        self.markFailed(error)
-                        self.logSummary(reason: "last_frame_failed")
-                        return
+            if shouldSendFinish {
+                if let lastFrameMessage, let finalAudioFrame {
+                    socket.send(.data(lastFrameMessage)) { [weak self] error in
+                        guard let self, self.isCurrentActiveTask(socket) else { return }
+                        if let error {
+                            AppLog.error("Android ASR last frame send failed error=\(error.localizedDescription)")
+                            self.markFailed(error)
+                            self.logSummary(reason: "last_frame_failed")
+                            return
+                        }
+                        AppLog.info("Android ASR final Opus frame sent finishAudio=true forceTwopass=true bytes=\(finalAudioFrame.count)")
                     }
-                    AppLog.info("Android ASR final Opus frame sent finishAudio=true forceTwopass=true bytes=\(finalAudioFrame.count)")
+                } else {
+                    AppLog.info("Android ASR final Opus frame skipped; no encoded audio available")
                 }
-            } else {
-                AppLog.info("Android ASR final Opus frame skipped; no encoded audio available")
+
+                if let finishTrigger {
+                    AppLog.info("Android ASR sending FinishSession reason=\(finishTrigger.rawValue)")
+                    let finish = AndroidASRProtobuf.request(
+                        appKey: appKey,
+                        methodName: "FinishSession",
+                        payload: "",
+                        audioData: Data(),
+                        requestID: reqID,
+                        frameState: 0
+                    )
+                    socket.send(.data(finish)) { [weak self] error in
+                        guard let self, self.isCurrentActiveTask(socket) else { return }
+                        if let error {
+                            AppLog.error("Android ASR FinishSession send failed error=\(error.localizedDescription)")
+                            self.logSummary(reason: "finish_session_failed")
+                            self.markFailed(error)
+                        } else {
+                            AppLog.info("Android ASR FinishSession sent")
+                        }
+                    }
+                }
             }
 
-            if let finishTrigger {
-                AppLog.info("Android ASR sending FinishSession reason=\(finishTrigger.rawValue)")
-                let finish = AndroidASRProtobuf.request(
-                    appKey: appKey,
-                    methodName: "FinishSession",
-                    payload: "",
-                    audioData: Data(),
-                    requestID: reqID,
-                    frameState: 0
-                )
-                socket.send(.data(finish)) { [weak self] error in
-                    guard let self, self.isCurrentActiveTask(socket) else { return }
-                    self.lock.lock()
-                    self.isSendingAudio = false
-                    self.lock.unlock()
-                    if let error {
-                        AppLog.error("Android ASR FinishSession send failed error=\(error.localizedDescription)")
-                        self.logSummary(reason: "finish_session_failed")
-                        self.markFailed(error)
-                    } else {
-                        AppLog.info("Android ASR FinishSession sent")
-                    }
-                }
-            } else {
-                lock.lock()
-                isSendingAudio = false
-                lock.unlock()
-            }
-            return
-        }
-
-        guard !queuedAudio.isEmpty else {
+            lock.lock()
+            isSendingAudio = false
+            let hasMore = (state == .open || state == .finishing)
+                && task === socket
+                && (queuedAudioHead < queuedAudio.count || (finishRequested && !finishFramesSent))
             lock.unlock()
-            return
-        }
-
-        let audio = queuedAudio.removeFirst()
-        let isFirst = frameIndex == 0
-        let timestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
-        frameIndex += 1
-        isSendingAudio = true
-        let message = AndroidASRProtobuf.request(
-            appKey: "",
-            methodName: "TaskRequest",
-            payload: AndroidASRTaskRequestPayload.make(timestampMillis: timestamp, isFinal: false),
-            audioData: audio,
-            requestID: requestID,
-            frameState: isFirst ? 1 : 3
-        )
-        lock.unlock()
-
-        socket.send(.data(message)) { [weak self] error in
-            guard let self else { return }
-            guard self.isCurrentActiveTask(socket) else { return }
-            if let error {
-                AppLog.error("Android ASR audio send failed error=\(error.localizedDescription)")
-                self.markFailed(error)
+            if !hasMore {
                 return
             }
-            self.lock.lock()
-            self.isSendingAudio = false
-            let sentFrameCount = self.frameIndex
-            if Self.shouldSampleProgress(Int(sentFrameCount)) {
-                Self.appendSummarySample("\(sentFrameCount)", to: &self.sentFrameSamples)
-            }
-            self.lock.unlock()
-            self.sendNextAudio()
         }
     }
 
@@ -1180,7 +1189,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         let currentState = state.rawValue
         let currentRequestID = requestID
         let pendingCount = pendingAudio.count
-        let queuedCount = queuedAudio.count
+        let queuedCount = queuedAudioCountLocked
         let sentFrames = frameIndex
         let receivedCount = receivedMessageCount
         let recognitionCount = recognitionMessageCount
@@ -1232,7 +1241,7 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         summaryLogged = true
         let state = state.rawValue
         let pendingCount = pendingAudio.count
-        let queuedCount = queuedAudio.count
+        let queuedCount = queuedAudioCountLocked
         let pendingTotal = pendingAudioCount
         let queuedTotal = queuedAudioCount
         let sentFrames = frameIndex
@@ -1272,13 +1281,13 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         Int64(Date().timeIntervalSince1970 * 1000)
     }
 
-    func urlSession(
+    func sharedWebSocket(
         _ session: URLSession,
         webSocketTask: URLSessionWebSocketTask,
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
-        let connection = Connection(session: session, socket: webSocketTask)
+        let connection = Connection(socket: webSocketTask)
         lock.lock()
         guard isCurrentConnectionLocked(connection) else {
             lock.unlock()
@@ -1307,15 +1316,14 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
         }
     }
 
-    func urlSession(
+    func sharedWebSocket(
         _ session: URLSession,
         task completedTask: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
         lock.lock()
         guard task === completedTask,
-              let connection = currentConnectionLocked(),
-              connection.session === session else {
+              let connection = currentConnectionLocked() else {
             lock.unlock()
             return
         }
@@ -1612,16 +1620,23 @@ struct AndroidASRTranscriptAssembler {
         if existing.contains(incoming) { return existing }
         if incoming.contains(existing) { return incoming }
 
-        let existingChars = Array(existing)
-        let incomingChars = Array(incoming)
-        let maxOverlap = min(existingChars.count, incomingChars.count)
-        guard maxOverlap > 0 else {
+        let maxOverlap = min(existing.count, incoming.count)
+        guard maxOverlap >= 4 else {
             return appendSegment(incoming, to: existing)
         }
 
-        for overlap in stride(from: maxOverlap, through: 4, by: -1) {
-            if Array(existingChars.suffix(overlap)) == Array(incomingChars.prefix(overlap)) {
-                return String(existingChars + incomingChars.dropFirst(overlap))
+        var existingStart = existing.index(existing.endIndex, offsetBy: -maxOverlap)
+        var incomingEnd = incoming.index(incoming.startIndex, offsetBy: maxOverlap)
+        var overlap = maxOverlap
+
+        while overlap >= 4 {
+            if existing[existingStart...] == incoming[..<incomingEnd] {
+                return existing + incoming[incomingEnd...]
+            }
+            overlap -= 1
+            if overlap >= 4 {
+                existingStart = existing.index(after: existingStart)
+                incomingEnd = incoming.index(before: incomingEnd)
             }
         }
 
@@ -1714,7 +1729,15 @@ enum AndroidASRProtobuf {
         requestID: String,
         frameState: Int
     ) -> Data {
+        let estimatedCapacity = appKey.utf8.count
+            + 3 // "ASR"
+            + methodName.utf8.count
+            + payload.utf8.count
+            + audioData.count
+            + requestID.utf8.count
+            + 32
         var data = Data()
+        data.reserveCapacity(estimatedCapacity)
         if !appKey.isEmpty {
             appendString(appKey, fieldNumber: 2, to: &data)
         }
@@ -1738,15 +1761,22 @@ enum AndroidASRProtobuf {
         var statusCode = 0
         var statusMessage = ""
         var resultJSON = ""
-        var fieldNumbers = Set<Int>()
-        var unknownFieldNumbers = Set<Int>()
+        var fieldMask: UInt64 = 0
+        var overflowFields: Set<Int>?
+        var unknownFieldMask: UInt64 = 0
+        var overflowUnknownFields: Set<Int>?
         var index = data.startIndex
 
         while index < data.endIndex {
             guard let key = readVarint(data, index: &index) else { break }
             let fieldNumber = Int(key >> 3)
             let wireType = Int(key & 0x07)
-            fieldNumbers.insert(fieldNumber)
+            if fieldNumber >= 0 && fieldNumber < 64 {
+                fieldMask |= (1 as UInt64) << UInt64(fieldNumber)
+            } else {
+                overflowFields = overflowFields ?? []
+                overflowFields?.insert(fieldNumber)
+            }
             switch (fieldNumber, wireType) {
             case (4, 2):
                 messageType = readString(data, index: &index) ?? ""
@@ -1757,20 +1787,15 @@ enum AndroidASRProtobuf {
             case (7, 2):
                 resultJSON = readString(data, index: &index) ?? ""
             default:
-                unknownFieldNumbers.insert(fieldNumber)
+                if fieldNumber >= 0 && fieldNumber < 64 {
+                    unknownFieldMask |= (1 as UInt64) << UInt64(fieldNumber)
+                } else {
+                    overflowUnknownFields = overflowUnknownFields ?? []
+                    overflowUnknownFields?.insert(fieldNumber)
+                }
                 skip(wireType: wireType, data: data, index: &index)
             }
         }
-
-        let responseMetadata = [
-            "android_response_bytes": String(data.count),
-            "android_response_message_type": messageType,
-            "android_response_status_code": String(statusCode),
-            "android_response_status_chars": String(statusMessage.count),
-            "android_response_result_json_bytes": String(resultJSON.utf8.count),
-            "android_response_fields": fieldNumbers.sorted().map(String.init).joined(separator: ","),
-            "android_response_unknown_fields": unknownFieldNumbers.sorted().map(String.init).joined(separator: ",")
-        ]
 
         switch messageType {
         case "TaskStarted":
@@ -1780,6 +1805,15 @@ enum AndroidASRProtobuf {
         case "SessionFinished":
             return AndroidASRResponse(type: .sessionFinished)
         case "TaskFailed", "SessionFailed":
+            let responseMetadata = [
+                "android_response_bytes": String(data.count),
+                "android_response_message_type": messageType,
+                "android_response_status_code": String(statusCode),
+                "android_response_status_chars": String(statusMessage.count),
+                "android_response_result_json_bytes": String(resultJSON.utf8.count),
+                "android_response_fields": formatFieldNumbers(mask: fieldMask, overflow: overflowFields),
+                "android_response_unknown_fields": formatFieldNumbers(mask: unknownFieldMask, overflow: overflowUnknownFields)
+            ]
             return AndroidASRResponse(type: .error(statusMessage, statusCode, responseMetadata))
         default:
             break
@@ -1794,6 +1828,20 @@ enum AndroidASRProtobuf {
         }
 
         return AndroidASRResponse(type: .recognition(recognition))
+    }
+
+    private static func formatFieldNumbers(mask: UInt64, overflow: Set<Int>?) -> String {
+        var numbers: [Int] = []
+        var remaining = mask
+        while remaining != 0 {
+            let bit = remaining.trailingZeroBitCount
+            numbers.append(bit)
+            remaining &= remaining - 1
+        }
+        if let overflow, !overflow.isEmpty {
+            numbers.append(contentsOf: overflow.sorted())
+        }
+        return numbers.map(String.init).joined(separator: ",")
     }
 
     static func parseRecognitionResultJSON(_ resultJSON: String) -> ASRRecognitionResult? {
@@ -2017,7 +2065,10 @@ enum AndroidASRProtobuf {
     }
 
     private static func appendString(_ value: String, fieldNumber: Int, to data: inout Data) {
-        appendBytes(Data(value.utf8), fieldNumber: fieldNumber, to: &data)
+        let utf8 = value.utf8
+        appendRawVarint(UInt64(fieldNumber << 3 | 2), to: &data)
+        appendRawVarint(UInt64(utf8.count), to: &data)
+        data.append(contentsOf: utf8)
     }
 
     private static func appendBytes(_ value: Data, fieldNumber: Int, to data: inout Data) {

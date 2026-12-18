@@ -12,68 +12,130 @@ enum SelectedTextReader {
     static let maxSelectionCharacters = 500
     private static let copyFallbackMaxDelay: TimeInterval = 0.04
     private static let copyFallbackPollInterval: TimeInterval = 0.005
+    private static let copyFallbackPollIntervalNanoseconds: UInt64 = 5_000_000
+
+    private static let nonSelectableRoles: Set<String> = [
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXMenuBarItem",
+        "AXSlider",
+        "AXToolbar",
+        "AXTabGroup",
+        "AXImage",
+        "AXDockItem",
+        "AXSplitter",
+        "AXScrollBar",
+        "AXGrowArea",
+        "AXDisclosureTriangle",
+        "AXIncrementor",
+        "AXProgressIndicator",
+        "AXBusyIndicator"
+    ]
+
+    private enum AXSelectionProbe {
+        case resolved(SelectedTextReadResult)
+        case needsCopyFallback(reason: String)
+    }
 
     static func currentSelection(maxCharacters: Int = maxSelectionCharacters) -> SelectedTextReadResult {
-        let axTrusted = AXIsProcessTrusted()
-        guard let app = NSWorkspace.shared.frontmostApplication else {
-            AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(axTrusted)")
+        guard let snapshot = FocusedAXSnapshot.capture() else {
+            AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(AXIsProcessTrusted())")
             return .none
         }
+        return currentSelection(from: snapshot, maxCharacters: maxCharacters)
+    }
 
-        let appName = app.localizedName ?? "unknown"
-        let bundleIdentifier = app.bundleIdentifier ?? "unknown"
-        AppLog.info(
-            "Selection edit read start app=\(logValue(appName)) bundle=\(logValue(bundleIdentifier)) pid=\(app.processIdentifier) axTrusted=\(axTrusted)"
-        )
-
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        let focusedResult = focusedUIElement(in: appElement)
-        guard let focusedElement = focusedResult.element else {
-            AppLog.info(
-                "Selection edit read result=none reason=focused_element_unavailable focusedAX=\(focusedResult.axErrorDescription) focusedType=\(focusedResult.valueTypeDescription)"
-            )
-            return copyFallbackSelection(maxCharacters: maxCharacters, reason: "focused_element_unavailable")
+    static func currentSelection(
+        from snapshot: FocusedAXSnapshot?,
+        maxCharacters: Int = maxSelectionCharacters
+    ) -> SelectedTextReadResult {
+        guard let snapshot else {
+            AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(AXIsProcessTrusted())")
+            return SelectedTextReadResult.none
         }
 
-        let role = attributeString(kAXRoleAttribute, in: focusedElement) ?? "unknown"
-        let subrole = attributeString(kAXSubroleAttribute, in: focusedElement) ?? "unknown"
-        let selectedResult = selectedText(in: focusedElement)
-        guard selectedResult.axError == .success else {
-            if selectedTextRangeLength(in: focusedElement) == 0 {
-                AppLog.info(
-                    "Selection edit read result=none reason=empty_selected_range selectedAX=\(selectedResult.axErrorDescription) role=\(logValue(role)) subrole=\(logValue(subrole))"
-                )
-                return .none
-            }
-            AppLog.info(
-                "Selection edit read result=none reason=selected_text_unavailable selectedAX=\(selectedResult.axErrorDescription) role=\(logValue(role)) subrole=\(logValue(subrole))"
-            )
-            return copyFallbackSelection(maxCharacters: maxCharacters, reason: "selected_text_unavailable")
+        switch probeSelectionViaAX(from: snapshot, maxCharacters: maxCharacters) {
+        case .resolved(let result):
+            return result
+        case .needsCopyFallback(let reason):
+            return copyFallbackSelection(maxCharacters: maxCharacters, reason: reason)
+        }
+    }
+
+    static func currentSelection(
+        focusedElement: AXUIElement,
+        role: String,
+        subrole: String,
+        selectedRangeLength: Int? = nil,
+        maxCharacters: Int = maxSelectionCharacters
+    ) -> SelectedTextReadResult {
+        TextInputFocusCheck.applyMessagingTimeout(focusedElement)
+        switch probeSelectionViaAX(
+            focusedElement: focusedElement,
+            role: role,
+            subrole: subrole,
+            selectedRangeLength: selectedRangeLength,
+            axTrusted: AXIsProcessTrusted(),
+            maxCharacters: maxCharacters
+        ) {
+        case .resolved(let result):
+            return result
+        case .needsCopyFallback(let reason):
+            return copyFallbackSelection(maxCharacters: maxCharacters, reason: reason)
+        }
+    }
+
+    @MainActor
+    static func currentSelectionAsync(
+        maxCharacters: Int = maxSelectionCharacters
+    ) async -> SelectedTextReadResult {
+        let snapshot = FocusedAXSnapshot.capture()
+        return await currentSelectionAsync(from: snapshot, maxCharacters: maxCharacters)
+    }
+
+    @MainActor
+    static func currentSelectionAsync(
+        from snapshot: FocusedAXSnapshot?,
+        maxCharacters: Int = maxSelectionCharacters
+    ) async -> SelectedTextReadResult {
+        guard let snapshot else {
+            AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(AXIsProcessTrusted())")
+            return SelectedTextReadResult.none
         }
 
-        let result = validate(selectedResult.text, maxCharacters: maxCharacters)
-        switch result {
-        case .none:
-            if selectedTextRangeLength(in: focusedElement) == 0 {
-                AppLog.info(
-                    "Selection edit read result=none reason=empty_selected_range role=\(logValue(role)) subrole=\(logValue(subrole))"
-                )
-                return .none
-            }
-            AppLog.info(
-                "Selection edit read result=none reason=empty_selected_text role=\(logValue(role)) subrole=\(logValue(subrole))"
-            )
-            return copyFallbackSelection(maxCharacters: maxCharacters, reason: "empty_selected_text")
-        case .tooLong:
-            AppLog.info(
-                "Selection edit read result=too_long selectedChars=\(selectedResult.text?.count ?? 0) maxChars=\(maxCharacters) role=\(logValue(role)) subrole=\(logValue(subrole))"
-            )
-        case .text(let text):
-            AppLog.info(
-                "Selection edit read result=text selectedChars=\(text.count) role=\(logValue(role)) subrole=\(logValue(subrole))"
-            )
+        switch probeSelectionViaAX(from: snapshot, maxCharacters: maxCharacters) {
+        case .resolved(let result):
+            return result
+        case .needsCopyFallback(let reason):
+            return await copyFallbackSelectionAsync(maxCharacters: maxCharacters, reason: reason)
         }
-        return result
+    }
+
+    /// Synchronous AX-only selection probe. Returns `nil` only when AX could not determine
+    /// the selection and an asynchronous clipboard copy fallback is needed.
+    static func fastAXSelection(
+        from snapshot: FocusedAXSnapshot?,
+        maxCharacters: Int = maxSelectionCharacters
+    ) -> SelectedTextReadResult? {
+        guard let snapshot else {
+            AppLog.info("Selection edit read result=none reason=no_frontmost_app axTrusted=\(AXIsProcessTrusted())")
+            return SelectedTextReadResult.none
+        }
+
+        switch probeSelectionViaAX(from: snapshot, maxCharacters: maxCharacters) {
+        case .resolved(let result):
+            return result
+        case .needsCopyFallback:
+            return nil
+        }
+    }
+
+    static func isNonSelectableRole(_ role: String) -> Bool {
+        nonSelectableRoles.contains(role)
     }
 
     static func validate(_ text: String?, maxCharacters: Int = maxSelectionCharacters) -> SelectedTextReadResult {
@@ -84,16 +146,6 @@ enum SelectedTextReader {
         return .text(trimmed)
     }
 
-    private struct FocusedElementResult {
-        let element: AXUIElement?
-        let axError: AXError
-        let valueTypeDescription: String
-
-        var axErrorDescription: String {
-            SelectedTextReader.axErrorDescription(axError)
-        }
-    }
-
     private struct SelectedTextResult {
         let text: String?
         let axError: AXError
@@ -101,6 +153,110 @@ enum SelectedTextReader {
         var axErrorDescription: String {
             SelectedTextReader.axErrorDescription(axError)
         }
+    }
+
+    private static func probeSelectionViaAX(
+        from snapshot: FocusedAXSnapshot,
+        maxCharacters: Int
+    ) -> AXSelectionProbe {
+        let appName = snapshot.app.localizedName ?? "unknown"
+        let bundleIdentifier = snapshot.app.bundleIdentifier ?? "unknown"
+        AppLog.info(
+            "Selection edit read start app=\(logValue(appName)) bundle=\(logValue(bundleIdentifier)) pid=\(snapshot.app.processIdentifier) axTrusted=\(snapshot.axTrusted)"
+        )
+
+        guard snapshot.axTrusted else {
+            AppLog.info("Selection edit read result=none reason=accessibility_permission_denied")
+            return .resolved(.none)
+        }
+
+        guard let focusedElement = snapshot.focusedElement else {
+            AppLog.info(
+                "Selection edit read result=none reason=focused_element_unavailable focusedAX=\(axErrorDescription(snapshot.focusedError)) focusedType=\(snapshot.focusedValueTypeDescription)"
+            )
+            return .needsCopyFallback(reason: "focused_element_unavailable")
+        }
+
+        return probeSelectionViaAX(
+            focusedElement: focusedElement,
+            role: snapshot.role,
+            subrole: snapshot.subrole,
+            selectedRangeLength: snapshot.selectedTextRange?.length,
+            axTrusted: snapshot.axTrusted,
+            maxCharacters: maxCharacters
+        )
+    }
+
+    private static func probeSelectionViaAX(
+        focusedElement: AXUIElement,
+        role: String,
+        subrole: String,
+        selectedRangeLength: Int?,
+        axTrusted: Bool,
+        maxCharacters: Int
+    ) -> AXSelectionProbe {
+        if selectedRangeLength == 0 {
+            AppLog.info(
+                "Selection edit read result=none reason=empty_selected_range role=\(logValue(role)) subrole=\(logValue(subrole))"
+            )
+            return .resolved(.none)
+        }
+
+        if isNonSelectableRole(role) {
+            AppLog.info(
+                "Selection edit read result=none reason=non_selectable_role role=\(logValue(role)) subrole=\(logValue(subrole))"
+            )
+            return .resolved(.none)
+        }
+
+        let selectedResult = selectedText(in: focusedElement)
+        guard selectedResult.axError == .success else {
+            let rangeLength = selectedRangeLength ?? selectedTextRangeLength(in: focusedElement)
+            if rangeLength == 0 {
+                AppLog.info(
+                    "Selection edit read result=none reason=empty_selected_range selectedAX=\(selectedResult.axErrorDescription) role=\(logValue(role)) subrole=\(logValue(subrole))"
+                )
+                return .resolved(.none)
+            }
+            guard axTrusted else {
+                AppLog.info(
+                    "Selection edit read result=none reason=accessibility_permission_denied role=\(logValue(role)) subrole=\(logValue(subrole))"
+                )
+                return .resolved(.none)
+            }
+            AppLog.info(
+                "Selection edit read result=none reason=selected_text_unavailable selectedAX=\(selectedResult.axErrorDescription) role=\(logValue(role)) subrole=\(logValue(subrole))"
+            )
+            return .needsCopyFallback(reason: "selected_text_unavailable")
+        }
+
+        let result = validate(selectedResult.text, maxCharacters: maxCharacters)
+        switch result {
+        case .none:
+            let rangeLength = selectedRangeLength ?? selectedTextRangeLength(in: focusedElement)
+            if rangeLength == 0 {
+                AppLog.info(
+                    "Selection edit read result=none reason=empty_selected_range role=\(logValue(role)) subrole=\(logValue(subrole))"
+                )
+                return .resolved(.none)
+            }
+            guard axTrusted else {
+                return .resolved(.none)
+            }
+            AppLog.info(
+                "Selection edit read result=none reason=empty_selected_text role=\(logValue(role)) subrole=\(logValue(subrole))"
+            )
+            return .needsCopyFallback(reason: "empty_selected_text")
+        case .tooLong:
+            AppLog.info(
+                "Selection edit read result=too_long selectedChars=\(selectedResult.text?.count ?? 0) maxChars=\(maxCharacters) role=\(logValue(role)) subrole=\(logValue(subrole))"
+            )
+        case .text(let text):
+            AppLog.info(
+                "Selection edit read result=text selectedChars=\(text.count) role=\(logValue(role)) subrole=\(logValue(subrole))"
+            )
+        }
+        return .resolved(result)
     }
 
     private static func copyFallbackSelection(
@@ -119,6 +275,66 @@ enum SelectedTextReader {
             RunLoop.current.run(until: min(Date().addingTimeInterval(copyFallbackPollInterval), deadline))
         }
 
+        return finishCopyFallback(
+            pasteboard: pasteboard,
+            snapshot: snapshot,
+            maxCharacters: maxCharacters
+        )
+    }
+
+    @MainActor
+    private static func copyFallbackSelectionAsync(
+        maxCharacters: Int,
+        reason: String
+    ) async -> SelectedTextReadResult {
+        let pasteboard = NSPasteboard.general
+        let snapshot = ClipboardPasteboardSnapshot(from: pasteboard)
+        AppLog.info(
+            "Selection edit copy fallback async start reason=\(reason) previousChangeCount=\(snapshot.changeCount) previousItems=\(snapshot.itemCount)"
+        )
+
+        postCommandC()
+        let deadline = ProcessInfo.processInfo.systemUptime + copyFallbackMaxDelay
+        while pasteboard.changeCount == snapshot.changeCount,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            if Task.isCancelled {
+                break
+            }
+            let remainingSeconds = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            let sleepNanoseconds = min(
+                copyFallbackPollIntervalNanoseconds,
+                UInt64(remainingSeconds * 1_000_000_000)
+            )
+            if sleepNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: sleepNanoseconds)
+            }
+        }
+
+        if Task.isCancelled {
+            let copiedChangeCount = pasteboard.changeCount
+            if copiedChangeCount != snapshot.changeCount {
+                let copiedText = pasteboard.string(forType: .string)
+                _ = snapshot.restore(
+                    to: pasteboard,
+                    ifChangeCountIs: copiedChangeCount,
+                    andStringIs: copiedText
+                )
+            }
+            return .none
+        }
+
+        return finishCopyFallback(
+            pasteboard: pasteboard,
+            snapshot: snapshot,
+            maxCharacters: maxCharacters
+        )
+    }
+
+    private static func finishCopyFallback(
+        pasteboard: NSPasteboard,
+        snapshot: ClipboardPasteboardSnapshot,
+        maxCharacters: Int
+    ) -> SelectedTextReadResult {
         let copiedChangeCount = pasteboard.changeCount
         guard copiedChangeCount != snapshot.changeCount else {
             AppLog.info("Selection edit copy fallback result=none reason=clipboard_unchanged")
@@ -164,35 +380,6 @@ enum SelectedTextReader {
         keyUp?.post(tap: .cghidEventTap)
     }
 
-    private static func focusedUIElement(in appElement: AXUIElement) -> FocusedElementResult {
-        var focusedValue: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(
-            appElement,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedValue
-        )
-        guard result == .success,
-              let focusedValue else {
-            return FocusedElementResult(
-                element: nil,
-                axError: result,
-                valueTypeDescription: focusedValue.map(typeDescription) ?? "nil"
-            )
-        }
-        guard CFGetTypeID(focusedValue) == AXUIElementGetTypeID() else {
-            return FocusedElementResult(
-                element: nil,
-                axError: result,
-                valueTypeDescription: typeDescription(focusedValue)
-            )
-        }
-        return FocusedElementResult(
-            element: (focusedValue as! AXUIElement),
-            axError: result,
-            valueTypeDescription: "AXUIElement"
-        )
-    }
-
     private static func selectedText(in element: AXUIElement) -> SelectedTextResult {
         var selectedValue: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(
@@ -213,24 +400,10 @@ enum SelectedTextReader {
             kAXSelectedTextRangeAttribute as CFString,
             &rangeValue
         )
-        guard result == .success,
-              let rangeValue,
-              CFGetTypeID(rangeValue) == AXValueGetTypeID() else {
+        guard result == .success, let rangeValue else {
             return nil
         }
-
-        let axValue = rangeValue as! AXValue
-        guard AXValueGetType(axValue) == .cfRange else { return nil }
-        var range = CFRange()
-        guard AXValueGetValue(axValue, .cfRange, &range) else { return nil }
-        return range.length
-    }
-
-    private static func attributeString(_ attribute: String, in element: AXUIElement) -> String? {
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
-        guard result == .success else { return nil }
-        return value as? String
+        return TextInputFocusCheck.decodeAXTextRange(from: rangeValue)?.length
     }
 
     private static func axErrorDescription(_ error: AXError) -> String {
@@ -270,26 +443,6 @@ enum SelectedTextReader {
         @unknown default:
             "unknown_\(error.rawValue)"
         }
-    }
-
-    private static func typeDescription(_ value: CFTypeRef) -> String {
-        let typeID = CFGetTypeID(value)
-        if typeID == CFStringGetTypeID() {
-            return "String"
-        }
-        if typeID == AXUIElementGetTypeID() {
-            return "AXUIElement"
-        }
-        if typeID == CFArrayGetTypeID() {
-            return "Array"
-        }
-        if typeID == CFBooleanGetTypeID() {
-            return "Bool"
-        }
-        if typeID == CFNumberGetTypeID() {
-            return "Number"
-        }
-        return "CFType(\(typeID))"
     }
 
     private static func logValue(_ value: String) -> String {

@@ -127,7 +127,7 @@ struct BageshuoTicketInfo: Sendable {
     let encoding: String
 }
 
-final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+final class BageshuoASRClient: SharedWebSocketTaskDelegate, @unchecked Sendable {
     private enum State: String {
         case idle
         case connecting
@@ -145,15 +145,17 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
     private static let channels = 1
     private static let encoding = "PCM_S16LE"
 
+    private let webSocketSession: SharedWebSocketSession
+    private let httpSession: URLSession
     private let lock = NSLock()
     private var state: State = .idle
     private var connectionTask: Task<Void, Never>?
-    private var socketSession: URLSession?
     private var socket: URLSessionWebSocketTask?
     private var utteranceID = UUID().uuidString
     private var startRequestID = UUID().uuidString
     private var pendingAudio: [Data] = []
     private var queuedAudio: [Data] = []
+    private var queuedAudioHead = 0
     private var isSendingAudio = false
     private var readyForAudio = false
     private var finishRequested = false
@@ -170,14 +172,23 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
     var onError: ((Error?) -> Void)?
     var onAuthError: ((Error) -> Void)?
 
+    init(
+        webSocketSession: SharedWebSocketSession = .shared,
+        httpSession: URLSession = .shared
+    ) {
+        self.webSocketSession = webSocketSession
+        self.httpSession = httpSession
+    }
+
     func connect(params: BageshuoASRParams) {
         disconnect()
         lock.lock()
         state = .connecting
         utteranceID = UUID().uuidString.lowercased()
         startRequestID = UUID().uuidString.lowercased()
-        pendingAudio.removeAll()
-        queuedAudio.removeAll()
+        pendingAudio.removeAll(keepingCapacity: true)
+        queuedAudio.removeAll(keepingCapacity: true)
+        queuedAudioHead = 0
         isSendingAudio = false
         readyForAudio = false
         finishRequested = false
@@ -193,15 +204,7 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
         connectionTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let refreshedParams: BageshuoASRParams?
-                if BageshuoASRParamsStore.credentialSource == .installedApp {
-                    refreshedParams = await BageshuoASRParamsStore.rehydrateInstalledApp()
-                } else {
-                    refreshedParams = nil
-                }
-                let effectiveParams = refreshedParams ?? params
-                AppLog.info("Bage Shuo ASR session-rehydrate used=\(refreshedParams != nil)")
-                let ticketInfo = try await self.requestTicket(params: effectiveParams)
+                let ticketInfo = try await self.requestTicketWithLazyRehydrate(params: params)
                 try Task.checkCancellation()
                 self.openSocket(ticketInfo: ticketInfo)
             } catch is CancellationError {
@@ -209,6 +212,33 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
             } catch {
                 self.report(error: error)
             }
+        }
+    }
+
+    /// Skips the installed-app rehydrate RTT when cookies are already valid,
+    /// falling back to rehydrate only when cookies are missing/expired or the
+    /// ticket endpoint returns an authentication/401 failure.
+    private func requestTicketWithLazyRehydrate(params: BageshuoASRParams) async throws -> BageshuoTicketInfo {
+        let isInstalledAppSource = BageshuoASRParamsStore.credentialSource == .installedApp
+        if !params.hasRequiredAuthCookies && isInstalledAppSource {
+            if let refreshed = await BageshuoASRParamsStore.rehydrateInstalledApp() {
+                BageshuoASRParamsStore.updateRehydratedInstalledParams(refreshed)
+                AppLog.info("Bage Shuo ASR session-rehydrate used=true reason=missing_or_expired")
+                return try await requestTicket(params: refreshed)
+            }
+        }
+
+        do {
+            return try await requestTicket(params: params)
+        } catch let error as NSError where isInstalledAppSource && Self.isAuthLikeError(code: error.code, message: error.localizedDescription) {
+            try Task.checkCancellation()
+            AppLog.info("Bage Shuo ASR ticket auth rejected; attempting lazy session-rehydrate")
+            guard let refreshed = await BageshuoASRParamsStore.rehydrateInstalledApp() else {
+                throw error
+            }
+            BageshuoASRParamsStore.updateRehydratedInstalledParams(refreshed)
+            AppLog.info("Bage Shuo ASR session-rehydrate used=true reason=auth_retry")
+            return try await requestTicket(params: refreshed)
         }
     }
 
@@ -261,20 +291,21 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
         connectionTask = nil
         lock.lock()
         let socket = self.socket
-        let session = socketSession
         let shouldClose = state != .disconnected || socket != nil
         state = .disconnected
         self.socket = nil
-        socketSession = nil
         pendingAudio.removeAll()
         queuedAudio.removeAll()
+        queuedAudioHead = 0
         isSendingAudio = false
         readyForAudio = false
         finishRequested = false
         lock.unlock()
         guard shouldClose else { return }
-        socket?.cancel(with: .normalClosure, reason: nil)
-        session?.invalidateAndCancel()
+        if let socket {
+            webSocketSession.unregister(task: socket)
+            socket.cancel(with: .normalClosure, reason: nil)
+        }
         AppLog.info("Bage Shuo ASR disconnected")
     }
 
@@ -312,7 +343,7 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
             "capabilities": ["generationStreaming": true]
         ])
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await httpSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw Self.makeError(code: 2, message: "Bage Shuo ticket response was invalid")
         }
@@ -348,9 +379,7 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
             return
         }
         maxAudioFrameBytes = ticketInfo.maxAudioFrameBytes
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-        let socket = session.webSocketTask(with: ticketInfo.websocketURL)
-        socketSession = session
+        let socket = webSocketSession.makeWebSocketTask(with: ticketInfo.websocketURL, delegate: self)
         self.socket = socket
         lock.unlock()
 
@@ -457,39 +486,69 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
         )
     }
 
-    private func sendNextAudio() {
-        lock.lock()
-        guard !isSendingAudio, readyForAudio,
-              (state == .open || state == .finishing),
-              let socket else {
-            lock.unlock()
-            return
+    private func drainQueuedAudioLocked() -> [Data] {
+        guard queuedAudioHead < queuedAudio.count else { return [] }
+        let drained: [Data]
+        if queuedAudioHead == 0 {
+            drained = queuedAudio
+        } else {
+            drained = Array(queuedAudio[queuedAudioHead...])
         }
-        guard !queuedAudio.isEmpty else {
-            let shouldSendFinish = finishRequested && !finishFrameSent
-            if shouldSendFinish { finishFrameSent = true }
-            let sentBytes = sentAudioBytes
-            lock.unlock()
-            if shouldSendFinish {
-                sendEndFrame(socket: socket, sentBytes: sentBytes)
-            }
-            return
-        }
+        queuedAudio.removeAll(keepingCapacity: true)
+        queuedAudioHead = 0
+        return drained
+    }
 
-        let data = queuedAudio.removeFirst()
-        isSendingAudio = true
-        lock.unlock()
-        socket.send(.data(data)) { [weak self] error in
-            guard let self else { return }
-            if let error {
-                self.report(error: error)
+    private func sendNextAudio() {
+        // Burst-enqueue all currently queued packets (plus utterance.end when finishing)
+        // into URLSessionWebSocketTask's ordered send queue while holding `isSendingAudio`.
+        while true {
+            lock.lock()
+            guard !isSendingAudio, readyForAudio,
+                  (state == .open || state == .finishing),
+                  let socket else {
+                lock.unlock()
                 return
             }
-            self.lock.lock()
-            self.isSendingAudio = false
-            self.sentAudioBytes += data.count
-            self.lock.unlock()
-            self.sendNextAudio()
+
+            let batch = drainQueuedAudioLocked()
+            let shouldSendFinish = finishRequested && !finishFrameSent
+            if shouldSendFinish {
+                finishFrameSent = true
+            }
+            guard !batch.isEmpty || shouldSendFinish else {
+                lock.unlock()
+                return
+            }
+
+            for chunk in batch {
+                sentAudioBytes += chunk.count
+            }
+            let totalSentBytes = sentAudioBytes
+            isSendingAudio = true
+            lock.unlock()
+
+            for data in batch {
+                socket.send(.data(data)) { [weak self] error in
+                    guard let self, let error else { return }
+                    self.report(error: error)
+                }
+            }
+
+            if shouldSendFinish {
+                sendEndFrame(socket: socket, sentBytes: totalSentBytes)
+            }
+
+            lock.lock()
+            isSendingAudio = false
+            let hasMore = readyForAudio
+                && (state == .open || state == .finishing)
+                && self.socket === socket
+                && (queuedAudioHead < queuedAudio.count || (finishRequested && !finishFrameSent))
+            lock.unlock()
+            if !hasMore {
+                return
+            }
         }
     }
 
@@ -527,7 +586,7 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
     private func movePendingAudioToQueueLocked() {
         guard !pendingAudio.isEmpty else { return }
         queuedAudio.append(contentsOf: pendingAudio)
-        pendingAudio.removeAll()
+        pendingAudio.removeAll(keepingCapacity: true)
     }
 
     private func report(error: Error) {
@@ -551,19 +610,23 @@ final class BageshuoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked
         disconnect()
     }
 
-    func urlSession(
+    func sharedWebSocket(
         _ session: URLSession,
         webSocketTask: URLSessionWebSocketTask,
         didOpenWithProtocol protocol: String?
     ) {
+        let isCurrent = lock.withLock { self.socket === webSocketTask }
+        guard isCurrent else { return }
         AppLog.info("Bage Shuo WebSocket transport opened")
     }
 
-    func urlSession(
+    func sharedWebSocket(
         _ session: URLSession,
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        let isCurrent = lock.withLock { self.socket === task }
+        guard isCurrent else { return }
         if let error { report(error: error) }
     }
 

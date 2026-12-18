@@ -59,6 +59,56 @@ final class AudioInputConditionerTests: XCTestCase {
         XCTAssertEqual(highLevel, 1)
     }
 
+    func testAdaptiveVoiceEnvelopeKeepsQuietWhisperVisible() {
+        var envelope = AdaptiveVoiceEnvelope(initialFloorDB: -68)
+        // Settle room floor around -68 dB, then speak softly around -45 dB.
+        for _ in 0..<25 {
+            _ = envelope.step(decibels: -68, dt: 1 / 30.0)
+        }
+        var peakWhisper: Float = 0
+        for _ in 0..<20 {
+            peakWhisper = max(peakWhisper, envelope.step(decibels: -45, dt: 1 / 30.0))
+        }
+        XCTAssertGreaterThan(peakWhisper, 0.55)
+    }
+
+    func testAdaptiveVoiceEnvelopeQuietsSteadyCafeNoiseOnPause() {
+        var envelope = AdaptiveVoiceEnvelope(initialFloorDB: -60)
+        // Steady -34 dB cafe murmur adapts upward over ~2 seconds and settles to silence.
+        var lastLevel: Float = 1
+        for _ in 0..<90 {
+            lastLevel = envelope.step(decibels: -34, dt: 1 / 30.0)
+        }
+        XCTAssertLessThan(lastLevel, 0.05)
+
+        // Speaking above the cafe floor still jumps cleanly.
+        let speechLevel = envelope.step(decibels: -18, dt: 1 / 30.0)
+        XCTAssertGreaterThan(speechLevel, 0.60)
+
+        // Pausing back to the cafe murmur drops right back to zero.
+        let pauseLevel = envelope.step(decibels: -34, dt: 1 / 30.0)
+        XCTAssertEqual(pauseLevel, 0, accuracy: 0.001)
+    }
+
+    func testAdaptiveVoiceEnvelopeHonorsNoiseFloorSliderSensitivity() {
+        var sensitive = AdaptiveVoiceEnvelope(initialFloorDB: -55)
+        var strict = AdaptiveVoiceEnvelope(initialFloorDB: -55)
+
+        let sensitiveLevel = sensitive.step(decibels: -49, dt: 1 / 30.0, noiseFloorSetting: 0.05)
+        let strictLevel = strict.step(decibels: -49, dt: 1 / 30.0, noiseFloorSetting: 0.45)
+
+        XCTAssertGreaterThan(sensitiveLevel, 0.15)
+        XCTAssertEqual(strictLevel, 0, accuracy: 0.0001)
+    }
+
+    func testApproximateDecibelsRoundTripsWithLevelMapping() {
+        let rms: Float = 0.025
+        let db = AudioLevelVisualizer.decibels(fromRMS: rms)
+        let level = AudioLevelVisualizer.level(fromRMS: rms)
+        let recovered = AudioLevelVisualizer.approximateDecibels(fromLevel: level)
+        XCTAssertEqual(recovered, db, accuracy: 0.1)
+    }
+
     private func averageMagnitude<S: Sequence>(_ samples: S) -> Float where S.Element == Float {
         let values = Array(samples)
         guard !values.isEmpty else { return 0 }

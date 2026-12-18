@@ -274,7 +274,7 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
     }
 
     static func nativeSpeechHeaders(userID: String?) -> [String: String] {
-        let effectiveUserID = ChatterflyNativeIdentityStore.currentUserID() ?? userID
+        let effectiveUserID = ChatterflyNativeIdentityCache.currentUserID() ?? userID
         let qimei36 = deviceID
         return [
             "S-COOKIE": ChatterflySCookie.make(
@@ -292,11 +292,50 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
     }
 
     static func nativeDeviceUUID() -> String? {
-        nativeDeviceID
+        resolvedNativeIDs().deviceID
     }
 
     static func nativeASRDeviceID() -> String? {
-        nativeQimei36 ?? nativeDeviceID
+        let ids = resolvedNativeIDs()
+        return ids.qimei36 ?? ids.deviceID
+    }
+
+    static func invalidateDeviceIDCache() {
+        deviceIDCache.lock.lock()
+        deviceIDCache.uuidStamp = nil
+        deviceIDCache.cachedIDs = nil
+        deviceIDCache.lock.unlock()
+    }
+
+    private final class NativeDeviceIDCache: @unchecked Sendable {
+        let lock = NSLock()
+        var uuidStamp: FileContentStamp?
+        var cachedIDs: (deviceID: String?, qimei36: String?)?
+    }
+
+    private static let deviceIDCache = NativeDeviceIDCache()
+
+    private static func resolvedNativeIDs() -> (deviceID: String?, qimei36: String?) {
+        let uuidPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Chatterfly/InputMethod/ChatterflyPY/.uuid.dat")
+        let stamp = FileContentStamp.forURL(uuidPath)
+
+        deviceIDCache.lock.lock()
+        if deviceIDCache.uuidStamp == stamp, let cached = deviceIDCache.cachedIDs {
+            deviceIDCache.lock.unlock()
+            return cached
+        }
+        deviceIDCache.lock.unlock()
+
+        let deviceID = loadNativeDeviceID(at: uuidPath)
+        let qimei36 = deviceID.flatMap { loadNativeQimei36(uuid: $0) }
+        let resolved = (deviceID: deviceID, qimei36: qimei36)
+
+        deviceIDCache.lock.lock()
+        deviceIDCache.uuidStamp = stamp
+        deviceIDCache.cachedIDs = resolved
+        deviceIDCache.lock.unlock()
+        return resolved
     }
 
     static func parseUserInfoResponse(_ response: Data) throws -> (userID: String, payload: [String: Any]) {
@@ -312,7 +351,7 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
     }
 
     private static var sCookie: String {
-        let userID = ChatterflyNativeIdentityStore.currentUserID()
+        let userID = ChatterflyNativeIdentityCache.currentUserID()
             ?? ChatterflyAuthTokenStore.load()?.userID
         return ChatterflySCookie.make(
             inputMethodVersion: inputMethodVersion,
@@ -322,11 +361,12 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
     }
 
     private static var deviceID: String {
-        if let q36 = nativeQimei36, !q36.isEmpty {
+        let ids = resolvedNativeIDs()
+        if let q36 = ids.qimei36, !q36.isEmpty {
             AppLog.info("Chatterfly EncryptWall using native Qimei36 for S-COOKIE qi length=\(q36.count)")
             return q36
         }
-        if let nativeID = nativeDeviceID, !nativeID.isEmpty {
+        if let nativeID = ids.deviceID, !nativeID.isEmpty {
             AppLog.info("Chatterfly EncryptWall using native UUID fallback for S-COOKIE qi length=\(nativeID.count)")
             return nativeID
         }
@@ -341,7 +381,7 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
         return generated
     }
 
-    private static var nativeQimei36: String? {
+    private static func loadNativeQimei36(uuid: String) -> String? {
         let inputMethodRoot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Chatterfly/InputMethod", isDirectory: true)
         let basePreferences = inputMethodRoot
@@ -358,9 +398,8 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
             preferenceURLs += userDirectories.map { $0.appendingPathComponent("UserPreferences.plist") }
         }
 
-        guard let uuid = nativeDeviceID else { return nil }
         let key = sha256(Data((uuid + qimeiCacheSalt).utf8))
-        let iv = sha256(key).prefix(kCCBlockSizeAES128)
+        let iv = Data(sha256(key).prefix(kCCBlockSizeAES128))
 
         for preferenceURL in preferenceURLs {
             guard let preferences = NSDictionary(contentsOf: preferenceURL) as? [String: Any],
@@ -370,7 +409,7 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
                   let decrypted = try? ChatterflyCrypto.aes(
                       encrypted,
                       key: key,
-                      iv: Data(iv),
+                      iv: iv,
                       operation: CCOperation(kCCDecrypt)
                   ),
                   let q36 = String(data: decrypted, encoding: .utf8),
@@ -390,9 +429,7 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
         return Data(digest)
     }
 
-    private static var nativeDeviceID: String? {
-        let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Chatterfly/InputMethod/ChatterflyPY/.uuid.dat")
+    private static func loadNativeDeviceID(at path: URL) -> String? {
         guard let data = try? Data(contentsOf: path),
               let propertyList = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
               let dictionary = propertyList as? [String: Any],

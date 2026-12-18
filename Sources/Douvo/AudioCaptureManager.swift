@@ -2,20 +2,22 @@
 import AudioToolbox
 import Foundation
 
-private final class SingleBufferAudioInputProvider: @unchecked Sendable {
-    private let lock = NSLock()
-    private let buffer: AVAudioPCMBuffer
+private final class ReusableAudioInputProvider: @unchecked Sendable {
+    private var buffer: AVAudioPCMBuffer?
     private var didProvideInput = false
 
-    init(buffer: AVAudioPCMBuffer) {
+    func prepare(_ buffer: AVAudioPCMBuffer) {
         self.buffer = buffer
+        didProvideInput = false
+    }
+
+    func clear() {
+        buffer = nil
+        didProvideInput = false
     }
 
     func nextBuffer(_ outStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard !didProvideInput else {
+        guard !didProvideInput, let buffer else {
             outStatus.pointee = .noDataNow
             return nil
         }
@@ -37,24 +39,32 @@ struct AudioInputConditioner {
         previousOutput = 0
     }
 
-    mutating func process(_ samples: [Float]) -> [Float] {
-        samples.withUnsafeBufferPointer { buffer in
-            process(buffer)
+    mutating func processInPlace(_ samples: inout [Float]) {
+        samples.withUnsafeMutableBufferPointer { buffer in
+            processInPlace(buffer)
         }
     }
 
-    mutating func process(_ samples: UnsafeBufferPointer<Float>) -> [Float] {
-        var output: [Float] = []
-        output.reserveCapacity(samples.count)
-
-        for rawSample in samples {
+    mutating func processInPlace(_ samples: UnsafeMutableBufferPointer<Float>) {
+        for index in samples.indices {
+            let rawSample = samples[index]
             let sample = rawSample.isFinite ? rawSample : 0
             let filtered = sample - previousInput + Self.highPassCoefficient * previousOutput
             previousInput = sample
             previousOutput = filtered
-            output.append(max(-1, min(1, filtered)))
+            samples[index] = max(-1, min(1, filtered))
         }
+    }
 
+    mutating func process(_ samples: [Float]) -> [Float] {
+        var copy = samples
+        processInPlace(&copy)
+        return copy
+    }
+
+    mutating func process(_ samples: UnsafeBufferPointer<Float>) -> [Float] {
+        var output = Array(samples)
+        processInPlace(&output)
         return output
     }
 }
@@ -63,6 +73,19 @@ struct AudioLevelVisualizer {
     private static let minimumDecibels: Float = -60
     private static let maximumDecibels: Float = -18
     private static let minimumRMS: Float = 0.000_001
+    static let silenceDecibels: Float = -96
+
+    static func decibels(fromRMS rms: Float) -> Float {
+        guard rms.isFinite, rms > 0 else { return silenceDecibels }
+        return max(silenceDecibels, 20 * log10f(max(rms, minimumRMS)))
+    }
+
+    static func approximateDecibels(fromLevel level: Float) -> Float {
+        let clamped = max(0, min(1, level))
+        guard clamped > 0.0001 else { return silenceDecibels }
+        let normalized = pow(clamped, 1 / 0.68)
+        return minimumDecibels + normalized * (maximumDecibels - minimumDecibels)
+    }
 
     static func level(fromRMS rms: Float) -> Float {
         guard rms.isFinite, rms > 0 else { return 0 }
@@ -80,6 +103,307 @@ struct AudioLevelVisualizer {
 
         let normalized = (clampedLevel - clampedNoiseFloor) / (1 - clampedNoiseFloor)
         return max(0, min(1, normalized))
+    }
+}
+
+struct AdaptiveVoiceEnvelope: Sendable {
+    private static let defaultInitialFloorDB: Float = -62
+    private static let defaultInitialPeakSpanDB: Float = 22
+    private static let minimumFloorDB: Float = -76
+    private static let maximumFloorDB: Float = -24
+    private static let minimumDynamicSpanDB: Float = 10
+    private static let minimumPeakHeadroomDB: Float = 14
+    private static let maximumPeakDB: Float = -6
+    private static let digitalSilenceCutoffDB: Float = -74
+    private static let defaultNoiseFloorSetting: Float = 0.2
+    private static let steadyWindowCapacity = 16
+    private static let steadySpreadThresholdDB: Float = 6.0
+
+    private(set) var roomFloorDB: Float
+    private(set) var speechPeakDB: Float
+    private var recentDBWindow: [Float] = []
+    private var recentDBWriteIndex = 0
+
+    init(initialFloorDB: Float = AdaptiveVoiceEnvelope.defaultInitialFloorDB) {
+        let clampedFloor = max(Self.minimumFloorDB, min(Self.maximumFloorDB, initialFloorDB))
+        self.roomFloorDB = clampedFloor
+        self.speechPeakDB = min(Self.maximumPeakDB, clampedFloor + Self.defaultInitialPeakSpanDB)
+    }
+
+    mutating func reset(initialFloorDB: Float = AdaptiveVoiceEnvelope.defaultInitialFloorDB) {
+        let clampedFloor = max(Self.minimumFloorDB, min(Self.maximumFloorDB, initialFloorDB))
+        roomFloorDB = clampedFloor
+        speechPeakDB = min(Self.maximumPeakDB, clampedFloor + Self.defaultInitialPeakSpanDB)
+        recentDBWindow.removeAll(keepingCapacity: true)
+        recentDBWriteIndex = 0
+    }
+
+    mutating func step(
+        decibels rawDecibels: Float,
+        dt rawDT: Float,
+        noiseFloorSetting: Float = AdaptiveVoiceEnvelope.defaultNoiseFloorSetting
+    ) -> Float {
+        let dt = max(0.004, min(0.25, rawDT.isFinite ? rawDT : (1 / 31.25)))
+        let db = rawDecibels.isFinite ? rawDecibels : AudioLevelVisualizer.silenceDecibels
+
+        guard db > Self.digitalSilenceCutoffDB else {
+            roomFloorDB += (Self.minimumFloorDB - roomFloorDB) * (1 - exp(-dt / 0.35))
+            recentDBWindow.removeAll(keepingCapacity: true)
+            recentDBWriteIndex = 0
+            return 0
+        }
+
+        if recentDBWindow.count < Self.steadyWindowCapacity {
+            recentDBWindow.append(db)
+        } else {
+            recentDBWindow[recentDBWriteIndex] = db
+            recentDBWriteIndex = (recentDBWriteIndex + 1) % Self.steadyWindowCapacity
+        }
+
+        let isSteadyAmbient: Bool
+        let windowMinDB: Float
+        if recentDBWindow.count == Self.steadyWindowCapacity,
+           let minVal = recentDBWindow.min(),
+           let maxVal = recentDBWindow.max()
+        {
+            windowMinDB = minVal
+            isSteadyAmbient = (maxVal - minVal) < Self.steadySpreadThresholdDB
+        } else {
+            windowMinDB = db
+            isSteadyAmbient = false
+        }
+
+        // Adapt quickly downward in quieter rooms, lock onto sustained steady ambient noise
+        // (low dB variance over ~0.5s), and move very slowly during dynamic speech.
+        if db < roomFloorDB {
+            roomFloorDB += (db - roomFloorDB) * (1 - exp(-dt / 0.18))
+        } else if db < roomFloorDB + 7.5 {
+            roomFloorDB += (db - roomFloorDB) * (1 - exp(-dt / 0.55))
+        } else if isSteadyAmbient, windowMinDB > roomFloorDB {
+            roomFloorDB += (windowMinDB - roomFloorDB) * (1 - exp(-dt / 0.30))
+        } else {
+            roomFloorDB += (db - roomFloorDB) * (1 - exp(-dt / 12.0))
+        }
+        roomFloorDB = max(Self.minimumFloorDB, min(Self.maximumFloorDB, roomFloorDB))
+
+        // Track active speaker peak so whispers and normal voices both occupy a crisp visible range.
+        let targetPeak = max(db, roomFloorDB + Self.minimumPeakHeadroomDB)
+        if targetPeak > speechPeakDB {
+            speechPeakDB += (targetPeak - speechPeakDB) * (1 - exp(-dt / 0.10))
+        } else {
+            speechPeakDB += (targetPeak - speechPeakDB) * (1 - exp(-dt / 1.8))
+        }
+        speechPeakDB = max(roomFloorDB + Self.minimumPeakHeadroomDB, min(Self.maximumPeakDB, speechPeakDB))
+
+        // Honor the user's "Ignore Noise" setting as a margin offset above the learned room floor.
+        let clampedSetting = max(0.05, min(0.45, noiseFloorSetting.isFinite ? noiseFloorSetting : Self.defaultNoiseFloorSetting))
+        let gateMarginDB = max(2.0, min(10.5, 4.5 + (clampedSetting - Self.defaultNoiseFloorSetting) * 18.0))
+        let gateFloor = roomFloorDB + gateMarginDB
+        let span = max(Self.minimumDynamicSpanDB, speechPeakDB - gateFloor)
+        let rawNorm = max(0, min(1, (db - gateFloor) / span))
+        guard rawNorm > 0 else { return 0 }
+
+        // Keep high peak-to-valley contrast so syllables stay crisp rather than flat-topping.
+        return pow(rawNorm, 0.92)
+    }
+}
+
+struct AudioBandLevels: Equatable, Sendable {
+    var low: Float
+    var mid: Float
+    var high: Float
+
+    static let zero = AudioBandLevels(low: 0, mid: 0, high: 0)
+
+    static func synthesized(from level: Float) -> AudioBandLevels {
+        let clamped = max(0, min(1, level))
+        return AudioBandLevels(
+            low: clamped,
+            mid: min(1, clamped * 0.85),
+            high: min(1, clamped * 0.65)
+        )
+    }
+
+    func normalized(noiseFloor: Float) -> AudioBandLevels {
+        AudioBandLevels(
+            low: AudioLevelVisualizer.normalizedVoiceLevel(from: low, noiseFloor: noiseFloor),
+            mid: AudioLevelVisualizer.normalizedVoiceLevel(from: mid, noiseFloor: noiseFloor),
+            high: AudioLevelVisualizer.normalizedVoiceLevel(from: high, noiseFloor: noiseFloor)
+        )
+    }
+}
+
+struct AudioBandAnalyzer {
+    // 16 kHz 1-pole crossover coefficients: ~350 Hz (low/mid) and ~2200 Hz (mid/high).
+    private static let lowPassAlpha: Float = 0.121
+    private static let midPassAlpha: Float = 0.463
+
+    private var lowState: Float = 0
+    private var midState: Float = 0
+
+    mutating func reset() {
+        lowState = 0
+        midState = 0
+    }
+
+    mutating func analyze(_ samples: [Float]) -> AudioBandLevels {
+        samples.withUnsafeBufferPointer { buffer in
+            analyzeWithRMS(buffer).bands
+        }
+    }
+
+    mutating func analyzeWithRMS(_ samples: UnsafeBufferPointer<Float>) -> (rms: Float, bands: AudioBandLevels) {
+        guard !samples.isEmpty else { return (0, .zero) }
+
+        var fullSumSq: Float = 0
+        var lowSumSq: Float = 0
+        var midSumSq: Float = 0
+        var highSumSq: Float = 0
+
+        for sample in samples {
+            let x = sample.isFinite ? sample : 0
+            fullSumSq += x * x
+            lowState += Self.lowPassAlpha * (x - lowState)
+            midState += Self.midPassAlpha * (x - midState)
+
+            let low = lowState
+            let mid = midState - lowState
+            let high = x - midState
+
+            lowSumSq += low * low
+            midSumSq += mid * mid
+            highSumSq += high * high
+        }
+
+        let invCount = 1 / Float(samples.count)
+        let rms = sqrtf(fullSumSq * invCount)
+        let lowRMS = sqrtf(lowSumSq * invCount)
+        let midRMS = sqrtf(midSumSq * invCount) * 1.25
+        let highRMS = sqrtf(highSumSq * invCount) * 1.85
+
+        return (
+            rms,
+            AudioBandLevels(
+                low: AudioLevelVisualizer.level(fromRMS: lowRMS),
+                mid: AudioLevelVisualizer.level(fromRMS: midRMS),
+                high: AudioLevelVisualizer.level(fromRMS: highRMS)
+            )
+        )
+    }
+}
+
+struct FloatSampleCursorBuffer {
+    private static let compactThreshold = 4096
+
+    private var storage: [Float] = []
+    private var readIndex = 0
+
+    var count: Int {
+        storage.count - readIndex
+    }
+
+    var isEmpty: Bool {
+        readIndex >= storage.count
+    }
+
+    mutating func append(_ samples: UnsafeBufferPointer<Float>) {
+        guard !samples.isEmpty else { return }
+        storage.append(contentsOf: samples)
+    }
+
+    mutating func append(repeating value: Float, count: Int) {
+        guard count > 0 else { return }
+        storage.append(contentsOf: repeatElement(value, count: count))
+    }
+
+    mutating func consumeFrames(ofSize frameSize: Int, _ body: (UnsafeBufferPointer<Float>) -> Void) {
+        guard frameSize > 0, count >= frameSize else { return }
+        storage.withUnsafeBufferPointer { buffer in
+            while storage.count - readIndex >= frameSize {
+                let start = readIndex
+                let end = start + frameSize
+                readIndex = end
+                body(UnsafeBufferPointer(rebasing: buffer[start..<end]))
+            }
+        }
+        compactIfNeeded()
+    }
+
+    mutating func reset() {
+        storage.removeAll(keepingCapacity: true)
+        readIndex = 0
+    }
+
+    private mutating func compactIfNeeded() {
+        if readIndex >= storage.count {
+            storage.removeAll(keepingCapacity: true)
+            readIndex = 0
+        } else if readIndex >= Self.compactThreshold, readIndex * 2 >= storage.count {
+            storage.removeSubrange(0..<readIndex)
+            readIndex = 0
+        }
+    }
+}
+
+struct ByteCursorBuffer {
+    private static let compactThreshold = 16_384
+
+    private var storage = Data()
+    private var readIndex = 0
+
+    var count: Int {
+        storage.count - readIndex
+    }
+
+    var isEmpty: Bool {
+        readIndex >= storage.count
+    }
+
+    mutating func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        storage.append(data)
+    }
+
+    mutating func appendZeroBytes(_ count: Int) {
+        guard count > 0 else { return }
+        storage.append(Data(count: count))
+    }
+
+    mutating func popPacket(byteCount: Int) -> Data? {
+        guard byteCount > 0, count >= byteCount else { return nil }
+        let start = readIndex
+        let end = start + byteCount
+        let packet = storage.subdata(in: start..<end)
+        readIndex = end
+        compactIfNeeded()
+        return packet
+    }
+
+    mutating func popRemainder(paddedTo byteCount: Int) -> Data? {
+        guard !isEmpty else { return nil }
+        let remaining = count
+        if remaining < byteCount {
+            storage.append(Data(count: byteCount - remaining))
+        }
+        let packet = storage.subdata(in: readIndex..<(readIndex + byteCount))
+        readIndex += byteCount
+        compactIfNeeded()
+        return packet
+    }
+
+    mutating func reset() {
+        storage.removeAll(keepingCapacity: true)
+        readIndex = 0
+    }
+
+    private mutating func compactIfNeeded() {
+        if readIndex >= storage.count {
+            storage.removeAll(keepingCapacity: true)
+            readIndex = 0
+        } else if readIndex >= Self.compactThreshold, readIndex * 2 >= storage.count {
+            storage.removeSubrange(0..<readIndex)
+            readIndex = 0
+        }
     }
 }
 
@@ -104,7 +428,13 @@ final class AudioCaptureManager: @unchecked Sendable {
     }
 
     private var audioEngine: AVAudioEngine?
+    private var appliedInputDeviceID: AudioDeviceID?
+    private var appliedDeviceGeneration: UInt64 = 0
     private var converter: AVAudioConverter?
+    private var converterInputFormat: AVAudioFormat?
+    private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+    private var conversionOutputBuffer: AVAudioPCMBuffer?
+    private let conversionInputProvider = ReusableAudioInputProvider()
     private var captureMode: CaptureMode = .webPCM
     private var opusEncoder: OpusPacketEncoder?
     private let stateLock = NSLock()
@@ -132,21 +462,23 @@ final class AudioCaptureManager: @unchecked Sendable {
     private static let bageshuoPacketSampleCount = 3200
     private static let bageshuoPacketByteCount = bageshuoPacketSampleCount * 2
     private static let levelBufferSampleCount: AVAudioFrameCount = 512
-    private static let tailSilencePacketCount = 2
+    private static let tailSilencePacketCount = 1
     private static let opusFrameSampleCount = 320
-    static let androidOpusTailSilenceFrameCount = 10
+    static let androidOpusTailSilenceFrameCount = 5
     private static let maxSummarySamples = 12
-    private var pcmAccumulator = Data()
-    private var bageshuoPCMAccumulator = Data()
-    private var opusSampleAccumulator: [Float] = []
+    private var pcmAccumulator = ByteCursorBuffer()
+    private var bageshuoPCMAccumulator = ByteCursorBuffer()
+    private var opusSampleAccumulator = FloatSampleCursorBuffer()
     private var debugAudioRecorder: RecentAudioRecorder?
     private var inputConditioner = AudioInputConditioner()
+    private var bandAnalyzer = AudioBandAnalyzer()
 
     var onAudioData: ((Data) -> Void)?
     var onWebPCMData: ((Data) -> Void)?
     var onBageshuoPCMData: ((Data) -> Void)?
     var onAndroidOpusData: ((Data) -> Void)?
     var onLevel: ((Float) -> Void)?
+    var onAudioMeter: ((Float, AudioBandLevels, Float) -> Void)?
 
     func startCapture(mode: CaptureMode = .webPCM) throws {
         let captureID = UUID()
@@ -170,15 +502,16 @@ final class AudioCaptureManager: @unchecked Sendable {
         var inputNode = engine.inputNode
         let t2 = CFAbsoluteTimeGetCurrent()
         do {
-            try applySelectedInputDevice(to: inputNode, resetDefaultDevice: reusedEngine)
+            try applySelectedInputDevice(to: inputNode, reusedEngine: reusedEngine)
         } catch where reusedEngine {
             AppLog.info("Audio discarding reused engine after input device apply failed error=\(error.localizedDescription)")
-            audioEngine = nil
+            discardEngine()
             engine = AVAudioEngine()
             audioEngine = engine
+            reusedEngine = false
             inputNode = engine.inputNode
             do {
-                try applySelectedInputDevice(to: inputNode, resetDefaultDevice: false)
+                try applySelectedInputDevice(to: inputNode, reusedEngine: false)
             } catch {
                 finishStartFailure(id: captureID, inputNode: nil)
                 throw error
@@ -188,7 +521,22 @@ final class AudioCaptureManager: @unchecked Sendable {
             throw error
         }
         let t3 = CFAbsoluteTimeGetCurrent()
-        let inputFormat = inputNode.inputFormat(forBus: 0)
+        var inputFormat = inputNode.inputFormat(forBus: 0)
+        if reusedEngine && (inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0) {
+            AppLog.info("Audio discarding reused engine after invalid input format sampleRate=\(inputFormat.sampleRate) channels=\(inputFormat.channelCount)")
+            discardEngine()
+            engine = AVAudioEngine()
+            audioEngine = engine
+            reusedEngine = false
+            inputNode = engine.inputNode
+            do {
+                try applySelectedInputDevice(to: inputNode, reusedEngine: false)
+            } catch {
+                finishStartFailure(id: captureID, inputNode: nil)
+                throw error
+            }
+            inputFormat = inputNode.inputFormat(forBus: 0)
+        }
         let t4 = CFAbsoluteTimeGetCurrent()
         AppLog.info("Audio input format sampleRate=\(inputFormat.sampleRate) channels=\(inputFormat.channelCount)")
         AppLog.info("Audio init timing engine=\(Int((t1-t0)*1000))ms inputNode=\(Int((t2-t1)*1000))ms applyDevice=\(Int((t3-t2)*1000))ms queryFormat=\(Int((t4-t3)*1000))ms")
@@ -200,26 +548,39 @@ final class AudioCaptureManager: @unchecked Sendable {
         }
 
         let t5 = CFAbsoluteTimeGetCurrent()
-        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
-        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            AppLog.error("Audio converter creation failed")
-            finishStartFailure(id: captureID, inputNode: nil)
-            throw NSError(domain: "Douvo.Audio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create audio converter"])
+        if let existingConverter = converter,
+           let existingInputFormat = converterInputFormat,
+           Self.formatsMatch(existingInputFormat, inputFormat) {
+            existingConverter.reset()
+        } else {
+            guard let newConverter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+                AppLog.error("Audio converter creation failed")
+                finishStartFailure(id: captureID, inputNode: nil)
+                throw NSError(domain: "Douvo.Audio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create audio converter"])
+            }
+            converter = newConverter
+            converterInputFormat = inputFormat
         }
         let t6 = CFAbsoluteTimeGetCurrent()
-        self.converter = converter
         captureMode = mode
-        do {
-            opusEncoder = mode.usesAndroidOpus ? try OpusPacketEncoder() : nil
-        } catch {
-            finishStartFailure(id: captureID, inputNode: nil)
-            throw error
+        if mode.usesAndroidOpus {
+            if let existingEncoder = opusEncoder {
+                existingEncoder.reset()
+            } else {
+                do {
+                    opusEncoder = try OpusPacketEncoder()
+                } catch {
+                    finishStartFailure(id: captureID, inputNode: nil)
+                    throw error
+                }
+            }
         }
         resetCaptureMetrics()
-        pcmAccumulator.removeAll(keepingCapacity: true)
-        bageshuoPCMAccumulator.removeAll(keepingCapacity: true)
-        opusSampleAccumulator.removeAll(keepingCapacity: true)
+        pcmAccumulator.reset()
+        bageshuoPCMAccumulator.reset()
+        opusSampleAccumulator.reset()
         inputConditioner.reset()
+        bandAnalyzer.reset()
         debugAudioRecorder = RecentAudioRecorder.start()
 
         inputNode.installTap(onBus: 0, bufferSize: Self.levelBufferSampleCount, format: inputFormat) { [weak self] buffer, _ in
@@ -233,11 +594,10 @@ final class AudioCaptureManager: @unchecked Sendable {
             try engine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
-            opusEncoder = nil
             _ = debugAudioRecorder?.finish()
             debugAudioRecorder = nil
             // Discard the engine on start failure so next attempt gets a fresh one.
-            audioEngine = nil
+            discardEngine()
             _ = finishStartFailure(id: captureID, inputNode: nil)
             throw error
         }
@@ -290,14 +650,27 @@ final class AudioCaptureManager: @unchecked Sendable {
         }
     }
 
+    private func discardEngine() {
+        audioEngine = nil
+        appliedInputDeviceID = nil
+        appliedDeviceGeneration = 0
+        converter = nil
+        converterInputFormat = nil
+    }
+
+    private static func formatsMatch(_ lhs: AVAudioFormat, _ rhs: AVAudioFormat) -> Bool {
+        lhs.sampleRate == rhs.sampleRate
+            && lhs.channelCount == rhs.channelCount
+            && lhs.commonFormat == rhs.commonFormat
+            && lhs.isInterleaved == rhs.isInterleaved
+    }
+
     @discardableResult
     private func finishStartFailure(id: UUID, inputNode: AVAudioInputNode?) -> Bool {
         inputNode?.removeTap(onBus: 0)
-        converter = nil
-        opusEncoder = nil
-        pcmAccumulator.removeAll(keepingCapacity: true)
-        bageshuoPCMAccumulator.removeAll(keepingCapacity: true)
-        opusSampleAccumulator.removeAll(keepingCapacity: true)
+        pcmAccumulator.reset()
+        bageshuoPCMAccumulator.reset()
+        opusSampleAccumulator.reset()
         _ = debugAudioRecorder?.finish()
         debugAudioRecorder = nil
         resetCaptureMetrics()
@@ -354,20 +727,15 @@ final class AudioCaptureManager: @unchecked Sendable {
     ) -> URL? {
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
-        // Keep the engine alive for reuse; only discard on start failure.
+        // Keep the engine, converter, and Opus encoder alive for reuse across recordings.
         if drainAndFlush {
             drainConverterTail()
-        }
-        converter = nil
-
-        if drainAndFlush {
             flushTailAudio()
         } else {
-            pcmAccumulator.removeAll(keepingCapacity: true)
-            bageshuoPCMAccumulator.removeAll(keepingCapacity: true)
-            opusSampleAccumulator.removeAll(keepingCapacity: true)
+            pcmAccumulator.reset()
+            bageshuoPCMAccumulator.reset()
+            opusSampleAccumulator.reset()
         }
-        opusEncoder = nil
         // Signal ASR clients to finish immediately before writing debug audio to disk.
         beforeFinalizingRecording?()
         let recordingURL = debugAudioRecorder?.finish()
@@ -395,33 +763,57 @@ final class AudioCaptureManager: @unchecked Sendable {
         return body()
     }
 
-    private func applySelectedInputDevice(to inputNode: AVAudioInputNode, resetDefaultDevice: Bool) throws {
+    private func applySelectedInputDevice(to inputNode: AVAudioInputNode, reusedEngine: Bool) throws {
         guard let audioUnit = inputNode.audioUnit else {
             AppLog.error("Audio input node audioUnit unavailable; cannot set device")
             throw NSError(domain: "Douvo.Audio", code: 5, userInfo: [NSLocalizedDescriptionKey: "Audio input unit is unavailable"])
         }
-        guard let uid = AudioDeviceStore.selectedUID() else {
-            guard let defaultDevice = Self.currentDefaultInputDevice() else {
+        let generation = AudioDeviceManager.cacheGeneration
+        let desiredDeviceID: AudioDeviceID
+        let label: String
+        let isSystemDefault: Bool
+
+        if let uid = AudioDeviceStore.selectedUID() {
+            if let deviceID = AudioDeviceManager.deviceID(forUID: uid) {
+                desiredDeviceID = deviceID
+                label = "uid=\(uid)"
+                isSystemDefault = false
+            } else {
+                guard let defaultDevice = AudioDeviceManager.defaultInputDevice() else {
+                    AppLog.info("Selected input device not available and no system default found uid=\(uid)")
+                    return
+                }
+                AppLog.info("Selected input device not available; falling back to system default uid=\(uid) device=\(defaultDevice.name)")
+                desiredDeviceID = defaultDevice.id
+                label = "fallback default"
+                isSystemDefault = true
+            }
+        } else {
+            guard let defaultDevice = AudioDeviceManager.defaultInputDevice() else {
                 AppLog.info("Audio input using system default device device=unknown")
                 return
             }
             AppLog.info("Audio input using system default device device=\(defaultDevice.name)")
-            guard resetDefaultDevice else { return }
-            try setInputDevice(defaultDevice.id, label: "system default", audioUnit: audioUnit)
+            desiredDeviceID = defaultDevice.id
+            label = "system default"
+            isSystemDefault = true
+        }
+
+        if reusedEngine,
+           appliedInputDeviceID == desiredDeviceID,
+           appliedDeviceGeneration == generation {
             return
         }
-        guard let deviceID = AudioDeviceManager.deviceID(forUID: uid) else {
-            guard let defaultDevice = Self.currentDefaultInputDevice() else {
-                AppLog.info("Selected input device not available and no system default found uid=\(uid)")
-                return
-            }
-            AppLog.info("Selected input device not available; falling back to system default uid=\(uid) device=\(defaultDevice.name)")
-            if resetDefaultDevice {
-                try setInputDevice(defaultDevice.id, label: "fallback default", audioUnit: audioUnit)
-            }
+
+        if !reusedEngine && isSystemDefault {
+            appliedInputDeviceID = desiredDeviceID
+            appliedDeviceGeneration = generation
             return
         }
-        try setInputDevice(deviceID, label: "uid=\(uid)", audioUnit: audioUnit)
+
+        try setInputDevice(desiredDeviceID, label: label, audioUnit: audioUnit)
+        appliedInputDeviceID = desiredDeviceID
+        appliedDeviceGeneration = generation
     }
 
     private func setInputDevice(_ deviceID: AudioDeviceID, label: String, audioUnit: AudioUnit) throws {
@@ -451,10 +843,23 @@ final class AudioCaptureManager: @unchecked Sendable {
 
         let ratio = 16_000.0 / converter.inputFormat.sampleRate
         let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio))
-        guard capacity > 0,
-              let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
+        guard capacity > 0 else { return }
 
-        let inputProvider = SingleBufferAudioInputProvider(buffer: buffer)
+        let output: AVAudioPCMBuffer
+        if let existing = conversionOutputBuffer, existing.frameCapacity >= capacity {
+            existing.frameLength = 0
+            output = existing
+        } else {
+            guard let allocated = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else {
+                return
+            }
+            conversionOutputBuffer = allocated
+            output = allocated
+        }
+
+        let inputProvider = conversionInputProvider
+        inputProvider.prepare(buffer)
+        defer { inputProvider.clear() }
         var error: NSError?
         let status = converter.convert(to: output, error: &error) { _, outStatus in
             inputProvider.nextBuffer(outStatus)
@@ -473,14 +878,20 @@ final class AudioCaptureManager: @unchecked Sendable {
     private func drainConverterTail() {
         guard let converter, hasAudioConsumer else { return }
 
+        let drainCapacity = AVAudioFrameCount(Self.packetSampleCount)
+        let output: AVAudioPCMBuffer
+        if let existing = conversionOutputBuffer, existing.frameCapacity >= drainCapacity {
+            output = existing
+        } else if let allocated = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: drainCapacity) {
+            conversionOutputBuffer = allocated
+            output = allocated
+        } else {
+            return
+        }
+
         var drainedFrames = 0
         for _ in 0..<8 {
-            guard let output = AVAudioPCMBuffer(
-                pcmFormat: converter.outputFormat,
-                frameCapacity: AVAudioFrameCount(Self.packetSampleCount)
-            ) else {
-                return
-            }
+            output.frameLength = 0
 
             var error: NSError?
             let status = converter.convert(to: output, error: &error) { _, outStatus in
@@ -512,15 +923,26 @@ final class AudioCaptureManager: @unchecked Sendable {
     private func processConvertedBuffer(_ output: AVAudioPCMBuffer) {
         let floats = output.floatChannelData![0]
         let count = Int(output.frameLength)
-        let conditionedSamples = inputConditioner.process(UnsafeBufferPointer(start: floats, count: count))
-        let pcm = pcm16Data(from: conditionedSamples)
+        let mutableSamples = UnsafeMutableBufferPointer(start: floats, count: count)
+        inputConditioner.processInPlace(mutableSamples)
+        let samples = UnsafeBufferPointer(mutableSamples)
 
-        if let onLevel, count > 0 {
-            var sumSquares: Float = 0
-            for sample in conditionedSamples {
-                sumSquares += sample * sample
+        if (onLevel != nil || onAudioMeter != nil), count > 0 {
+            let rms: Float
+            let bands: AudioBandLevels
+            if onAudioMeter != nil {
+                let analysis = bandAnalyzer.analyzeWithRMS(samples)
+                rms = analysis.rms
+                bands = analysis.bands
+            } else {
+                var sumSquares: Float = 0
+                for sample in samples {
+                    sumSquares += sample * sample
+                }
+                rms = sqrtf(sumSquares / Float(count))
+                bands = .zero
             }
-            let rms = sqrtf(sumSquares / Float(count))
+            let decibels = AudioLevelVisualizer.decibels(fromRMS: rms)
             let level = AudioLevelVisualizer.level(fromRMS: rms)
             levelSampleCount += 1
             levelMin = min(levelMin, level)
@@ -529,42 +951,45 @@ final class AudioCaptureManager: @unchecked Sendable {
             if Self.shouldSampleProgress(levelSampleCount) {
                 Self.appendSummarySample("\(levelSampleCount):\(Self.format(level))", to: &levelSummarySamples)
             }
-            onLevel(level)
+            onLevel?(level)
+            onAudioMeter?(level, bands, decibels)
         }
 
-        debugAudioRecorder?.append(pcm)
+        let needsPCM16 = captureMode.usesWebPCM || captureMode.usesBageshuoPCM || debugAudioRecorder != nil
+        if needsPCM16 {
+            let pcm = pcm16Data(from: samples)
+            debugAudioRecorder?.append(pcm)
 
-        if captureMode.usesWebPCM {
-            pcmAccumulator.append(pcm)
-            while pcmAccumulator.count >= Self.packetByteCount {
-                let packet = pcmAccumulator.prefix(Self.packetByteCount)
-                pcmAccumulator.removeFirst(Self.packetByteCount)
-                chunkCount += 1
-                recordWebPCMPacket(bytes: packet.count)
-                emitWebPCMPacket(Data(packet))
+            if captureMode.usesWebPCM {
+                pcmAccumulator.append(pcm)
+                while let packet = pcmAccumulator.popPacket(byteCount: Self.packetByteCount) {
+                    chunkCount += 1
+                    recordWebPCMPacket(bytes: packet.count)
+                    emitWebPCMPacket(packet)
+                }
+            }
+            if captureMode.usesBageshuoPCM {
+                bageshuoPCMAccumulator.append(pcm)
+                while let packet = bageshuoPCMAccumulator.popPacket(byteCount: Self.bageshuoPacketByteCount) {
+                    chunkCount += 1
+                    recordBageshuoPCMPacket(bytes: packet.count)
+                    emitBageshuoPCMPacket(packet)
+                }
             }
         }
-        if captureMode.usesBageshuoPCM {
-            bageshuoPCMAccumulator.append(pcm)
-            while bageshuoPCMAccumulator.count >= Self.bageshuoPacketByteCount {
-                let packet = bageshuoPCMAccumulator.prefix(Self.bageshuoPacketByteCount)
-                bageshuoPCMAccumulator.removeFirst(Self.bageshuoPacketByteCount)
-                chunkCount += 1
-                recordBageshuoPCMPacket(bytes: packet.count)
-                emitBageshuoPCMPacket(Data(packet))
-            }
-        }
+
         if captureMode.usesAndroidOpus {
-            opusSampleAccumulator.append(contentsOf: conditionedSamples)
+            opusSampleAccumulator.append(samples)
             emitAvailableOpusPackets()
         }
     }
 
-    private func pcm16Data(from samples: [Float]) -> Data {
+    private func pcm16Data(from samples: UnsafeBufferPointer<Float>) -> Data {
         var pcm = Data(count: samples.count * 2)
         pcm.withUnsafeMutableBytes { raw in
             let int16 = raw.bindMemory(to: Int16.self)
-            for (index, sample) in samples.enumerated() {
+            for index in samples.indices {
+                let sample = samples[index]
                 let scaled = sample < 0 ? sample * 32768.0 : sample * 32767.0
                 int16[index] = Int16(max(-32768, min(32767, scaled)))
             }
@@ -574,9 +999,9 @@ final class AudioCaptureManager: @unchecked Sendable {
 
     private func flushTailAudio() {
         guard hasAudioConsumer else {
-            pcmAccumulator.removeAll(keepingCapacity: true)
-            bageshuoPCMAccumulator.removeAll(keepingCapacity: true)
-            opusSampleAccumulator.removeAll(keepingCapacity: true)
+            pcmAccumulator.reset()
+            bageshuoPCMAccumulator.reset()
+            opusSampleAccumulator.reset()
             return
         }
 
@@ -592,17 +1017,9 @@ final class AudioCaptureManager: @unchecked Sendable {
     }
 
     private func flushWebTailAudio() {
-        var flushedRemainderBytes = 0
-        if !pcmAccumulator.isEmpty {
-            flushedRemainderBytes = pcmAccumulator.count
-            if pcmAccumulator.count < Self.packetByteCount {
-                pcmAccumulator.append(Data(count: Self.packetByteCount - pcmAccumulator.count))
-            }
-            while !pcmAccumulator.isEmpty {
-                let packet = pcmAccumulator.prefix(Self.packetByteCount)
-                pcmAccumulator.removeFirst(min(Self.packetByteCount, pcmAccumulator.count))
-                emitWebPCMPacket(Data(packet))
-            }
+        let flushedRemainderBytes = pcmAccumulator.count
+        while let packet = pcmAccumulator.popRemainder(paddedTo: Self.packetByteCount) {
+            emitWebPCMPacket(packet)
         }
 
         let silencePacket = Data(count: Self.packetByteCount)
@@ -613,20 +1030,10 @@ final class AudioCaptureManager: @unchecked Sendable {
     }
 
     private func flushBageshuoTailAudio() {
-        var flushedRemainderBytes = 0
-        if !bageshuoPCMAccumulator.isEmpty {
-            flushedRemainderBytes = bageshuoPCMAccumulator.count
-            if bageshuoPCMAccumulator.count < Self.bageshuoPacketByteCount {
-                bageshuoPCMAccumulator.append(
-                    Data(count: Self.bageshuoPacketByteCount - bageshuoPCMAccumulator.count)
-                )
-            }
-            while !bageshuoPCMAccumulator.isEmpty {
-                let packet = bageshuoPCMAccumulator.prefix(Self.bageshuoPacketByteCount)
-                bageshuoPCMAccumulator.removeFirst(min(Self.bageshuoPacketByteCount, bageshuoPCMAccumulator.count))
-                recordBageshuoPCMPacket(bytes: packet.count)
-                emitBageshuoPCMPacket(Data(packet))
-            }
+        let flushedRemainderBytes = bageshuoPCMAccumulator.count
+        while let packet = bageshuoPCMAccumulator.popRemainder(paddedTo: Self.bageshuoPacketByteCount) {
+            recordBageshuoPCMPacket(bytes: packet.count)
+            emitBageshuoPCMPacket(packet)
         }
 
         let silencePacket = Data(count: Self.bageshuoPacketByteCount)
@@ -639,11 +1046,17 @@ final class AudioCaptureManager: @unchecked Sendable {
 
     private func flushAndroidOpusTailAudio() {
         let remainderSampleCount = opusSampleAccumulator.count
-        if opusSampleAccumulator.count < Self.opusFrameSampleCount {
-            opusSampleAccumulator.append(contentsOf: repeatElement(0, count: Self.opusFrameSampleCount - opusSampleAccumulator.count))
+        if remainderSampleCount > 0 {
+            let mod = remainderSampleCount % Self.opusFrameSampleCount
+            if mod != 0 {
+                opusSampleAccumulator.append(repeating: 0, count: Self.opusFrameSampleCount - mod)
+            }
+        } else {
+            opusSampleAccumulator.append(repeating: 0, count: Self.opusFrameSampleCount)
         }
         opusSampleAccumulator.append(
-            contentsOf: repeatElement(0, count: Self.opusFrameSampleCount * Self.androidOpusTailSilenceFrameCount)
+            repeating: 0,
+            count: Self.opusFrameSampleCount * Self.androidOpusTailSilenceFrameCount
         )
         emitAvailableOpusPackets()
         AppLog.info("Android Opus tail flushed remainderSamples=\(remainderSampleCount) silenceFrames=\(Self.androidOpusTailSilenceFrameCount)")
@@ -651,11 +1064,9 @@ final class AudioCaptureManager: @unchecked Sendable {
 
     private func emitAvailableOpusPackets() {
         guard let opusEncoder else { return }
-        while opusSampleAccumulator.count >= Self.opusFrameSampleCount {
-            let samples = Array(opusSampleAccumulator.prefix(Self.opusFrameSampleCount))
-            opusSampleAccumulator.removeFirst(Self.opusFrameSampleCount)
+        opusSampleAccumulator.consumeFrames(ofSize: Self.opusFrameSampleCount) { frame in
             do {
-                let packet = try opusEncoder.encode(samples)
+                let packet = try opusEncoder.encode(frame)
                 chunkCount += 1
                 recordAndroidOpusPacket(bytes: packet.count)
                 emitAndroidOpusPacket(packet)
@@ -753,34 +1164,6 @@ final class AudioCaptureManager: @unchecked Sendable {
     private var hasAudioConsumer: Bool {
         onAudioData != nil || onWebPCMData != nil || onBageshuoPCMData != nil || onAndroidOpusData != nil
     }
-
-    private static func currentDefaultInputDevice() -> (id: AudioDeviceID, name: String)? {
-        var deviceID: AudioDeviceID = 0
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID) == noErr,
-              deviceID != 0 else {
-            return nil
-        }
-        var name: CFString?
-        var nameSize = UInt32(MemoryLayout<CFString?>.size)
-        var nameAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceNameCFString,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = withUnsafeMutablePointer(to: &name) { pointer -> OSStatus in
-            AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, pointer)
-        }
-        guard status == noErr, let name else {
-            return (deviceID, "device_\(deviceID)")
-        }
-        return (deviceID, name as String)
-    }
 }
 
 struct DemoASRAudioPackets: Sendable {
@@ -794,7 +1177,7 @@ enum DemoASRAudioPipeline {
     private static let webPacketSampleCount = 2048
     private static let bageshuoPacketSampleCount = 3200
     private static let androidOpusFrameSampleCount = 320
-    private static let webTailSilencePacketCount = 2
+    private static let webTailSilencePacketCount = 1
     private static let androidOpusTailSilenceFrameCount = AudioCaptureManager.androidOpusTailSilenceFrameCount
 
     static func packets(from fileURL: URL, selection: ASRProviderSelection) throws -> DemoASRAudioPackets {
@@ -843,7 +1226,9 @@ enum DemoASRAudioPipeline {
             throw NSError(domain: "Douvo.AudioDemo", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not allocate demo audio output buffer"])
         }
 
-        let provider = SingleBufferAudioInputProvider(buffer: inputBuffer)
+        let provider = ReusableAudioInputProvider()
+        provider.prepare(inputBuffer)
+        defer { provider.clear() }
         var error: NSError?
         let status = converter.convert(to: outputBuffer, error: &error) { _, outStatus in
             provider.nextBuffer(outStatus)
@@ -919,11 +1304,14 @@ enum DemoASRAudioPipeline {
 
         let encoder = try OpusPacketEncoder()
         var packets: [Data] = []
-        var index = 0
-        while index < input.count {
-            let end = min(index + androidOpusFrameSampleCount, input.count)
-            packets.append(try encoder.encode(Array(input[index..<end])))
-            index = end
+        packets.reserveCapacity(input.count / androidOpusFrameSampleCount)
+        try input.withUnsafeBufferPointer { buffer in
+            var index = 0
+            while index < buffer.count {
+                let end = min(index + androidOpusFrameSampleCount, buffer.count)
+                packets.append(try encoder.encode(UnsafeBufferPointer(rebasing: buffer[index..<end])))
+                index = end
+            }
         }
         return packets
     }
@@ -951,29 +1339,15 @@ private extension AudioCaptureManager.CaptureMode {
     }
 }
 
-private final class OpusPacketEncoder {
-    private final class SingleBufferInputProvider: @unchecked Sendable {
-        private let buffer: AVAudioPCMBuffer
-        private var didProvideInput = false
-
-        init(buffer: AVAudioPCMBuffer) {
-            self.buffer = buffer
-        }
-
-        func nextBuffer(_ outStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-            guard !didProvideInput else {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            didProvideInput = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
-    }
+final class OpusPacketEncoder {
+    static let frameSampleCount = 320
 
     private let inputFormat: AVAudioFormat
     private let outputFormat: AVAudioFormat
     private let converter: AVAudioConverter
+    private let inputBuffer: AVAudioPCMBuffer
+    private let outputBuffer: AVAudioCompressedBuffer
+    private let inputProvider = ReusableAudioInputProvider()
 
     init() throws {
         inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
@@ -982,46 +1356,73 @@ private final class OpusPacketEncoder {
             mFormatID: kAudioFormatOpus,
             mFormatFlags: 0,
             mBytesPerPacket: 0,
-            mFramesPerPacket: 320,
+            mFramesPerPacket: UInt32(Self.frameSampleCount),
             mBytesPerFrame: 0,
             mChannelsPerFrame: 1,
             mBitsPerChannel: 0,
             mReserved: 0
         )
         guard let outputFormat = AVAudioFormat(streamDescription: &outputDescription),
-              let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+              let converter = AVAudioConverter(from: inputFormat, to: outputFormat),
+              let inputBuffer = AVAudioPCMBuffer(
+                  pcmFormat: inputFormat,
+                  frameCapacity: AVAudioFrameCount(Self.frameSampleCount)
+              ) else {
             throw NSError(domain: "Douvo.Audio", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not create Opus encoder"])
         }
         self.outputFormat = outputFormat
         self.converter = converter
-    }
-
-    func encode(_ samples: [Float]) throws -> Data {
-        guard let input = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(samples.count)) else {
-            throw NSError(domain: "Douvo.Audio", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not create Opus input buffer"])
-        }
-        input.frameLength = AVAudioFrameCount(samples.count)
-        for index in samples.indices {
-            input.floatChannelData![0][index] = samples[index]
-        }
-
-        let output = AVAudioCompressedBuffer(
+        self.inputBuffer = inputBuffer
+        self.outputBuffer = AVAudioCompressedBuffer(
             format: outputFormat,
             packetCapacity: 1,
             maximumPacketSize: max(1, converter.maximumOutputPacketSize)
         )
-        let provider = SingleBufferInputProvider(buffer: input)
+    }
+
+    func reset() {
+        converter.reset()
+    }
+
+    func encode(_ samples: [Float]) throws -> Data {
+        try samples.withUnsafeBufferPointer { buffer in
+            try encode(buffer)
+        }
+    }
+
+    func encode(_ samples: UnsafeBufferPointer<Float>) throws -> Data {
+        let count = samples.count
+        let input: AVAudioPCMBuffer
+        if count <= Int(inputBuffer.frameCapacity) {
+            input = inputBuffer
+        } else {
+            guard let fallback = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(count)) else {
+                throw NSError(domain: "Douvo.Audio", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not create Opus input buffer"])
+            }
+            input = fallback
+        }
+
+        input.frameLength = AVAudioFrameCount(count)
+        if count > 0, let destination = input.floatChannelData?[0], let source = samples.baseAddress {
+            destination.update(from: source, count: count)
+        }
+
+        outputBuffer.byteLength = 0
+        outputBuffer.packetCount = 0
+        let provider = inputProvider
+        provider.prepare(input)
+        defer { provider.clear() }
         var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
+        let status = converter.convert(to: outputBuffer, error: &error) { _, outStatus in
             provider.nextBuffer(outStatus)
         }
 
         if let error {
             throw error
         }
-        guard status != .error, output.byteLength > 0 else {
+        guard status != .error, outputBuffer.byteLength > 0 else {
             throw NSError(domain: "Douvo.Audio", code: 5, userInfo: [NSLocalizedDescriptionKey: "Opus encoder produced no packet"])
         }
-        return Data(bytes: output.data, count: Int(output.byteLength))
+        return Data(bytes: outputBuffer.data, count: Int(outputBuffer.byteLength))
     }
 }
