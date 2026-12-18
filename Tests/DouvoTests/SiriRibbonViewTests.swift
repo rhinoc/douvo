@@ -56,10 +56,13 @@ final class SiriRibbonViewTests: XCTestCase {
                 fragmentFunctionName: "douvoSiriThinkingFragment"
             )
         )
-        XCTAssertEqual(MemoryLayout<SiriRibbonUniforms>.stride, 40)
-        XCTAssertEqual(MemoryLayout<SiriThinkingUniforms>.stride, 24)
+        XCTAssertEqual(MemoryLayout<SiriRibbonUniforms>.stride, 64)
+        XCTAssertEqual(MemoryLayout<SiriRibbonUniforms>.stride % 16, 0)
+        XCTAssertEqual(MemoryLayout<SiriThinkingUniforms>.stride, 96)
+        XCTAssertEqual(MemoryLayout<SiriThinkingUniforms>.stride % 16, 0)
         XCTAssertNotNil(GPTFluidOrbRenderer.makePipeline(device: device))
-        XCTAssertEqual(MemoryLayout<GPTFluidOrbUniforms>.stride, 48)
+        XCTAssertEqual(MemoryLayout<GPTFluidOrbUniforms>.stride, 64)
+        XCTAssertEqual(MemoryLayout<GPTFluidOrbUniforms>.stride % 16, 0)
     }
 
     func testAudioBandAnalyzerSeparatesLowMidAndHighFrequencies() {

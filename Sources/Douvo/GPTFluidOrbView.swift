@@ -30,7 +30,19 @@ struct GPTFluidOrbView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> MTKView {
         let view = MTKView(frame: .zero, device: context.coordinator.device)
-        view.delegate = context.coordinator
+        Self.configureMTKView(view, delegate: context.coordinator, animatesMotion: animatesMotion)
+        context.coordinator.update(
+            activity: activity,
+            bands: bands,
+            isActive: isActive,
+            isThinking: isThinking,
+            animatesMotion: animatesMotion
+        )
+        return view
+    }
+
+    static func configureMTKView(_ view: MTKView, delegate: MTKViewDelegate, animatesMotion: Bool) {
+        view.delegate = delegate
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         view.framebufferOnly = true
@@ -38,18 +50,28 @@ struct GPTFluidOrbView: NSViewRepresentable {
         view.isPaused = !animatesMotion
         view.preferredFramesPerSecond = 60
         view.autoResizeDrawable = true
-        view.sampleCount = 4
-        Self.configureTransparentLayer(for: view)
-        context.coordinator.update(activity: activity, bands: bands, isActive: isActive, isThinking: isThinking)
-        return view
+        view.sampleCount = 1
+        configureTransparentLayer(for: view)
     }
 
     func updateNSView(_ view: MTKView, context: Context) {
-        context.coordinator.update(activity: activity, bands: bands, isActive: isActive, isThinking: isThinking)
+        let changed = context.coordinator.update(
+            activity: activity,
+            bands: bands,
+            isActive: isActive,
+            isThinking: isThinking,
+            animatesMotion: animatesMotion
+        )
         view.isPaused = !animatesMotion
-        if !animatesMotion {
+        if !animatesMotion, changed || !context.coordinator.hasDrawnStaticFrame {
             view.draw()
         }
+    }
+
+    static func dismantleNSView(_ view: MTKView, coordinator: GPTFluidOrbRenderer) {
+        view.isPaused = true
+        view.delegate = nil
+        view.releaseDrawables()
     }
 
     static func configureTransparentLayer(for view: MTKView) {
@@ -62,6 +84,8 @@ struct GPTFluidOrbView: NSViewRepresentable {
 
 struct GPTFluidOrbUniforms {
     var resolution: SIMD2<Float>
+    var flow1: SIMD2<Float>
+    var flow2: SIMD2<Float>
     var time: Float
     var phase: Float
     var activity: Float
@@ -70,7 +94,119 @@ struct GPTFluidOrbUniforms {
     var highBand: Float
     var isActive: Float
     var isThinking: Float
-    var padding: SIMD2<Float> = .zero
+    var rotCos: Float
+    var rotSin: Float
+}
+
+enum GPTFluidOrbMetalResources {
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var defaultDevice: MTLDevice?
+        private var resolvedDefaultDevice = false
+        private var commandQueues: [UInt64: MTLCommandQueue] = [:]
+        private var libraries: [UInt64: MTLLibrary] = [:]
+        private var pipelines: [UInt64: MTLRenderPipelineState] = [:]
+
+        func sharedDevice() -> MTLDevice? {
+            lock.lock()
+            defer { lock.unlock() }
+            if !resolvedDefaultDevice {
+                defaultDevice = MTLCreateSystemDefaultDevice()
+                resolvedDefaultDevice = true
+            }
+            return defaultDevice
+        }
+
+        func commandQueue(for device: MTLDevice) -> MTLCommandQueue? {
+            lock.lock()
+            defer { lock.unlock() }
+            let key = device.registryID
+            if let existing = commandQueues[key] {
+                return existing
+            }
+            guard let queue = device.makeCommandQueue() else {
+                return nil
+            }
+            commandQueues[key] = queue
+            return queue
+        }
+
+        func library(for device: MTLDevice) -> MTLLibrary? {
+            lock.lock()
+            defer { lock.unlock() }
+            return unlockedLibrary(for: device)
+        }
+
+        func pipeline(for device: MTLDevice) -> MTLRenderPipelineState? {
+            lock.lock()
+            defer { lock.unlock() }
+            let key = device.registryID
+            if let existing = pipelines[key] {
+                return existing
+            }
+            guard
+                let library = unlockedLibrary(for: device),
+                let vertexFunction = library.makeFunction(name: "douvoGPTFullscreenVertex"),
+                let fragmentFunction = library.makeFunction(name: "douvoGPTOrbFragment")
+            else {
+                return nil
+            }
+
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertexFunction
+            descriptor.fragmentFunction = fragmentFunction
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            descriptor.rasterSampleCount = 1
+            descriptor.colorAttachments[0].isBlendingEnabled = true
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+            guard let compiled = try? device.makeRenderPipelineState(descriptor: descriptor) else {
+                return nil
+            }
+            pipelines[key] = compiled
+            return compiled
+        }
+
+        private func unlockedLibrary(for device: MTLDevice) -> MTLLibrary? {
+            let key = device.registryID
+            if let existing = libraries[key] {
+                return existing
+            }
+            guard
+                let sourceURL = DouvoResourceLocator.url(forResource: "GPTFluidOrbShaders", withExtension: "metal"),
+                let source = try? String(contentsOf: sourceURL, encoding: .utf8),
+                let compiled = try? device.makeLibrary(source: source, options: nil)
+            else {
+                return nil
+            }
+            libraries[key] = compiled
+            return compiled
+        }
+    }
+
+    private static let cache = Cache()
+
+    static func sharedDevice() -> MTLDevice? {
+        cache.sharedDevice()
+    }
+
+    static func commandQueue(for device: MTLDevice?) -> MTLCommandQueue? {
+        guard let device else { return nil }
+        return cache.commandQueue(for: device)
+    }
+
+    static func library(for device: MTLDevice?) -> MTLLibrary? {
+        guard let device else { return nil }
+        return cache.library(for: device)
+    }
+
+    static func pipeline(for device: MTLDevice?) -> MTLRenderPipelineState? {
+        guard let device else { return nil }
+        return cache.pipeline(for: device)
+    }
 }
 
 final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
@@ -86,6 +222,8 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
     private var targetBands: AudioBandLevels = .zero
     private var targetIsActive: Float = 0
     private var targetIsThinking: Float = 0
+    private var animatesMotion = true
+    private(set) var hasDrawnStaticFrame = false
 
     private var smoothedActivity: Float = 0
     private var smoothedLow: Float = 0
@@ -94,21 +232,50 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
     private var smoothedThinking: Float = 0
 
     override init() {
-        let device = MTLCreateSystemDefaultDevice()
+        let device = GPTFluidOrbMetalResources.sharedDevice()
         self.device = device
-        self.commandQueue = device?.makeCommandQueue()
-        self.pipeline = Self.makePipeline(device: device)
+        self.commandQueue = GPTFluidOrbMetalResources.commandQueue(for: device)
+        self.pipeline = GPTFluidOrbMetalResources.pipeline(for: device)
         super.init()
     }
 
-    func update(activity: CGFloat, bands: AudioBandLevels, isActive: Bool, isThinking: Bool) {
-        targetActivity = Float(max(0, min(1, activity)))
+    @discardableResult
+    func update(
+        activity: CGFloat,
+        bands: AudioBandLevels,
+        isActive: Bool,
+        isThinking: Bool,
+        animatesMotion: Bool = true
+    ) -> Bool {
+        let nextActivity = Float(max(0, min(1, activity)))
+        let nextIsActive: Float = isActive ? 1 : 0
+        let nextIsThinking: Float = isThinking ? 1 : 0
+        let changed = abs(nextActivity - targetActivity) > 1e-4
+            || bands != targetBands
+            || nextIsActive != targetIsActive
+            || nextIsThinking != targetIsThinking
+            || animatesMotion != self.animatesMotion
+
+        targetActivity = nextActivity
         targetBands = bands
-        targetIsActive = isActive ? 1 : 0
-        targetIsThinking = isThinking ? 1 : 0
+        targetIsActive = nextIsActive
+        targetIsThinking = nextIsThinking
+        if animatesMotion {
+            hasDrawnStaticFrame = false
+        } else if changed {
+            hasDrawnStaticFrame = false
+        }
+        self.animatesMotion = animatesMotion
+        return changed
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        guard !animatesMotion else { return }
+        hasDrawnStaticFrame = false
+        if size.width > 0, size.height > 0 {
+            view.draw()
+        }
+    }
 
     func draw(in view: MTKView) {
         guard
@@ -123,37 +290,74 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
         }
 
         let now = CACurrentMediaTime()
-        let dt: Float
-        if let lastFrameTime {
-            dt = Float(max(1.0 / 240.0, min(0.05, now - lastFrameTime)))
+        let effectiveActivity: Float
+        let lowBand: Float
+        let midBand: Float
+        let highBand: Float
+        let thinking: Float
+        let currentPhase: Float
+        let elapsed: Float
+
+        if animatesMotion {
+            let dt: Float
+            if let lastFrameTime {
+                dt = Float(max(1.0 / 240.0, min(0.05, now - lastFrameTime)))
+            } else {
+                dt = 1.0 / 60.0
+            }
+            lastFrameTime = now
+
+            let actTau: Float = targetActivity > smoothedActivity ? 0.045 : 0.14
+            smoothedActivity += (targetActivity - smoothedActivity) * (1 - exp(-dt / actTau))
+            smoothedLow += (targetBands.low - smoothedLow) * (1 - exp(-dt / 0.08))
+            smoothedMid += (targetBands.mid - smoothedMid) * (1 - exp(-dt / 0.08))
+            smoothedHigh += (targetBands.high - smoothedHigh) * (1 - exp(-dt / 0.07))
+            smoothedThinking += (targetIsThinking - smoothedThinking) * (1 - exp(-dt / 0.16))
+
+            effectiveActivity = smoothedActivity * (1 - smoothedThinking * 0.7)
+            phase += dt * (0.95 + effectiveActivity * 2.2 + smoothedThinking * 0.45)
+            if phase > 10_000 {
+                phase.formTruncatingRemainder(dividingBy: Float.pi * 2)
+            }
+            lowBand = smoothedLow * (1 - smoothedThinking)
+            midBand = smoothedMid * (1 - smoothedThinking)
+            highBand = smoothedHigh * (1 - smoothedThinking)
+            thinking = smoothedThinking
+            currentPhase = phase
+            elapsed = Float(now - startTime)
         } else {
-            dt = 1.0 / 60.0
+            lastFrameTime = nil
+            thinking = targetIsThinking
+            effectiveActivity = targetActivity * (1 - thinking * 0.7)
+            lowBand = targetBands.low * (1 - thinking)
+            midBand = targetBands.mid * (1 - thinking)
+            highBand = targetBands.high * (1 - thinking)
+            currentPhase = 0.4
+            elapsed = 0
         }
-        lastFrameTime = now
 
-        let actTau: Float = targetActivity > smoothedActivity ? 0.045 : 0.14
-        smoothedActivity += (targetActivity - smoothedActivity) * (1 - exp(-dt / actTau))
-        smoothedLow += (targetBands.low - smoothedLow) * (1 - exp(-dt / 0.08))
-        smoothedMid += (targetBands.mid - smoothedMid) * (1 - exp(-dt / 0.08))
-        smoothedHigh += (targetBands.high - smoothedHigh) * (1 - exp(-dt / 0.07))
-        smoothedThinking += (targetIsThinking - smoothedThinking) * (1 - exp(-dt / 0.16))
-
-        let effectiveActivity = smoothedActivity * (1 - smoothedThinking * 0.7)
-        phase += dt * (0.95 + effectiveActivity * 2.2 + smoothedThinking * 0.45)
-        if phase > 10_000 {
-            phase.formTruncatingRemainder(dividingBy: Float.pi * 2)
-        }
+        let clampedThinking = max(0, min(1, thinking))
+        let rotAng = sinf(currentPhase * 0.22) * 0.06 * (1 - clampedThinking)
+            + sinf(currentPhase * 0.35) * 0.22 * clampedThinking
+        let rotCos = cosf(rotAng)
+        let rotSin = sinf(rotAng)
+        let flow1 = SIMD2<Float>(-currentPhase * 0.20, -sinf(currentPhase * 0.32) * 0.10)
+        let flow2 = SIMD2<Float>(currentPhase * 0.13 + 2.4, cosf(currentPhase * 0.26) * 0.08)
 
         var uniforms = GPTFluidOrbUniforms(
             resolution: SIMD2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
-            time: Float(now - startTime),
-            phase: phase,
+            flow1: flow1,
+            flow2: flow2,
+            time: elapsed,
+            phase: currentPhase,
             activity: effectiveActivity,
-            lowBand: smoothedLow * (1 - smoothedThinking),
-            midBand: smoothedMid * (1 - smoothedThinking),
-            highBand: smoothedHigh * (1 - smoothedThinking),
+            lowBand: lowBand,
+            midBand: midBand,
+            highBand: highBand,
             isActive: targetIsActive,
-            isThinking: smoothedThinking
+            isThinking: clampedThinking,
+            rotCos: rotCos,
+            rotSin: rotSin
         )
 
         commandEncoder.setRenderPipelineState(pipeline)
@@ -166,31 +370,13 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
         commandEncoder.endEncoding()
         commandBuffer.present(drawable)
         commandBuffer.commit()
+
+        if !animatesMotion {
+            hasDrawnStaticFrame = true
+        }
     }
 
     static func makePipeline(device: MTLDevice?) -> MTLRenderPipelineState? {
-        guard
-            let device,
-            let sourceURL = DouvoResourceLocator.url(forResource: "GPTFluidOrbShaders", withExtension: "metal"),
-            let source = try? String(contentsOf: sourceURL, encoding: .utf8),
-            let library = try? device.makeLibrary(source: source, options: nil),
-            let vertexFunction = library.makeFunction(name: "douvoGPTFullscreenVertex"),
-            let fragmentFunction = library.makeFunction(name: "douvoGPTOrbFragment")
-        else {
-            return nil
-        }
-
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = vertexFunction
-        descriptor.fragmentFunction = fragmentFunction
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        descriptor.rasterSampleCount = 4
-        descriptor.colorAttachments[0].isBlendingEnabled = true
-        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
-        descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-        return try? device.makeRenderPipelineState(descriptor: descriptor)
+        GPTFluidOrbMetalResources.pipeline(for: device)
     }
 }
