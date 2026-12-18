@@ -332,6 +332,126 @@ final class AndroidASRSessionGateTests: XCTestCase {
         XCTAssertEqual(coordinator.gracefulShutdownDidTimeOut(), .disconnect)
         XCTAssertFalse(coordinator.isAwaitingSessionFinish)
     }
+
+    func testDroppedClientDuringDisconnectRetainsSelfUntilCloseAckAndReleasesGateLease() async throws {
+        let gate = AndroidASRSessionGate()
+        let sharedSession = SharedWebSocketSession(configuration: .ephemeral)
+        defer { sharedSession.invalidateForTesting() }
+
+        let socket = sharedSession.urlSession.webSocketTask(
+            with: URL(string: "wss://example.invalid/ws")!
+        )
+        let firstLease = try await gate.acquire()
+        weak var weakClient: DoubaoAndroidASRClient?
+
+        do {
+            let client = DoubaoAndroidASRClient(
+                sessionGate: gate,
+                webSocketSession: sharedSession
+            )
+            weakClient = client
+            client.installActiveSessionForTesting(lease: firstLease, socket: socket, open: true)
+            client.disconnect()
+        }
+
+        // Client must stay alive after caller drops its reference so SharedWebSocketSession's
+        // weak delegate can still receive didCloseWith and release the gate lease.
+        XCTAssertNotNil(weakClient)
+
+        let nextLeaseTask = Task {
+            try await gate.acquire()
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+
+        sharedSession.urlSession(
+            sharedSession.urlSession,
+            webSocketTask: socket,
+            didCloseWith: .normalClosure,
+            reason: nil
+        )
+
+        let secondLease = try await nextLeaseTask.value
+        XCTAssertNotEqual(secondLease, firstLease)
+        gate.release(secondLease)
+
+        // Once the lease is released, activeLifecycleSelf must clear so there is no retain cycle.
+        XCTAssertNil(weakClient)
+    }
+
+    func testFinishSessionThenDisconnectMarksGateClosingSoNextAcquireWaitsInsteadOfThrowingBusy() async throws {
+        let gate = AndroidASRSessionGate()
+        let sharedSession = SharedWebSocketSession(configuration: .ephemeral)
+        defer { sharedSession.invalidateForTesting() }
+
+        let socket = sharedSession.urlSession.webSocketTask(
+            with: URL(string: "wss://example.invalid/ws")!
+        )
+        let firstLease = try await gate.acquire()
+        weak var weakClient: DoubaoAndroidASRClient?
+
+        do {
+            let client = DoubaoAndroidASRClient(
+                sessionGate: gate,
+                webSocketSession: sharedSession
+            )
+            weakClient = client
+            client.installActiveSessionForTesting(lease: firstLease, socket: socket, open: true)
+            client.finishSessionThenDisconnect()
+        }
+
+        XCTAssertNotNil(weakClient)
+
+        let nextLeaseTask = Task {
+            try await gate.acquire()
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+
+        // Simulate SessionFinished -> disconnect() -> Close ACK while caller has already moved on.
+        weakClient?.disconnect()
+        sharedSession.urlSession(
+            sharedSession.urlSession,
+            webSocketTask: socket,
+            didCloseWith: .normalClosure,
+            reason: nil
+        )
+
+        let secondLease = try await nextLeaseTask.value
+        XCTAssertNotEqual(secondLease, firstLease)
+        gate.release(secondLease)
+        XCTAssertNil(weakClient)
+    }
+
+    func testCancelDuringPreConnectBufferingPreventsZombieConnectionAndLeavesGateFree() async throws {
+        let gate = AndroidASRSessionGate()
+        let sharedSession = SharedWebSocketSession(configuration: .ephemeral)
+        defer { sharedSession.invalidateForTesting() }
+
+        let client = DoubaoAndroidASRClient(
+            sessionGate: gate,
+            webSocketSession: sharedSession
+        )
+        client.prepareForConnect()
+        client.finishSessionThenDisconnect()
+
+        let credentials = DoubaoAndroidCredentials(
+            deviceId: "1234567890123456",
+            installId: "1234567890123456",
+            cdid: "00000000-0000-0000-0000-000000000001",
+            openudid: "1234567890abcdef",
+            clientudid: "00000000-0000-0000-0000-000000000002",
+            token: "testtoken1"
+        )
+
+        do {
+            try await client.connect(credentials: credentials)
+            XCTFail("Expected cancelled pre-connect client to reject connect()")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let lease = try await gate.acquire()
+        gate.release(lease)
+    }
 }
 
 private final class DisconnectWaitState: @unchecked Sendable {

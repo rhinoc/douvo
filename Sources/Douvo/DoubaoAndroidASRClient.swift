@@ -185,6 +185,11 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     private let disconnectSignal = AndroidASRDisconnectSignal()
     private var task: URLSessionWebSocketTask?
     private var sessionLease: AndroidASRSessionGate.Lease?
+    /// Keeps the client alive while it holds an `AndroidASRSessionGate` lease so
+    /// graceful `FinishSession` / WebSocket Close handshakes always reach
+    /// `releaseSessionSlot` even after `TranscriptionSession` is released
+    /// (since `SharedWebSocketSession` holds only a weak delegate reference).
+    private var activeLifecycleSelf: DoubaoAndroidASRClient?
     private var socketCloseCoordinator = AndroidASRSocketCloseCoordinator()
     private var appKeyFallbackCoordinator = AndroidASRAppKeyFallbackCoordinator()
     private var shutdownCoordinator = AndroidASRShutdownCoordinator()
@@ -234,6 +239,20 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     ) {
         self.sessionGate = sessionGate
         self.webSocketSession = webSocketSession
+    }
+
+    deinit {
+        closeAcknowledgementTimeoutTask?.cancel()
+        forcedTransportShutdownTimeoutTask?.cancel()
+        gracefulShutdownTimeoutTask?.cancel()
+        if let task {
+            webSocketSession.unregister(task: task)
+            task.cancel()
+        }
+        if let lease = sessionLease {
+            sessionGate.release(lease)
+        }
+        disconnectSignal.complete()
     }
 
     /// Enables buffering audio frames arriving before `connect(...)` finishes
@@ -306,6 +325,7 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
         self.usePersonalLexicon = usePersonalLexicon
         task = socket
         sessionLease = lease
+        activeLifecycleSelf = self
         activeAppKey = credentials.token
         appKeyFallbackCoordinator.reset(primaryAppKey: credentials.token)
         deferredFallbackFailure = nil
@@ -451,14 +471,18 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     func finishSessionThenDisconnect() {
         lock.lock()
         let currentState = state
-        let sessionIsActive = preConnectBuffering || currentState == .connecting || currentState == .open || currentState == .finishing
+        let sessionIsActive = currentState == .connecting || currentState == .open || currentState == .finishing
         let action = shutdownCoordinator.requestGracefulShutdown(sessionIsActive: sessionIsActive)
+        let lease = sessionLease
         lock.unlock()
 
         switch action {
         case .none:
             break
         case .finishSession:
+            if let lease {
+                sessionGate.beginClosing(lease)
+            }
             AppLog.info("Android ASR graceful shutdown requested state=\(currentState.rawValue)")
             scheduleGracefulShutdownTimeout()
             finishSending()
@@ -541,6 +565,23 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
 
     func waitUntilDisconnected() async {
         await disconnectSignal.wait()
+    }
+
+    func installActiveSessionForTesting(
+        lease: AndroidASRSessionGate.Lease,
+        socket: URLSessionWebSocketTask,
+        open: Bool = true
+    ) {
+        webSocketSession.register(delegate: self, for: socket)
+        lock.lock()
+        task = socket
+        sessionLease = lease
+        activeLifecycleSelf = self
+        disconnectSignal.reset()
+        socketCloseCoordinator = AndroidASRSocketCloseCoordinator()
+        shutdownCoordinator = AndroidASRShutdownCoordinator()
+        state = open ? .open : .connecting
+        lock.unlock()
     }
 
     private func performSocketCloseAction(
@@ -653,10 +694,16 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
         )
         let deferredFailure = fallbackAppKey == nil ? deferredFallbackFailure : nil
         deferredFallbackFailure = nil
+        let releasedLifecycleSelf: DoubaoAndroidASRClient?
         if fallbackAppKey == nil {
             sessionLease = nil
+            releasedLifecycleSelf = activeLifecycleSelf
+            activeLifecycleSelf = nil
+        } else {
+            releasedLifecycleSelf = nil
         }
         lock.unlock()
+        _ = releasedLifecycleSelf
 
         timeoutTask?.cancel()
         forcedTimeoutTask?.cancel()
@@ -737,13 +784,16 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
         lease: AndroidASRSessionGate.Lease,
         error: Error?
     ) {
-        let shouldRelease = lock.withLock { () -> Bool in
-            guard sessionLease == lease, task == nil else { return false }
+        let (shouldRelease, releasedLifecycleSelf) = lock.withLock { () -> (Bool, DoubaoAndroidASRClient?) in
+            guard sessionLease == lease, task == nil else { return (false, nil) }
             sessionLease = nil
+            let retained = activeLifecycleSelf
+            activeLifecycleSelf = nil
             appKeyFallbackCoordinator.cancel()
             state = error == nil ? .disconnected : .failed
-            return true
+            return (true, retained)
         }
+        _ = releasedLifecycleSelf
         guard shouldRelease else { return }
 
         if let error {
