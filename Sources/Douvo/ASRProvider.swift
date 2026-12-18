@@ -5,6 +5,7 @@ enum ASRProvider: String, CaseIterable, Identifiable, Codable, Hashable {
     case android
     case bageshuo
     case chatterfly
+    case local
 
     var id: String { rawValue }
 
@@ -18,6 +19,8 @@ enum ASRProvider: String, CaseIterable, Identifiable, Codable, Hashable {
             L10n.text(en: "Bage Shuo", zh: "叭哥说")
         case .chatterfly:
             "Chatterfly"
+        case .local:
+            L10n.text(en: "Local (Qwen3-ASR)", zh: "本地 (Qwen3-ASR)")
         }
     }
 
@@ -31,6 +34,8 @@ enum ASRProvider: String, CaseIterable, Identifiable, Codable, Hashable {
             L10n.text(en: "Youdao Bage Shuo realtime recognition", zh: "网易叭哥说实时识别")
         case .chatterfly:
             L10n.text(en: "Chatterfly realtime recognition", zh: "Chatterfly 实时语音识别")
+        case .local:
+            L10n.text(en: "On-device MLX Qwen3-ASR", zh: "端侧 MLX Qwen3-ASR 离线识别")
         }
     }
 
@@ -38,10 +43,12 @@ enum ASRProvider: String, CaseIterable, Identifiable, Codable, Hashable {
     var usesAndroidASR: Bool { self == .android }
     var usesBageshuoASR: Bool { self == .bageshuo }
     var usesChatterflyASR: Bool { self == .chatterfly }
+    var usesLocalASR: Bool { self == .local }
     var requiresLogin: Bool { self == .web || self == .bageshuo || self == .chatterfly }
     /// Providers whose streaming transcript stays compatible with incremental prefix revision.
-    /// Bage Shuo uses server-side POLISH rewriting at utterance end, so client-side prefix revision is skipped.
-    var supportsIncrementalRevision: Bool { self != .bageshuo }
+    /// Bage Shuo uses server-side POLISH rewriting at utterance end, and Local Qwen3-ASR runs
+    /// periodic preview + full final decode on-device, so client-side prefix revision is skipped.
+    var supportsIncrementalRevision: Bool { self != .bageshuo && self != .local }
 }
 
 struct ASRProviderSelection: Equatable, Hashable, Sendable, Codable {
@@ -83,6 +90,7 @@ struct ASRProviderSelection: Equatable, Hashable, Sendable, Codable {
     var usesAndroidASR: Bool { providers.contains(.android) }
     var usesBageshuoASR: Bool { providers.contains(.bageshuo) }
     var usesChatterflyASR: Bool { providers.contains(.chatterfly) }
+    var usesLocalASR: Bool { providers.contains(.local) }
 
     var requiresLogin: Bool {
         sortedProviders.contains(where: { $0.requiresLogin })

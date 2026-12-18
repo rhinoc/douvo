@@ -1,0 +1,311 @@
+import XCTest
+@testable import Douvo
+
+final class LocalQwen3ASRTests: XCTestCase {
+    func testDecodesNestedThinkerConfig() throws {
+        let json = """
+        {
+          "model_type": "qwen3_asr",
+          "quantization": { "group_size": 64, "bits": 8, "mode": "affine" },
+          "support_languages": ["Chinese", "English", "Cantonese"],
+          "thinker_config": {
+            "audio_start_token_id": 151669,
+            "audio_end_token_id": 151670,
+            "audio_token_id": 151676,
+            "audio_config": {
+              "num_mel_bins": 128,
+              "encoder_layers": 18,
+              "encoder_attention_heads": 14,
+              "encoder_ffn_dim": 3584,
+              "d_model": 896,
+              "output_dim": 1024,
+              "n_window": 50,
+              "n_window_infer": 800,
+              "downsample_hidden_size": 480
+            },
+            "text_config": {
+              "vocab_size": 151936,
+              "hidden_size": 1024,
+              "intermediate_size": 3072,
+              "num_hidden_layers": 28,
+              "num_attention_heads": 16,
+              "num_key_value_heads": 8,
+              "head_dim": 128,
+              "rms_norm_eps": 1e-6,
+              "rope_theta": 1000000,
+              "tie_word_embeddings": true
+            }
+          }
+        }
+        """
+
+        let config = try JSONDecoder().decode(Qwen3ASRConfiguration.self, from: Data(json.utf8))
+        XCTAssertEqual(config.modelType, "qwen3_asr")
+        XCTAssertEqual(config.quantization, Qwen3ASRQuantizationConfig(groupSize: 64, bits: 8))
+        XCTAssertEqual(config.audioTokenID, 151676)
+        XCTAssertEqual(config.audioConfig.dModel, 896)
+        XCTAssertEqual(config.audioConfig.encoderLayers, 18)
+        XCTAssertEqual(config.textConfig.hiddenSize, 1024)
+        XCTAssertEqual(config.textConfig.numHiddenLayers, 28)
+        XCTAssertTrue(config.textConfig.tieWordEmbeddings)
+    }
+
+    func testFeatureOutputLengthMatchesQwen3ConvStemFormula() {
+        XCTAssertEqual(qwen3ASRFeatureOutputLength(forFrameCount: 0), 0)
+        XCTAssertEqual(qwen3ASRFeatureOutputLength(forFrameCount: 50), 7)
+        XCTAssertEqual(qwen3ASRFeatureOutputLength(forFrameCount: 100), 13)
+        XCTAssertEqual(qwen3ASRFeatureOutputLength(forFrameCount: 150), 20)
+        XCTAssertEqual(qwen3ASRFeatureOutputLength(forFrameCount: 200), 26)
+        XCTAssertEqual(qwen3ASRFeatureOutputLength(forFrameCount: 800), 104)
+    }
+
+    func testBuildPromptAndSystemContext() {
+        let context = Qwen3ASRModel.buildSystemContext(
+            hotwords: ["Douvo", "Qwen3-ASR", "pre", "繁齐"],
+            previousTranscript: "刚才讨论了项目进展"
+        )
+        XCTAssertEqual(context, "Douvo, Qwen3-ASR, pre, 繁齐\n刚才讨论了项目进展")
+
+        let prompt = Qwen3ASRModel.buildPromptText(
+            numAudioTokens: 3,
+            context: context,
+            language: nil,
+            supportLanguages: ["Chinese", "English"]
+        )
+        XCTAssertTrue(prompt.contains("<|im_start|>system\nDouvo, Qwen3-ASR, pre, 繁齐\n刚才讨论了项目进展<|im_end|>"))
+        XCTAssertTrue(prompt.contains("<|audio_start|><|audio_pad|><|audio_pad|><|audio_pad|><|audio_end|>"))
+        XCTAssertTrue(prompt.hasSuffix("<|im_start|>assistant\n"))
+
+        let forcedPrompt = Qwen3ASRModel.buildPromptText(
+            numAudioTokens: 2,
+            context: "",
+            language: "zh",
+            supportLanguages: ["Chinese", "English"]
+        )
+        XCTAssertTrue(forcedPrompt.hasSuffix("<|im_start|>assistant\nlanguage Chinese<asr_text>"))
+    }
+
+    func testParseGeneratedTextExtractsLanguageAndTranscript() {
+        let parsed = Qwen3ASRModel.parseGeneratedText(
+            "language Chinese<asr_text>繁齐，一起 pre。",
+            supportLanguages: ["Chinese", "English"]
+        )
+        XCTAssertEqual(parsed.language, "Chinese")
+        XCTAssertEqual(parsed.text, "繁齐，一起 pre。")
+
+        let bare = Qwen3ASRModel.parseGeneratedText(
+            "<asr_text>hello world",
+            supportLanguages: ["Chinese", "English"]
+        )
+        XCTAssertNil(bare.language)
+        XCTAssertEqual(bare.text, "hello world")
+
+        let forced = Qwen3ASRModel.parseGeneratedText(
+            "  hello world  ",
+            forcedLanguage: "en",
+            supportLanguages: ["Chinese", "English"]
+        )
+        XCTAssertEqual(forced.language, "English")
+        XCTAssertEqual(forced.text, "hello world")
+    }
+
+    func testRecommendedMaxTokensScalesWithAudioDuration() {
+        XCTAssertEqual(Qwen3ASRModel.recommendedMaxTokens(forAudioDurationSeconds: 0.5), 56)
+        XCTAssertEqual(Qwen3ASRModel.recommendedMaxTokens(forAudioDurationSeconds: 5.0), 128)
+        XCTAssertEqual(Qwen3ASRModel.recommendedMaxTokens(forAudioDurationSeconds: 120.0), 1024)
+    }
+
+    func testWeightSanitizationHandlesThinkerPrefixAndConvLayout() {
+        XCTAssertEqual(
+            Qwen3ASRModel.sanitizedWeightKey("thinker.audio_tower.conv2d1.weight", skipLmHead: true),
+            "audio_tower.conv2d1.weight"
+        )
+        XCTAssertNil(
+            Qwen3ASRModel.sanitizedWeightKey("thinker.lm_head.weight", skipLmHead: true)
+        )
+        XCTAssertEqual(
+            Qwen3ASRModel.sanitizedWeightKey("thinker.lm_head.weight", skipLmHead: false),
+            "lm_head.weight"
+        )
+        XCTAssertEqual(
+            Qwen3ASRModel.sanitizedWeightKey("thinker.model.norm.weight", skipLmHead: true),
+            "model.norm.weight"
+        )
+
+        // PyTorch thinker-prefixed Conv2d weights must transpose OIHW -> OHWI.
+        XCTAssertTrue(
+            Qwen3ASRModel.shouldTransposeConv2dWeight(
+                sanitizedKey: "audio_tower.conv2d1.weight",
+                hasThinkerPrefix: true,
+                ndim: 4
+            )
+        )
+        // Already-converted MLX weights without thinker. prefix must not be transposed again.
+        XCTAssertFalse(
+            Qwen3ASRModel.shouldTransposeConv2dWeight(
+                sanitizedKey: "audio_tower.conv2d1.weight",
+                hasThinkerPrefix: false,
+                ndim: 4
+            )
+        )
+        XCTAssertFalse(
+            Qwen3ASRModel.shouldTransposeConv2dWeight(
+                sanitizedKey: "audio_tower.conv2d1.bias",
+                hasThinkerPrefix: true,
+                ndim: 1
+            )
+        )
+    }
+
+    func testEchoFilterStripsHallucinatedTrailingHotwordsWithoutHarmingRealSpeech() {
+        let hotwords = ["Douvo", "Qwen3-ASR", "SGLang", "pre"]
+
+        // Chained dictionary echoes separated by sentence-ending punctuation or commas.
+        XCTAssertEqual(
+            Qwen3ASREchoFilter.filter(
+                text: "今天我们测一下效果。Douvo，Qwen3-ASR。",
+                hotwords: hotwords,
+                hasWeakTrailingAudio: false
+            ),
+            "今天我们测一下效果。"
+        )
+        XCTAssertEqual(
+            Qwen3ASREchoFilter.filter(
+                text: "今天我们测一下效果。Douvo。SGLang。",
+                hotwords: hotwords,
+                hasWeakTrailingAudio: false
+            ),
+            "今天我们测一下效果。"
+        )
+
+        // Pure echoed hotword on weak/silent audio should be suppressed.
+        XCTAssertEqual(
+            Qwen3ASREchoFilter.filter(
+                text: "Douvo。",
+                hotwords: hotwords,
+                hasWeakTrailingAudio: true
+            ),
+            ""
+        )
+
+        // Legitimate spoken sentence ending in a hotword with normal audio must be preserved.
+        XCTAssertEqual(
+            Qwen3ASREchoFilter.filter(
+                text: "我们正在用 Douvo。",
+                hotwords: hotwords,
+                hasWeakTrailingAudio: false
+            ),
+            "我们正在用 Douvo。"
+        )
+
+        // Must never strip Latin substring matches like "pre" at the end of "compare".
+        XCTAssertEqual(
+            Qwen3ASREchoFilter.filter(
+                text: "Please compare.",
+                hotwords: hotwords,
+                hasWeakTrailingAudio: true
+            ),
+            "Please compare."
+        )
+    }
+
+    func testAudioSegmenterTrimsSilenceAndJoinsSegmentsCleanly() {
+        let silence = [Float](repeating: 0, count: 16_000)
+        let silentResult = LocalASRAudioSegmenter.trimSilence(silence)
+        XCTAssertFalse(silentResult.hasSpeech)
+        XCTAssertTrue(silentResult.trimmed.isEmpty)
+
+        // 0.5s silence + 0.5s tone + 0.6s trailing silence
+        var clip = [Float](repeating: 0, count: 8_000)
+        clip.append(contentsOf: repeatElement(Float(0.25), count: 8_000))
+        clip.append(contentsOf: repeatElement(Float(0), count: 9_600))
+        let trimmed = LocalASRAudioSegmenter.trimSilence(clip)
+        XCTAssertTrue(trimmed.hasSpeech)
+        XCTAssertTrue(trimmed.hasWeakTrailingAudio)
+        XCTAssertLessThan(trimmed.trimmed.count, clip.count)
+        XCTAssertGreaterThan(trimmed.trimmed.count, 8_000)
+
+        XCTAssertEqual(
+            LocalASRAudioSegmenter.joinSegments(["今天天气不错，", "一起出去走走。"]),
+            "今天天气不错，一起出去走走。"
+        )
+        XCTAssertEqual(
+            LocalASRAudioSegmenter.joinSegments(["Hello", "world"]),
+            "Hello world"
+        )
+    }
+
+    @MainActor
+    func testLocalASRProviderSelectionAndQuietCompletionPolicy() throws {
+        XCTAssertEqual(ASRProviderSelection.parse("local"), ASRProviderSelection(.local))
+        XCTAssertEqual(ASRProviderSelection.parse("web,local"), ASRProviderSelection([.web, .local]))
+        XCTAssertFalse(ASRProvider.local.requiresLogin)
+        XCTAssertFalse(ASRProvider.local.supportsIncrementalRevision)
+
+        // Pending "local" must wait for onFinish instead of firing quiet timeout early.
+        XCTAssertNil(
+            TranscriptionManager.quietCompletionInterval(
+                awaitingFinalResult: true,
+                activeProviders: ["local"],
+                finishedProviders: [],
+                failedProviders: [],
+                receivedPostStopWebResult: false
+            )
+        )
+
+        let labOptions = try ASRLabCommand.options(from: [
+            "Douvo", "--asr-lab", "/tmp/sample.aiff", "--providers", "local"
+        ])
+        XCTAssertEqual(labOptions.selection, ASRProviderSelection(.local))
+    }
+
+    func testLocalASRModelDirectoryValidationAndTokenizerGeneration() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertFalse(LocalASRModel.isValidModelDirectory(dir))
+
+        // Write valid qwen3_asr config + weights + vocab/merges.
+        try #"{"model_type":"qwen3_asr"}"#.write(
+            to: dir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data([0x00]).write(to: dir.appendingPathComponent("model.safetensors"))
+        try #"{"a":0,"b":1}"#.write(
+            to: dir.appendingPathComponent("vocab.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "#version: 0.2\na b\n".write(
+            to: dir.appendingPathComponent("merges.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try #"{"added_tokens_decoder":{"151676":{"content":"<|audio_pad|>","special":true}}}"#.write(
+            to: dir.appendingPathComponent("tokenizer_config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        XCTAssertTrue(LocalASRModel.isValidModelDirectory(dir))
+
+        let tokenizerDir = try Qwen3ASRModel.ensureTokenizerDirectory(for: dir)
+        let generatedURL = tokenizerDir.appendingPathComponent("tokenizer.json")
+        let generatedData = try Data(contentsOf: generatedURL)
+        let parsed = try JSONSerialization.jsonObject(with: generatedData) as? [String: Any]
+        let addedTokens = parsed?["added_tokens"] as? [[String: Any]]
+        XCTAssertEqual(addedTokens?.first?["id"] as? Int, 151676)
+        XCTAssertEqual(addedTokens?.first?["content"] as? String, "<|audio_pad|>")
+
+        // Non-Qwen3-ASR folder must be rejected.
+        try #"{"model_type":"qwen3"}"#.write(
+            to: dir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertFalse(LocalASRModel.isValidModelDirectory(dir))
+    }
+}

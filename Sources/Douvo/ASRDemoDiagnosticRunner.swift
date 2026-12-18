@@ -92,6 +92,18 @@ enum ASRDemoDiagnosticRunner {
             )
         }
 
+        if selection.usesLocalASR, !LocalASRSettingsStore.model.isDownloaded {
+            throw NSError(
+                domain: "Douvo.ASRDemo",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Local ASR model \(LocalASRSettingsStore.model.displayName) is not downloaded"]
+            )
+        }
+
+        let localVocabulary = androidVocabulary.isEmpty
+            ? LocalLLMSettingsStore.effectiveVocabulary
+            : androidVocabulary
+
         let session = ASRDemoDiagnosticSession(selection: selection, audioURL: audioURL)
         return try await session.run(
             webParams: webParams,
@@ -99,6 +111,7 @@ enum ASRDemoDiagnosticRunner {
             androidCredentials: androidCredentials,
             androidContext: androidContext,
             usePersonalLexicon: usePersonalLexicon,
+            localVocabulary: localVocabulary,
             packets: packets
         )
     }
@@ -127,6 +140,7 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
     private var bageshuoClient: BageshuoASRClient?
     private var androidClient: DoubaoAndroidASRClient?
     private var chatterflyClient: ChatterflyASRClient?
+    private var localClient: LocalASRClient?
     private var openedProviders = Set<String>()
     private var finishedProviders = Set<String>()
     private var latestTextByProvider: [String: String] = [:]
@@ -145,6 +159,7 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         androidCredentials: DoubaoAndroidCredentials?,
         androidContext: String,
         usePersonalLexicon: Bool,
+        localVocabulary: String = "",
         packets: DemoASRAudioPackets
     ) async throws -> ASRDemoDiagnosticResult {
         configureClients()
@@ -155,7 +170,8 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
                 bageshuoParams: bageshuoParams,
                 androidCredentials: androidCredentials,
                 androidContext: androidContext,
-                usePersonalLexicon: usePersonalLexicon
+                usePersonalLexicon: usePersonalLexicon,
+                localVocabulary: localVocabulary
             )
             try await waitForOpen()
             try await sendPackets(packets)
@@ -239,6 +255,17 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
             }
             chatterflyClient = client
         }
+
+        if selection.usesLocalASR {
+            let client = LocalASRClient()
+            client.onOpen = { [weak self] in self?.markOpened("local") }
+            client.onResult = { [weak self] result in self?.recordResult(result) }
+            client.onFinish = { [weak self] in self?.markFinished("local") }
+            client.onError = { [weak self] error in
+                self?.markError(provider: "local", error: TranscriptionSessionError(error))
+            }
+            localClient = client
+        }
     }
 
     private func connect(
@@ -246,7 +273,8 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         bageshuoParams: BageshuoASRParams?,
         androidCredentials: DoubaoAndroidCredentials?,
         androidContext: String,
-        usePersonalLexicon: Bool
+        usePersonalLexicon: Bool,
+        localVocabulary: String = ""
     ) async throws {
         if let webParams {
             webClient?.connect(params: webParams)
@@ -263,6 +291,12 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         }
         if selection.usesChatterflyASR {
             chatterflyClient?.connect()
+        }
+        if selection.usesLocalASR {
+            localClient?.connect(
+                vocabulary: localVocabulary,
+                livePreviewEnabled: false
+            )
         }
     }
 
@@ -332,12 +366,20 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
                 }
             }
 
+            if openedProvidersSnapshot.contains("local"), let localClient {
+                group.addTask {
+                    localClient.sendAudio(packets.localFloatSamples)
+                    localClient.finishSending()
+                }
+            }
+
             try await group.waitForAll()
         }
     }
 
     private func waitForFinish() async throws {
-        let deadline = Date().addingTimeInterval(18)
+        let timeoutSeconds: TimeInterval = selection.usesLocalASR ? 60 : 18
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if openedProvidersSnapshot.allSatisfy({ finishedProvidersSnapshot.contains($0) || errorsByProviderSnapshot[$0] != nil }) {
                 return
@@ -352,6 +394,7 @@ private final class ASRDemoDiagnosticSession: @unchecked Sendable {
         bageshuoClient?.disconnect()
         androidClient?.disconnect()
         chatterflyClient?.disconnect()
+        localClient?.disconnect()
         await androidClient?.waitUntilDisconnected()
     }
 

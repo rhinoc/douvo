@@ -589,7 +589,8 @@ actor CorrectionPostProcessor {
         if !promptConfiguration.vocabulary.isEmpty {
             let candidates = LocalLLMPostProcessor.correctionVocabularyCandidates(
                 for: trimmed,
-                vocabulary: promptConfiguration.vocabulary
+                vocabulary: promptConfiguration.vocabulary,
+                activeAppBundleID: promptConfiguration.activeAppBundleID
             )
             guard candidates.isEmpty else { return nil }
         }
@@ -946,7 +947,8 @@ actor RemoteLLMPostProcessor {
                     finalText = LocalLLMPostProcessor.fallbackCorrectionText(
                         for: fallbackRawText,
                         vocabulary: promptConfiguration.vocabulary,
-                        punctuationStyle: punctuationStyle
+                        punctuationStyle: punctuationStyle,
+                        activeAppBundleID: promptConfiguration.activeAppBundleID
                     )
                 }
                 timings.append(TraceTiming(
@@ -967,7 +969,8 @@ actor RemoteLLMPostProcessor {
             } else {
                 vocabularyNormalized = LocalLLMPostProcessor.applyCorrectionVocabularyNormalizations(
                     to: cleaned,
-                    vocabulary: promptConfiguration.vocabulary
+                    vocabulary: promptConfiguration.vocabulary,
+                    activeAppBundleID: promptConfiguration.activeAppBundleID
                 )
             }
             let finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
