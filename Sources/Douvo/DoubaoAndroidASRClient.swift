@@ -1377,6 +1377,7 @@ struct AndroidASRTranscriptAssembler {
         if let activeSegment {
             visibleSegments.append(activeSegment)
         }
+        let committedText = joinedSegmentText(committedSegments.map(\.text))
         var metadata = result.metadata
         metadata["android_assembled_segments"] = String(visibleSegments.count)
         metadata["android_assembled_segment_ids"] = visibleSegments.map(\.id).joined(separator: ",")
@@ -1385,7 +1386,7 @@ struct AndroidASRTranscriptAssembler {
         metadata["android_ime_active_segment_id"] = activeSegment?.id ?? ""
         metadata["android_ime_active_range"] = segmentRange(activeSegment)
         metadata["android_ime_active_chars"] = String(activeSegment?.text.count ?? 0)
-        metadata["android_ime_committed_chars"] = String(joinedSegmentText(committedSegments.map(\.text)).count)
+        metadata["android_ime_committed_chars"] = String(committedText.count)
         metadata["android_ime_active_rewrite_count"] = String(activeRewriteCount)
         metadata["android_ime_active_commit_count"] = String(activeCommitCount)
         metadata["android_overlapped_segment_update_count"] = String(overlappedSegmentUpdateCount)
@@ -1396,7 +1397,8 @@ struct AndroidASRTranscriptAssembler {
             segmentCount: result.segmentCount,
             isFinal: result.isFinal,
             metadata: metadata,
-            segments: visibleSegments
+            segments: visibleSegments,
+            stablePrefix: committedText.isEmpty ? nil : committedText
         )
     }
 

@@ -111,6 +111,8 @@ final class TranscriptionManager {
     private var translationSessionActive = false
     private var activeContextSnapshot = DictationContextSnapshot.empty
     private var holdRecordingStartedAt: TimeInterval?
+    private var recordingStartedAt: TimeInterval?
+    private var incrementalRevisionCoordinator: IncrementalRevisionCoordinator?
     private static let maxASRResultSummarySamples = 12
     private let minimumHoldRecordingDuration: TimeInterval = 0.45
     // After the user stops, wait this long with no new results before submitting.
@@ -327,6 +329,21 @@ final class TranscriptionManager {
         if appState.recordingState == .starting {
             tryTransitionToRecording(trigger: "asr_result")
         }
+        if !awaitingFinalResult,
+           !translationSessionActive,
+           selectionEditTarget == nil,
+           let coordinator = incrementalRevisionCoordinator,
+           let startedAt = recordingStartedAt {
+            let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+            let stablePrefix = result.stablePrefix
+            Task {
+                await coordinator.handleUpdate(
+                    fullText: acceptedText,
+                    nativeStablePrefix: stablePrefix,
+                    elapsedSeconds: elapsed
+                )
+            }
+        }
         // While finishing, keep waiting for the recognizer to catch up on the
         // tail of the audio. Each new result means it is still producing output,
         // so push the quiet-completion deadline out instead of submitting early.
@@ -453,6 +470,7 @@ final class TranscriptionManager {
             }
             translationSessionActive = true
             selectionEditTarget = nil
+            cancelIncrementalRevision()
             appState.overlayMode = .translation
             appState.errorMessage = nil
             transcriptionTrace?.event("translation.requested", metadata: [
@@ -531,6 +549,8 @@ final class TranscriptionManager {
         selectionEditTarget = nil
         translationSessionActive = false
         activeContextSnapshot = .empty
+        recordingStartedAt = startupStartedAt
+        cancelIncrementalRevision()
         appState.overlayMode = .dictation
         appState.transcript = ""
         appState.errorMessage = nil
@@ -694,6 +714,18 @@ final class TranscriptionManager {
                     activeAppBundleID: environmentSnapshot.activeAppBundleID
                 )
                 self.activeContextSnapshot = contextSnapshot
+                if selection.providers.count == 1,
+                   let provider = selection.sortedProviders.first,
+                   provider.supportsIncrementalRevision,
+                   self.selectionEditTarget == nil,
+                   !self.translationSessionActive,
+                   let turnClient = await CorrectionPostProcessor.shared.makeIncrementalTurnClient() {
+                    let promptConfig = LocalLLMPromptConfiguration.current.withContextSnapshot(contextSnapshot)
+                    self.incrementalRevisionCoordinator = IncrementalRevisionCoordinator(
+                        turnClient: turnClient,
+                        promptConfiguration: promptConfig
+                    )
+                }
                 let androidContext = AndroidASRContextBuilder.make(
                     snapshot: contextSnapshot,
                     includeContext: selection.usesAndroidASR && AndroidASRSettingsStore.sendContext
@@ -840,6 +872,7 @@ final class TranscriptionManager {
         isCompletingTranscription = false
         selectionEditTarget = nil
         translationSessionActive = false
+        cancelIncrementalRevision()
         appState.overlayMode = .dictation
         completionTask?.cancel()
         completionTask = nil
@@ -875,6 +908,8 @@ final class TranscriptionManager {
                 transcriptionTrace?.set("asr.\(provider).final_text", providerText)
                 transcriptionTrace?.set("asr.\(provider).final_chars", providerText.count)
             }
+            let incrementalCoordinator = incrementalRevisionCoordinator
+            incrementalRevisionCoordinator = nil
             isCompletingTranscription = true
             completionTask?.cancel()
             completionTask = Task { @MainActor [weak self] in
@@ -882,16 +917,35 @@ final class TranscriptionManager {
                 let finalText: String
                 var correctionOutcome: String = ""
                 do {
-                    let promptConfig = (
-                        correctionRequest.promptConfiguration ?? LocalLLMPromptConfiguration.current
-                    ).withContextSnapshot(self.activeContextSnapshot)
-                    let result = try await CorrectionPostProcessor.shared.correctedTextWithTrace(
-                        for: correctionRequest.promptText,
-                        requiresEnabled: true,
-                        promptConfiguration: promptConfig,
-                        generationProfile: correctionRequest.generationProfile,
-                        fallbackText: correctionRequest.fallbackText
-                    )
+                    var incrementalResult: LocalLLMPostprocessResult?
+                    if correctionRequest.inputMode == "single",
+                       let incrementalCoordinator {
+                        switch await incrementalCoordinator.finalize(finalRawText: correctionRequest.promptText) {
+                        case .completed(let result):
+                            incrementalResult = result
+                        case .fallback(let reason, let backgroundTurns):
+                            self.transcriptionTrace?.set("correction.incremental_outcome", reason)
+                            self.transcriptionTrace?.set("correction.incremental_background_turns", backgroundTurns)
+                        }
+                    } else if let incrementalCoordinator {
+                        await incrementalCoordinator.cancel()
+                    }
+
+                    let result: LocalLLMPostprocessResult
+                    if let incrementalResult {
+                        result = incrementalResult
+                    } else {
+                        let promptConfig = (
+                            correctionRequest.promptConfiguration ?? LocalLLMPromptConfiguration.current
+                        ).withContextSnapshot(self.activeContextSnapshot)
+                        result = try await CorrectionPostProcessor.shared.correctedTextWithTrace(
+                            for: correctionRequest.promptText,
+                            requiresEnabled: true,
+                            promptConfiguration: promptConfig,
+                            generationProfile: correctionRequest.generationProfile,
+                            fallbackText: correctionRequest.fallbackText
+                        )
+                    }
                     self.transcriptionTrace?.addTimings(result.timings)
                     for (key, value) in result.metadata {
                         self.transcriptionTrace?.set("correction.\(key)", value)
@@ -1112,6 +1166,7 @@ final class TranscriptionManager {
         isCompletingTranscription = false
         selectionEditTarget = nil
         translationSessionActive = false
+        cancelIncrementalRevision()
         appState.overlayMode = .dictation
         completionTask = nil
         appState.transcriptHistory = TranscriptHistoryStore.record(finalText)
@@ -1484,7 +1539,16 @@ final class TranscriptionManager {
         resetToIdle(after: 2)
     }
 
+    private func cancelIncrementalRevision() {
+        guard let coordinator = incrementalRevisionCoordinator else { return }
+        incrementalRevisionCoordinator = nil
+        Task {
+            await coordinator.cancel()
+        }
+    }
+
     private func cancelActiveSession() {
+        cancelIncrementalRevision()
         sessionStartTask?.cancel()
         sessionStartTask = nil
         let session = transcriptionSession

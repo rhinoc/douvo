@@ -287,10 +287,11 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
             }
         }
         let text = stableResultText + temporaryResultText
+        let stablePrefix = stableResultText.isEmpty ? nil : stableResultText
         if !text.isEmpty {
             fputs("Chatterfly ASR result chars=\(text.count) final=\(update.isFinal)\n", stderr)
             callback { [weak self] in
-                self?.onResult?(Self.makeResult(text: text, isFinal: update.isFinal))
+                self?.onResult?(Self.makeResult(text: text, stablePrefix: stablePrefix, isFinal: update.isFinal))
             }
         }
         if isStopping && update.isFinal {
@@ -506,7 +507,11 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
         return nil
     }
 
-    private static func makeResult(text: String, isFinal: Bool) -> ASRRecognitionResult {
+    private static func makeResult(
+        text: String,
+        stablePrefix: String?,
+        isFinal: Bool
+    ) -> ASRRecognitionResult {
         ASRRecognitionResult(
             text: text,
             provider: "chatterfly",
@@ -514,7 +519,8 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
             segmentCount: text.isEmpty ? 0 : 1,
             isFinal: isFinal,
             metadata: ["chatterfly_source": "native_websocket"],
-            segments: []
+            segments: [],
+            stablePrefix: stablePrefix
         )
     }
 

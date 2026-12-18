@@ -17,6 +17,27 @@ struct ASRRecognitionResult: Sendable {
     let isFinal: Bool
     let metadata: [String: String]
     let segments: [ASRRecognitionSegment]
+    let stablePrefix: String?
+
+    init(
+        text: String,
+        provider: String,
+        kind: String,
+        segmentCount: Int,
+        isFinal: Bool,
+        metadata: [String: String],
+        segments: [ASRRecognitionSegment],
+        stablePrefix: String? = nil
+    ) {
+        self.text = text
+        self.provider = provider
+        self.kind = kind
+        self.segmentCount = segmentCount
+        self.isFinal = isFinal
+        self.metadata = metadata
+        self.segments = segments
+        self.stablePrefix = stablePrefix
+    }
 
     static func web(_ text: String) -> ASRRecognitionResult {
         ASRRecognitionResult(
@@ -26,7 +47,8 @@ struct ASRRecognitionResult: Sendable {
             segmentCount: text.isEmpty ? 0 : 1,
             isFinal: false,
             metadata: [:],
-            segments: []
+            segments: [],
+            stablePrefix: nil
         )
     }
 
@@ -36,7 +58,8 @@ struct ASRRecognitionResult: Sendable {
         segmentCount: Int,
         isFinal: Bool,
         metadata: [String: String],
-        segments: [ASRRecognitionSegment]
+        segments: [ASRRecognitionSegment],
+        stablePrefix: String? = nil
     ) -> ASRRecognitionResult {
         ASRRecognitionResult(
             text: text,
@@ -45,7 +68,8 @@ struct ASRRecognitionResult: Sendable {
             segmentCount: segmentCount,
             isFinal: isFinal,
             metadata: metadata,
-            segments: segments
+            segments: segments,
+            stablePrefix: stablePrefix
         )
     }
 
@@ -62,7 +86,8 @@ struct ASRRecognitionResult: Sendable {
             segmentCount: text.isEmpty ? 0 : 1,
             isFinal: isFinal,
             metadata: metadata,
-            segments: []
+            segments: [],
+            stablePrefix: nil
         )
     }
 }
