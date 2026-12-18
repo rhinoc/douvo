@@ -392,6 +392,18 @@ enum KeychainCredentialError: LocalizedError {
 actor CorrectionPostProcessor {
     static let shared = CorrectionPostProcessor()
 
+    func prewarmForRecording() async {
+        guard LocalLLMPostProcessor.isCorrectionEnabled else { return }
+        switch CorrectionSettingsStore.backend {
+        case .local:
+            await LocalLLMPostProcessor.shared.prewarmSystemPrefixIfLoaded()
+        case .remote:
+            await RemoteLLMPostProcessor.shared.prewarmConnection(
+                configuration: RemoteLLMSettingsStore.currentConfiguration
+            )
+        }
+    }
+
     func correctedTextWithTrace(
         for rawText: String,
         requiresEnabled: Bool,
@@ -429,6 +441,58 @@ actor RemoteLLMPostProcessor {
     static let shared = RemoteLLMPostProcessor()
 
     private static let bodyPreviewLimit = 240
+    private static let prewarmCooldownSeconds: TimeInterval = 30
+    private static let prewarmTimeoutSeconds: TimeInterval = 3
+
+    private var lastPrewarmByHost: [String: TimeInterval] = [:]
+
+    func prewarmConnection(
+        configuration: RemoteLLMConfiguration,
+        session: URLSession = .shared,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) async {
+        guard configuration.isConfigured,
+              let url = Self.prewarmURL(from: configuration.baseURL),
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return
+        }
+
+        if let lastTime = lastPrewarmByHost[host],
+           now - lastTime < Self.prewarmCooldownSeconds {
+            return
+        }
+        lastPrewarmByHost[host] = now
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = Self.prewarmTimeoutSeconds
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        let started = Self.now()
+        do {
+            _ = try await session.data(for: request)
+            AppLog.info("Remote LLM connection prewarmed host=\(host) ms=\(Self.milliseconds(since: started))")
+        } catch {
+            // Best-effort TCP/TLS warmup; failures are non-fatal.
+            AppLog.info("Remote LLM connection prewarm finished host=\(host) ms=\(Self.milliseconds(since: started))")
+        }
+    }
+
+    static func prewarmURL(from baseURL: String) -> URL? {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return url
+    }
 
     func validate(configuration: RemoteLLMConfiguration) async throws -> String {
         guard configuration.isConfigured else {
@@ -444,6 +508,18 @@ actor RemoteLLMPostProcessor {
                 maxTokens: 8
             )
         )
+    }
+
+    func prewarmForRecording() async {
+        guard LocalLLMPostProcessor.isCorrectionEnabled else { return }
+        switch CorrectionSettingsStore.backend {
+        case .local:
+            await LocalLLMPostProcessor.shared.prewarmSystemPrefixIfLoaded()
+        case .remote:
+            await RemoteLLMPostProcessor.shared.prewarmConnection(
+                configuration: RemoteLLMSettingsStore.currentConfiguration
+            )
+        }
     }
 
     func correctedTextWithTrace(

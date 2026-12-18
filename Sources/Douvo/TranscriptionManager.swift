@@ -721,6 +721,9 @@ final class TranscriptionManager {
                     androidContext: androidContext,
                     androidVocabulary: androidVocabulary
                 )
+                Task.detached(priority: .utility) {
+                    await CorrectionPostProcessor.shared.prewarmForRecording()
+                }
             } catch {
                 AppLog.error("Session start failed: \(error)")
                 await MainActor.run {
@@ -1517,7 +1520,7 @@ final class TranscriptionManager {
 
         return LocalLLMPromptConfiguration(
             systemPromptTemplate: systemPrompt,
-            userPromptTemplate: """
+            userPromptTemplate: LocalLLMSettingsStore.dynamicContextUserPromptPrefix + """
             多路 ASR 输入：
             {{original}}
 

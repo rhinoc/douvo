@@ -438,6 +438,18 @@ struct LocalLLMGenerationProfile: Sendable {
     }
 }
 
+struct LocalLLMPrefixCacheKey: Hashable, Sendable {
+    let model: LocalLLMModel
+    let instructions: String
+    let enableThinking: Bool
+}
+
+enum LocalLLMPrefixCacheStatus: String, Sendable {
+    case hit
+    case miss
+    case fallback
+}
+
 actor LocalLLMPostProcessor {
     static let shared = LocalLLMPostProcessor()
     typealias ProgressHandler = @Sendable (Double) -> Void
@@ -460,7 +472,31 @@ actor LocalLLMPostProcessor {
         }
     }
 
+    private final class PrefixCacheBox: @unchecked Sendable {
+        let caches: [KVCache]
+
+        init(_ caches: [KVCache]) {
+            self.caches = caches
+        }
+    }
+
+    private struct CachedSystemPrefix {
+        let key: LocalLLMPrefixCacheKey
+        let prefixTokens: [Int]
+        let cacheBox: PrefixCacheBox
+    }
+
+    private struct GenerationOutput {
+        let text: String
+        let prefixCacheStatus: LocalLLMPrefixCacheStatus
+        let prefixCacheTokens: Int
+    }
+
+    private static let prefixSentinelA = "__DOUVO_PREFIX_SENTINEL_A__"
+    private static let prefixSentinelB = "__DOUVO_PREFIX_SENTINEL_B__"
+
     private var states: [LocalLLMModel: State] = [:]
+    private var cachedSystemPrefix: CachedSystemPrefix?
     private var runtimeUnavailableReason: String?
 
     private init() {
@@ -671,9 +707,10 @@ actor LocalLLMPostProcessor {
             AppLog.info("Local LLM postprocess start model=\(model.repositoryID) inputChars=\(input.count)")
             let generateStart = Self.now()
             Self.logMLXMemory(reason: "generation_start")
-            let response: String
+            let generationOutput: GenerationOutput
             do {
-                response = try await Self.generateResponse(
+                generationOutput = try await generateResponse(
+                    model: model,
                     container: container,
                     instructions: instructions,
                     userPrompt: userPrompt,
@@ -683,6 +720,9 @@ actor LocalLLMPostProcessor {
                 Self.reclaimMLXCache(reason: "generation_failed")
                 throw error
             }
+            let response = generationOutput.text
+            traceMetadata["prefix_cache"] = generationOutput.prefixCacheStatus.rawValue
+            traceMetadata["prefix_cache_tokens"] = String(generationOutput.prefixCacheTokens)
             Self.reclaimMLXCache(reason: "generation_complete")
             debugInfo = LocalLLMPostprocessDebugInfo(
                 systemPrompt: instructions,
@@ -693,7 +733,11 @@ actor LocalLLMPostProcessor {
             timings.append(TraceTiming(
                 name: "correction.generate",
                 milliseconds: Self.milliseconds(since: generateStart),
-                metadata: ["response_chars": String(response.count)]
+                metadata: [
+                    "response_chars": String(response.count),
+                    "prefix_cache": generationOutput.prefixCacheStatus.rawValue,
+                    "prefix_cache_tokens": String(generationOutput.prefixCacheTokens)
+                ]
             ))
 
             let cleanStart = Self.now()
@@ -888,6 +932,7 @@ actor LocalLLMPostProcessor {
         let scheduleStart = Self.now()
         guard let cacheURL = model.cacheURL else {
             AppLog.info("Local LLM delete skipped for local directory model=\(model.repositoryID)")
+            invalidateSystemPrefixCache(for: model, reason: "delete_local_directory")
             let removedState = states.removeValue(forKey: model)
             if case .loading(_, let task) = removedState {
                 task.cancel()
@@ -911,6 +956,7 @@ actor LocalLLMPostProcessor {
             cleanupURL = nil
         }
 
+        invalidateSystemPrefixCache(for: model, reason: "delete_model")
         let removedState = states.removeValue(forKey: model)
         if case .loading(_, let task) = removedState {
             task.cancel()
@@ -942,6 +988,7 @@ actor LocalLLMPostProcessor {
     }
 
     func releaseAll(reason: String) {
+        invalidateSystemPrefixCache(reason: reason)
         let staleModels = Array(states.keys)
         guard !staleModels.isEmpty else { return }
 
@@ -1041,6 +1088,9 @@ actor LocalLLMPostProcessor {
     }
 
     private func releaseCachedModels(except retainedModel: LocalLLMModel, reason: String) {
+        if let cached = cachedSystemPrefix, cached.key.model != retainedModel {
+            invalidateSystemPrefixCache(reason: reason)
+        }
         let staleModels = states.keys.filter { $0 != retainedModel }
         guard !staleModels.isEmpty else { return }
 
@@ -1063,7 +1113,228 @@ actor LocalLLMPostProcessor {
         }
     }
 
-    private static func generateResponse(
+    func prewarmSystemPrefixIfLoaded(
+        model: LocalLLMModel = LocalLLMPostProcessor.configuredModel,
+        promptConfiguration: LocalLLMPromptConfiguration = .current,
+        generationProfile: LocalLLMGenerationProfile = .currentCorrection
+    ) async {
+        guard case .loaded(let container) = states[model] else { return }
+        guard Self.isStaticSystemPromptTemplate(promptConfiguration.systemPromptTemplate) else { return }
+        let effectiveProfile = Self.effectiveGenerationProfile(generationProfile, for: model)
+        let instructions = Self.instructions(
+            for: "",
+            configuration: promptConfiguration,
+            model: model
+        )
+        let key = LocalLLMPrefixCacheKey(
+            model: model,
+            instructions: instructions,
+            enableThinking: effectiveProfile.reasoningMode.modelEnableThinking
+        )
+        if cachedSystemPrefix?.key == key {
+            return
+        }
+        let started = Self.now()
+        do {
+            if let built = try await Self.buildSystemPrefixCache(
+                container: container,
+                key: key,
+                additionalContext: effectiveProfile.additionalContext,
+                parameters: GenerateParameters(maxTokens: effectiveProfile.maxTokens, temperature: 0)
+            ) {
+                cachedSystemPrefix = built
+                AppLog.info("Local LLM prefix cache prewarmed model=\(model.repositoryID) tokens=\(built.prefixTokens.count) ms=\(Self.milliseconds(since: started))")
+            }
+        } catch {
+            AppLog.info("Local LLM prefix cache prewarm skipped model=\(model.repositoryID) error=\(error.localizedDescription)")
+        }
+    }
+
+    private func invalidateSystemPrefixCache(for model: LocalLLMModel? = nil, reason: String) {
+        guard let cached = cachedSystemPrefix else { return }
+        if let model, cached.key.model != model {
+            return
+        }
+        cachedSystemPrefix = nil
+        AppLog.info("Local LLM prefix cache invalidated model=\(cached.key.model.repositoryID) reason=\(reason)")
+    }
+
+    private func generateResponse(
+        model: LocalLLMModel,
+        container: ModelContainer,
+        instructions: String,
+        userPrompt: String,
+        generationProfile: LocalLLMGenerationProfile
+    ) async throws -> GenerationOutput {
+        let parameters = GenerateParameters(
+            maxTokens: generationProfile.maxTokens,
+            temperature: 0
+        )
+        let key = LocalLLMPrefixCacheKey(
+            model: model,
+            instructions: instructions,
+            enableThinking: generationProfile.reasoningMode.modelEnableThinking
+        )
+
+        let prefix: CachedSystemPrefix?
+        let status: LocalLLMPrefixCacheStatus
+        if let existing = cachedSystemPrefix, existing.key == key {
+            prefix = existing
+            status = .hit
+        } else {
+            let built = try? await Self.buildSystemPrefixCache(
+                container: container,
+                key: key,
+                additionalContext: generationProfile.additionalContext,
+                parameters: parameters
+            )
+            if let built {
+                cachedSystemPrefix = built
+                prefix = built
+                status = .miss
+            } else {
+                prefix = nil
+                status = .fallback
+            }
+        }
+
+        if let prefix,
+           let cachedResponse = try await Self.generateWithPrefixCache(
+               container: container,
+               prefix: prefix,
+               instructions: instructions,
+               userPrompt: userPrompt,
+               additionalContext: generationProfile.additionalContext,
+               parameters: parameters
+           ) {
+            return GenerationOutput(
+                text: cachedResponse,
+                prefixCacheStatus: status,
+                prefixCacheTokens: prefix.prefixTokens.count
+            )
+        }
+
+        let fallbackResponse = try await Self.generateResponseCold(
+            container: container,
+            instructions: instructions,
+            userPrompt: userPrompt,
+            generationProfile: generationProfile
+        )
+        return GenerationOutput(
+            text: fallbackResponse,
+            prefixCacheStatus: .fallback,
+            prefixCacheTokens: 0
+        )
+    }
+
+    private static func buildSystemPrefixCache(
+        container: ModelContainer,
+        key: LocalLLMPrefixCacheKey,
+        additionalContext: [String: any Sendable]?,
+        parameters: GenerateParameters
+    ) async throws -> CachedSystemPrefix? {
+        guard !key.instructions.isEmpty else { return nil }
+        let result: (tokens: [Int], cacheBox: PrefixCacheBox)? = try await container.perform { context in
+            let messagesA: [[String: any Sendable]] = [
+                ["role": "system", "content": key.instructions],
+                ["role": "user", "content": Self.prefixSentinelA]
+            ]
+            let messagesB: [[String: any Sendable]] = [
+                ["role": "system", "content": key.instructions],
+                ["role": "user", "content": Self.prefixSentinelB]
+            ]
+            let tokensA = try context.tokenizer.applyChatTemplate(
+                messages: messagesA,
+                tools: nil,
+                additionalContext: additionalContext
+            )
+            let tokensB = try context.tokenizer.applyChatTemplate(
+                messages: messagesB,
+                tools: nil,
+                additionalContext: additionalContext
+            )
+            let prefixTokens = Self.longestCommonTokenPrefix(tokensA, tokensB)
+            guard !prefixTokens.isEmpty else { return nil }
+
+            let cache = context.model.newCache(parameters: parameters)
+            let input = LMInput(tokens: MLXArray(prefixTokens))
+            switch try context.model.prepare(input, cache: cache, windowSize: parameters.prefillStepSize) {
+            case .tokens(let remainder):
+                let stepResult = context.model(remainder[text: .newAxis], cache: cache, state: nil)
+                eval(stepResult.logits)
+            case .logits(let prepared):
+                eval(prepared.logits)
+            }
+            eval(cache)
+            return (prefixTokens, PrefixCacheBox(cache))
+        }
+        guard let result else { return nil }
+        return CachedSystemPrefix(
+            key: key,
+            prefixTokens: result.tokens,
+            cacheBox: result.cacheBox
+        )
+    }
+
+    private static func generateWithPrefixCache(
+        container: ModelContainer,
+        prefix: CachedSystemPrefix,
+        instructions: String,
+        userPrompt: String,
+        additionalContext: [String: any Sendable]?,
+        parameters: GenerateParameters
+    ) async throws -> String? {
+        let streamAndTask: (AsyncStream<Generation>, Task<Void, Never>)? = try await container.perform { context in
+            let messages: [[String: any Sendable]] = [
+                ["role": "system", "content": instructions],
+                ["role": "user", "content": userPrompt]
+            ]
+            let fullTokens = try context.tokenizer.applyChatTemplate(
+                messages: messages,
+                tools: nil,
+                additionalContext: additionalContext
+            )
+            guard fullTokens.count > prefix.prefixTokens.count,
+                  fullTokens.starts(with: prefix.prefixTokens)
+            else {
+                return nil
+            }
+            let suffixTokens = Array(fullTokens.dropFirst(prefix.prefixTokens.count))
+            let clonedCache = prefix.cacheBox.caches.map { $0.copy() }
+            let input = LMInput(tokens: MLXArray(suffixTokens))
+            let iterator = try TokenIterator(
+                input: input,
+                model: context.model,
+                cache: clonedCache,
+                parameters: parameters
+            )
+            return MLXLMCommon.generateTask(
+                promptTokenCount: suffixTokens.count,
+                modelConfiguration: context.configuration,
+                tokenizer: context.tokenizer,
+                iterator: iterator
+            )
+        }
+        guard let (stream, task) = streamAndTask else {
+            return nil
+        }
+
+        var output = ""
+        for await item in stream {
+            if Task.isCancelled {
+                task.cancel()
+                break
+            }
+            if let chunk = item.chunk {
+                output += chunk
+            }
+        }
+        await task.value
+        try Task.checkCancellation()
+        return output
+    }
+
+    private static func generateResponseCold(
         container: ModelContainer,
         instructions: String,
         userPrompt: String,
@@ -1079,6 +1350,27 @@ actor LocalLLMPostProcessor {
             additionalContext: generationProfile.additionalContext
         )
         return try await session.respond(to: userPrompt)
+    }
+
+    static func longestCommonTokenPrefix(_ lhs: [Int], _ rhs: [Int]) -> [Int] {
+        let limit = min(lhs.count, rhs.count)
+        var length = 0
+        while length < limit, lhs[length] == rhs[length] {
+            length += 1
+        }
+        return Array(lhs.prefix(length))
+    }
+
+    static func isStaticSystemPromptTemplate(_ template: String) -> Bool {
+        let dynamicVariables = ["original", "vocabularies", "environment_context", "recent_dictation_context"]
+        for variable in dynamicVariables {
+            if template.contains("{{\(variable)}}")
+                || template.contains("{{ \(variable) }}")
+                || template.contains("#if \(variable)") {
+                return false
+            }
+        }
+        return true
     }
 
     private static func reclaimMLXCache(reason: String) {
