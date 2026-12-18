@@ -6,6 +6,8 @@ using namespace metal;
 
 struct DouvoGPTUniforms {
     float2 resolution;
+    float2 flow1;
+    float2 flow2;
     float time;
     float phase;
     float activity;
@@ -14,7 +16,8 @@ struct DouvoGPTUniforms {
     float highBand;
     float isActive;
     float isThinking;
-    float2 padding;
+    float rotCos;
+    float rotSin;
 };
 
 struct DouvoGPTVertexOut {
@@ -36,8 +39,9 @@ vertex DouvoGPTVertexOut douvoGPTFullscreenVertex(uint vertexID [[vertex_id]]) {
 }
 
 static float2 douvoGPTGradHash(float2 p) {
-    p = float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)));
-    return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
+    float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return -1.0 + 2.0 * fract((p3.xx + p3.yz) * p3.zy);
 }
 
 static float douvoGPTPerlin(float2 p) {
@@ -51,11 +55,23 @@ static float douvoGPTPerlin(float2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 0.5 + 0.5;
 }
 
+static float douvoGPTWarpFBM(float2 p) {
+    float value = 0.0;
+    float amplitude = 0.5714286;
+    float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
+    for (int octave = 0; octave < 3; ++octave) {
+        value += amplitude * douvoGPTPerlin(p);
+        p = rot * p * 1.98 + float2(13.7, 29.3);
+        amplitude *= 0.5;
+    }
+    return value;
+}
+
 static float douvoGPTCloudFBM(float2 p) {
     float value = 0.0;
-    float amplitude = 0.52;
+    float amplitude = 0.535;
     float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
-    for (int octave = 0; octave < 5; ++octave) {
+    for (int octave = 0; octave < 4; ++octave) {
         value += amplitude * douvoGPTPerlin(p);
         p = rot * p * 1.98 + float2(13.7, 29.3);
         amplitude *= 0.5;
@@ -82,9 +98,8 @@ fragment float4 douvoGPTOrbFragment(
     float2 p = (uv - 0.5) * float2(min(aspect, 2.6), 1.0);
 
     // Gentle orbital sway in Thinking mode; calm horizon drift when listening/speaking.
-    float rotAng = mix(sin(ph * 0.22) * 0.06, sin(ph * 0.35) * 0.22, thinking);
-    float cR = cos(rotAng);
-    float sR = sin(rotAng);
+    float cR = uniforms.rotCos;
+    float sR = uniforms.rotSin;
     float2 pr = float2(p.x * cR - p.y * sR, p.x * sR + p.y * cR);
 
     // Subtle spherical-lens UV wrap near edges so clouds curve softly around the orb/capsule.
@@ -93,13 +108,13 @@ fragment float4 douvoGPTOrbFragment(
     float2 lensP = pr * (1.0 + 0.14 * r2);
 
     // Dual parallax cloud strata with gentle domain warp for sweeping cumulus billows.
-    float2 flow1 = float2(-ph * 0.20, -sin(ph * 0.32) * 0.10);
-    float2 flow2 = float2(ph * 0.13 + 2.4, cos(ph * 0.26) * 0.08);
+    float2 flow1 = uniforms.flow1;
+    float2 flow2 = uniforms.flow2;
 
     float2 sampleP = lensP * 1.15 + flow1;
     float2 warp = float2(
-        douvoGPTCloudFBM(sampleP * 0.85 + flow2) - 0.5,
-        douvoGPTCloudFBM(sampleP * 0.85 + float2(4.1, 2.7) - flow1 * 0.7) - 0.5
+        douvoGPTWarpFBM(sampleP * 0.85 + flow2) - 0.5,
+        douvoGPTWarpFBM(sampleP * 0.85 + float2(4.1, 2.7) - flow1 * 0.7) - 0.5
     );
     float baseCloud = douvoGPTCloudFBM(sampleP + warp * (0.85 + 0.35 * act));
     float puffCloud = douvoGPTCloudFBM(lensP * 1.95 + warp * 0.55 - flow1 * 1.4);
