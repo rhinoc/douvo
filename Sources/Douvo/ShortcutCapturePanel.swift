@@ -1073,7 +1073,7 @@ private struct SettingsPanelView: View {
                         .labelsHidden()
                         .id(model.selectedLanguage)
                         .pickerStyle(.segmented)
-                        .frame(width: 220, alignment: .trailing)
+                        .frame(width: Self.settingsRowContentWidth, alignment: .trailing)
                     }
 
                     settingsDivider()

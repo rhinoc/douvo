@@ -32,6 +32,7 @@ enum OverlayAppearanceStore {
     enum WaveformStyle: String, CaseIterable, Identifiable {
         case capsules
         case dots
+        case particles
         case siri
         case gpt
 
@@ -45,6 +46,8 @@ enum OverlayAppearanceStore {
                 self = .capsules
             case "dots":
                 self = .dots
+            case "particles", "helix":
+                self = .particles
             case "gpt":
                 self = .gpt
             default:
@@ -58,6 +61,8 @@ enum OverlayAppearanceStore {
                 L10n.text(en: "Bars", zh: "条形")
             case .dots:
                 L10n.text(en: "Dots", zh: "点阵")
+            case .particles:
+                L10n.text(en: "Helix", zh: "粒子")
             case .siri:
                 "Siri"
             case .gpt:

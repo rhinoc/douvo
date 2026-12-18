@@ -5,8 +5,24 @@ import SwiftUI
 
 struct GPTFluidOrbView: NSViewRepresentable {
     let activity: CGFloat
+    let bands: AudioBandLevels
     let isActive: Bool
+    let isThinking: Bool
     let animatesMotion: Bool
+
+    init(
+        activity: CGFloat,
+        bands: AudioBandLevels = .zero,
+        isActive: Bool,
+        isThinking: Bool = false,
+        animatesMotion: Bool
+    ) {
+        self.activity = activity
+        self.bands = bands
+        self.isActive = isActive
+        self.isThinking = isThinking
+        self.animatesMotion = animatesMotion
+    }
 
     func makeCoordinator() -> GPTFluidOrbRenderer {
         GPTFluidOrbRenderer()
@@ -24,12 +40,12 @@ struct GPTFluidOrbView: NSViewRepresentable {
         view.autoResizeDrawable = true
         view.sampleCount = 4
         Self.configureTransparentLayer(for: view)
-        context.coordinator.update(activity: activity, isActive: isActive)
+        context.coordinator.update(activity: activity, bands: bands, isActive: isActive, isThinking: isThinking)
         return view
     }
 
     func updateNSView(_ view: MTKView, context: Context) {
-        context.coordinator.update(activity: activity, isActive: isActive)
+        context.coordinator.update(activity: activity, bands: bands, isActive: isActive, isThinking: isThinking)
         view.isPaused = !animatesMotion
         if !animatesMotion {
             view.draw()
@@ -44,12 +60,17 @@ struct GPTFluidOrbView: NSViewRepresentable {
     }
 }
 
-private struct GPTFluidOrbUniforms {
+struct GPTFluidOrbUniforms {
     var resolution: SIMD2<Float>
     var time: Float
+    var phase: Float
     var activity: Float
+    var lowBand: Float
+    var midBand: Float
+    var highBand: Float
     var isActive: Float
-    var padding: Float = 0
+    var isThinking: Float
+    var padding: SIMD2<Float> = .zero
 }
 
 final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
@@ -58,8 +79,19 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue?
     private let pipeline: MTLRenderPipelineState?
     private let startTime = CACurrentMediaTime()
-    private var activity: Float = 0
-    private var isActive: Float = 0
+    private var lastFrameTime: CFTimeInterval?
+    private var phase: Float = 0
+
+    private var targetActivity: Float = 0
+    private var targetBands: AudioBandLevels = .zero
+    private var targetIsActive: Float = 0
+    private var targetIsThinking: Float = 0
+
+    private var smoothedActivity: Float = 0
+    private var smoothedLow: Float = 0
+    private var smoothedMid: Float = 0
+    private var smoothedHigh: Float = 0
+    private var smoothedThinking: Float = 0
 
     override init() {
         let device = MTLCreateSystemDefaultDevice()
@@ -69,9 +101,11 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
-    func update(activity: CGFloat, isActive: Bool) {
-        self.activity = Float(max(0, min(1, activity)))
-        self.isActive = isActive ? 1 : 0
+    func update(activity: CGFloat, bands: AudioBandLevels, isActive: Bool, isThinking: Bool) {
+        targetActivity = Float(max(0, min(1, activity)))
+        targetBands = bands
+        targetIsActive = isActive ? 1 : 0
+        targetIsThinking = isThinking ? 1 : 0
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -88,11 +122,38 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        let now = CACurrentMediaTime()
+        let dt: Float
+        if let lastFrameTime {
+            dt = Float(max(1.0 / 240.0, min(0.05, now - lastFrameTime)))
+        } else {
+            dt = 1.0 / 60.0
+        }
+        lastFrameTime = now
+
+        let actTau: Float = targetActivity > smoothedActivity ? 0.045 : 0.14
+        smoothedActivity += (targetActivity - smoothedActivity) * (1 - exp(-dt / actTau))
+        smoothedLow += (targetBands.low - smoothedLow) * (1 - exp(-dt / 0.08))
+        smoothedMid += (targetBands.mid - smoothedMid) * (1 - exp(-dt / 0.08))
+        smoothedHigh += (targetBands.high - smoothedHigh) * (1 - exp(-dt / 0.07))
+        smoothedThinking += (targetIsThinking - smoothedThinking) * (1 - exp(-dt / 0.16))
+
+        let effectiveActivity = smoothedActivity * (1 - smoothedThinking * 0.7)
+        phase += dt * (0.95 + effectiveActivity * 2.2 + smoothedThinking * 0.45)
+        if phase > 10_000 {
+            phase.formTruncatingRemainder(dividingBy: Float.pi * 2)
+        }
+
         var uniforms = GPTFluidOrbUniforms(
             resolution: SIMD2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
-            time: Float(CACurrentMediaTime() - startTime),
-            activity: activity,
-            isActive: isActive
+            time: Float(now - startTime),
+            phase: phase,
+            activity: effectiveActivity,
+            lowBand: smoothedLow * (1 - smoothedThinking),
+            midBand: smoothedMid * (1 - smoothedThinking),
+            highBand: smoothedHigh * (1 - smoothedThinking),
+            isActive: targetIsActive,
+            isThinking: smoothedThinking
         )
 
         commandEncoder.setRenderPipelineState(pipeline)
@@ -107,7 +168,7 @@ final class GPTFluidOrbRenderer: NSObject, MTKViewDelegate {
         commandBuffer.commit()
     }
 
-    private static func makePipeline(device: MTLDevice?) -> MTLRenderPipelineState? {
+    static func makePipeline(device: MTLDevice?) -> MTLRenderPipelineState? {
         guard
             let device,
             let sourceURL = DouvoResourceLocator.url(forResource: "GPTFluidOrbShaders", withExtension: "metal"),

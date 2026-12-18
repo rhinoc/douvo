@@ -63,6 +63,19 @@ struct AudioLevelVisualizer {
     private static let minimumDecibels: Float = -60
     private static let maximumDecibels: Float = -18
     private static let minimumRMS: Float = 0.000_001
+    static let silenceDecibels: Float = -96
+
+    static func decibels(fromRMS rms: Float) -> Float {
+        guard rms.isFinite, rms > 0 else { return silenceDecibels }
+        return max(silenceDecibels, 20 * log10f(max(rms, minimumRMS)))
+    }
+
+    static func approximateDecibels(fromLevel level: Float) -> Float {
+        let clamped = max(0, min(1, level))
+        guard clamped > 0.0001 else { return silenceDecibels }
+        let normalized = pow(clamped, 1 / 0.68)
+        return minimumDecibels + normalized * (maximumDecibels - minimumDecibels)
+    }
 
     static func level(fromRMS rms: Float) -> Float {
         guard rms.isFinite, rms > 0 else { return 0 }
@@ -80,6 +93,180 @@ struct AudioLevelVisualizer {
 
         let normalized = (clampedLevel - clampedNoiseFloor) / (1 - clampedNoiseFloor)
         return max(0, min(1, normalized))
+    }
+}
+
+struct AdaptiveVoiceEnvelope: Sendable {
+    private static let defaultInitialFloorDB: Float = -62
+    private static let defaultInitialPeakSpanDB: Float = 22
+    private static let minimumFloorDB: Float = -76
+    private static let maximumFloorDB: Float = -24
+    private static let minimumDynamicSpanDB: Float = 10
+    private static let minimumPeakHeadroomDB: Float = 14
+    private static let maximumPeakDB: Float = -6
+    private static let digitalSilenceCutoffDB: Float = -74
+    private static let defaultNoiseFloorSetting: Float = 0.2
+    private static let steadyWindowCapacity = 16
+    private static let steadySpreadThresholdDB: Float = 6.0
+
+    private(set) var roomFloorDB: Float
+    private(set) var speechPeakDB: Float
+    private var recentDBWindow: [Float] = []
+    private var recentDBWriteIndex = 0
+
+    init(initialFloorDB: Float = AdaptiveVoiceEnvelope.defaultInitialFloorDB) {
+        let clampedFloor = max(Self.minimumFloorDB, min(Self.maximumFloorDB, initialFloorDB))
+        self.roomFloorDB = clampedFloor
+        self.speechPeakDB = min(Self.maximumPeakDB, clampedFloor + Self.defaultInitialPeakSpanDB)
+    }
+
+    mutating func reset(initialFloorDB: Float = AdaptiveVoiceEnvelope.defaultInitialFloorDB) {
+        let clampedFloor = max(Self.minimumFloorDB, min(Self.maximumFloorDB, initialFloorDB))
+        roomFloorDB = clampedFloor
+        speechPeakDB = min(Self.maximumPeakDB, clampedFloor + Self.defaultInitialPeakSpanDB)
+        recentDBWindow.removeAll(keepingCapacity: true)
+        recentDBWriteIndex = 0
+    }
+
+    mutating func step(
+        decibels rawDecibels: Float,
+        dt rawDT: Float,
+        noiseFloorSetting: Float = AdaptiveVoiceEnvelope.defaultNoiseFloorSetting
+    ) -> Float {
+        let dt = max(0.004, min(0.25, rawDT.isFinite ? rawDT : (1 / 31.25)))
+        let db = rawDecibels.isFinite ? rawDecibels : AudioLevelVisualizer.silenceDecibels
+
+        guard db > Self.digitalSilenceCutoffDB else {
+            roomFloorDB += (Self.minimumFloorDB - roomFloorDB) * (1 - exp(-dt / 0.35))
+            recentDBWindow.removeAll(keepingCapacity: true)
+            recentDBWriteIndex = 0
+            return 0
+        }
+
+        if recentDBWindow.count < Self.steadyWindowCapacity {
+            recentDBWindow.append(db)
+        } else {
+            recentDBWindow[recentDBWriteIndex] = db
+            recentDBWriteIndex = (recentDBWriteIndex + 1) % Self.steadyWindowCapacity
+        }
+
+        let isSteadyAmbient: Bool
+        let windowMinDB: Float
+        if recentDBWindow.count == Self.steadyWindowCapacity,
+           let minVal = recentDBWindow.min(),
+           let maxVal = recentDBWindow.max()
+        {
+            windowMinDB = minVal
+            isSteadyAmbient = (maxVal - minVal) < Self.steadySpreadThresholdDB
+        } else {
+            windowMinDB = db
+            isSteadyAmbient = false
+        }
+
+        // Adapt quickly downward in quieter rooms, lock onto sustained steady ambient noise
+        // (low dB variance over ~0.5s), and move very slowly during dynamic speech.
+        if db < roomFloorDB {
+            roomFloorDB += (db - roomFloorDB) * (1 - exp(-dt / 0.18))
+        } else if db < roomFloorDB + 7.5 {
+            roomFloorDB += (db - roomFloorDB) * (1 - exp(-dt / 0.55))
+        } else if isSteadyAmbient, windowMinDB > roomFloorDB {
+            roomFloorDB += (windowMinDB - roomFloorDB) * (1 - exp(-dt / 0.30))
+        } else {
+            roomFloorDB += (db - roomFloorDB) * (1 - exp(-dt / 12.0))
+        }
+        roomFloorDB = max(Self.minimumFloorDB, min(Self.maximumFloorDB, roomFloorDB))
+
+        // Track active speaker peak so whispers and normal voices both occupy a crisp visible range.
+        let targetPeak = max(db, roomFloorDB + Self.minimumPeakHeadroomDB)
+        if targetPeak > speechPeakDB {
+            speechPeakDB += (targetPeak - speechPeakDB) * (1 - exp(-dt / 0.10))
+        } else {
+            speechPeakDB += (targetPeak - speechPeakDB) * (1 - exp(-dt / 1.8))
+        }
+        speechPeakDB = max(roomFloorDB + Self.minimumPeakHeadroomDB, min(Self.maximumPeakDB, speechPeakDB))
+
+        // Honor the user's "Ignore Noise" setting as a margin offset above the learned room floor.
+        let clampedSetting = max(0.05, min(0.45, noiseFloorSetting.isFinite ? noiseFloorSetting : Self.defaultNoiseFloorSetting))
+        let gateMarginDB = max(2.0, min(10.5, 4.5 + (clampedSetting - Self.defaultNoiseFloorSetting) * 18.0))
+        let gateFloor = roomFloorDB + gateMarginDB
+        let span = max(Self.minimumDynamicSpanDB, speechPeakDB - gateFloor)
+        let rawNorm = max(0, min(1, (db - gateFloor) / span))
+        guard rawNorm > 0 else { return 0 }
+
+        // Keep high peak-to-valley contrast so syllables stay crisp rather than flat-topping.
+        return pow(rawNorm, 0.92)
+    }
+}
+
+struct AudioBandLevels: Equatable, Sendable {
+    var low: Float
+    var mid: Float
+    var high: Float
+
+    static let zero = AudioBandLevels(low: 0, mid: 0, high: 0)
+
+    static func synthesized(from level: Float) -> AudioBandLevels {
+        let clamped = max(0, min(1, level))
+        return AudioBandLevels(
+            low: clamped,
+            mid: min(1, clamped * 0.85),
+            high: min(1, clamped * 0.65)
+        )
+    }
+
+    func normalized(noiseFloor: Float) -> AudioBandLevels {
+        AudioBandLevels(
+            low: AudioLevelVisualizer.normalizedVoiceLevel(from: low, noiseFloor: noiseFloor),
+            mid: AudioLevelVisualizer.normalizedVoiceLevel(from: mid, noiseFloor: noiseFloor),
+            high: AudioLevelVisualizer.normalizedVoiceLevel(from: high, noiseFloor: noiseFloor)
+        )
+    }
+}
+
+struct AudioBandAnalyzer {
+    // 16 kHz 1-pole crossover coefficients: ~350 Hz (low/mid) and ~2200 Hz (mid/high).
+    private static let lowPassAlpha: Float = 0.121
+    private static let midPassAlpha: Float = 0.463
+
+    private var lowState: Float = 0
+    private var midState: Float = 0
+
+    mutating func reset() {
+        lowState = 0
+        midState = 0
+    }
+
+    mutating func analyze(_ samples: [Float]) -> AudioBandLevels {
+        guard !samples.isEmpty else { return .zero }
+
+        var lowSumSq: Float = 0
+        var midSumSq: Float = 0
+        var highSumSq: Float = 0
+
+        for sample in samples {
+            let x = sample.isFinite ? sample : 0
+            lowState += Self.lowPassAlpha * (x - lowState)
+            midState += Self.midPassAlpha * (x - midState)
+
+            let low = lowState
+            let mid = midState - lowState
+            let high = x - midState
+
+            lowSumSq += low * low
+            midSumSq += mid * mid
+            highSumSq += high * high
+        }
+
+        let invCount = 1 / Float(samples.count)
+        let lowRMS = sqrtf(lowSumSq * invCount)
+        let midRMS = sqrtf(midSumSq * invCount) * 1.25
+        let highRMS = sqrtf(highSumSq * invCount) * 1.85
+
+        return AudioBandLevels(
+            low: AudioLevelVisualizer.level(fromRMS: lowRMS),
+            mid: AudioLevelVisualizer.level(fromRMS: midRMS),
+            high: AudioLevelVisualizer.level(fromRMS: highRMS)
+        )
     }
 }
 
@@ -141,12 +328,14 @@ final class AudioCaptureManager: @unchecked Sendable {
     private var opusSampleAccumulator: [Float] = []
     private var debugAudioRecorder: RecentAudioRecorder?
     private var inputConditioner = AudioInputConditioner()
+    private var bandAnalyzer = AudioBandAnalyzer()
 
     var onAudioData: ((Data) -> Void)?
     var onWebPCMData: ((Data) -> Void)?
     var onBageshuoPCMData: ((Data) -> Void)?
     var onAndroidOpusData: ((Data) -> Void)?
     var onLevel: ((Float) -> Void)?
+    var onAudioMeter: ((Float, AudioBandLevels, Float) -> Void)?
 
     func startCapture(mode: CaptureMode = .webPCM) throws {
         let captureID = UUID()
@@ -220,6 +409,7 @@ final class AudioCaptureManager: @unchecked Sendable {
         bageshuoPCMAccumulator.removeAll(keepingCapacity: true)
         opusSampleAccumulator.removeAll(keepingCapacity: true)
         inputConditioner.reset()
+        bandAnalyzer.reset()
         debugAudioRecorder = RecentAudioRecorder.start()
 
         inputNode.installTap(onBus: 0, bufferSize: Self.levelBufferSampleCount, format: inputFormat) { [weak self] buffer, _ in
@@ -515,13 +705,15 @@ final class AudioCaptureManager: @unchecked Sendable {
         let conditionedSamples = inputConditioner.process(UnsafeBufferPointer(start: floats, count: count))
         let pcm = pcm16Data(from: conditionedSamples)
 
-        if let onLevel, count > 0 {
+        if (onLevel != nil || onAudioMeter != nil), count > 0 {
             var sumSquares: Float = 0
             for sample in conditionedSamples {
                 sumSquares += sample * sample
             }
             let rms = sqrtf(sumSquares / Float(count))
+            let decibels = AudioLevelVisualizer.decibels(fromRMS: rms)
             let level = AudioLevelVisualizer.level(fromRMS: rms)
+            let bands = bandAnalyzer.analyze(conditionedSamples)
             levelSampleCount += 1
             levelMin = min(levelMin, level)
             levelMax = max(levelMax, level)
@@ -529,7 +721,8 @@ final class AudioCaptureManager: @unchecked Sendable {
             if Self.shouldSampleProgress(levelSampleCount) {
                 Self.appendSummarySample("\(levelSampleCount):\(Self.format(level))", to: &levelSummarySamples)
             }
-            onLevel(level)
+            onLevel?(level)
+            onAudioMeter?(level, bands, decibels)
         }
 
         debugAudioRecorder?.append(pcm)

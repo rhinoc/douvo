@@ -194,8 +194,8 @@ final class TranscriptionManager {
         switch event {
         case .audioStarted:
             handleAudioStarted()
-        case .audioLevel(let level):
-            appState.pushAudioLevel(level)
+        case .audioLevel(let level, let bands, let decibels):
+            appState.pushAudioLevel(level, bands: bands, decibels: decibels)
         case .recordingSaved(let path):
             transcriptionTrace?.set("recording_path", path)
             transcriptionTrace?.event("recording.saved", metadata: ["path": path])

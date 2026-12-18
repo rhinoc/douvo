@@ -52,7 +52,7 @@ private struct WeakRef<T: AnyObject>: @unchecked Sendable {
 enum TranscriptionSessionEvent: Sendable {
     case audioStarted
     case audioStartFailed(TranscriptionSessionError)
-    case audioLevel(Float)
+    case audioLevel(Float, AudioBandLevels?, Float?)
     case recordingSaved(String)
     case asrOpened(String)
     case asrResult(ASRRecognitionResult)
@@ -157,7 +157,7 @@ actor TranscriptionSession {
             Task { await self?.emit(.asrAuthError("chatterfly", info)) }
         }
         chatterflyASRClient?.onLevel = { [weak self] level in
-            Task { await self?.emit(.audioLevel(level)) }
+            Task { await self?.emit(.audioLevel(level, nil, nil)) }
         }
 
         audioCapture.onWebPCMData = { [weak webASRClient] data in
@@ -170,8 +170,8 @@ actor TranscriptionSession {
             androidASRClient?.sendAudio(data)
             chatterflyASRClient?.sendAudio(data)
         }
-        audioCapture.onLevel = { [weak self] level in
-            Task { await self?.emit(.audioLevel(level)) }
+        audioCapture.onAudioMeter = { [weak self] level, bands, decibels in
+            Task { await self?.emit(.audioLevel(level, bands, decibels)) }
         }
     }
 
