@@ -271,18 +271,48 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
             return
         }
 
-        guard !queuedAudio.isEmpty else {
-            let shouldSendFinish = finishRequested && !finishFrameSent
-            if shouldSendFinish {
-                finishFrameSent = true
-            }
-            let completedCount = completedSendCount
+        if finishRequested, !finishFrameSent {
+            let tailPackets = queuedAudio
+            queuedAudio.removeAll()
+            finishFrameSent = true
+            isSendingAudio = true
             let totalCount = sentAudioCount
+            let expectedCompleted = completedSendCount + tailPackets.count
             lock.unlock()
 
-            if shouldSendFinish {
-                sendFinishFrame(socket: socket, completedCount: completedCount, totalCount: totalCount)
+            for data in tailPackets {
+                socket.send(.data(data)) { [weak self] error in
+                    guard let self else { return }
+                    if let error {
+                        self.lock.lock()
+                        self.isSendingAudio = false
+                        self.state = .failed
+                        self.lock.unlock()
+                        AppLog.error("ASR audio send failed error=\(error.localizedDescription)")
+                        self.onError?(error)
+                        self.disconnect()
+                        return
+                    }
+                    self.lock.lock()
+                    self.completedSendCount += 1
+                    let completedCount = self.completedSendCount
+                    if Self.shouldSampleProgress(completedCount) {
+                        Self.appendSummarySample("\(completedCount)", to: &self.completedSendSamples)
+                    }
+                    self.lock.unlock()
+                    self.cancelConnectionTimeout()
+                }
             }
+
+            sendFinishFrame(socket: socket, completedCount: expectedCompleted, totalCount: totalCount)
+            lock.lock()
+            isSendingAudio = false
+            lock.unlock()
+            return
+        }
+
+        guard !queuedAudio.isEmpty else {
+            lock.unlock()
             return
         }
 

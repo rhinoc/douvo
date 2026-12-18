@@ -298,14 +298,27 @@ actor TranscriptionSession {
     func stop() async -> URL? {
         audioStartTask?.cancel()
         audioStartTask = nil
-        let recordingURL = audioCapture.stopCapture()
+        let webASRClient = self.webASRClient
+        let bageshuoASRClient = self.bageshuoASRClient
+        let androidASRClient = self.androidASRClient
+        let chatterflyASRClient = self.chatterflyASRClient
+        var finishNotified = false
+        let recordingURL = audioCapture.stopCapture {
+            finishNotified = true
+            webASRClient?.finishSending()
+            bageshuoASRClient?.finishSending()
+            androidASRClient?.finishSending()
+            chatterflyASRClient?.finishSending()
+        }
+        if !finishNotified {
+            webASRClient?.finishSending()
+            bageshuoASRClient?.finishSending()
+            androidASRClient?.finishSending()
+            chatterflyASRClient?.finishSending()
+        }
         if let recordingURL {
             await emit(.recordingSaved(recordingURL.path))
         }
-        webASRClient?.finishSending()
-        bageshuoASRClient?.finishSending()
-        androidASRClient?.finishSending()
-        chatterflyASRClient?.finishSending()
         return recordingURL
     }
 

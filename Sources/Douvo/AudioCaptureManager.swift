@@ -134,7 +134,7 @@ final class AudioCaptureManager: @unchecked Sendable {
     private static let levelBufferSampleCount: AVAudioFrameCount = 512
     private static let tailSilencePacketCount = 2
     private static let opusFrameSampleCount = 320
-    private static let androidOpusTailSilenceFrameCount = 25
+    static let androidOpusTailSilenceFrameCount = 10
     private static let maxSummarySamples = 12
     private var pcmAccumulator = Data()
     private var bageshuoPCMAccumulator = Data()
@@ -251,9 +251,13 @@ final class AudioCaptureManager: @unchecked Sendable {
         AppLog.info("Audio init timing engine=\(Int((t1-t0)*1000))ms inputNode=\(Int((t2-t1)*1000))ms applyDevice=\(Int((t3-t2)*1000))ms queryFormat=\(Int((t4-t3)*1000))ms converter=\(Int((t6-t5)*1000))ms installTap=\(Int((t7-t6)*1000))ms prepare=\(Int((t8-t7)*1000))ms start=\(Int((t9-t8)*1000))ms total=\(Int((t9-t0)*1000))ms")
     }
 
-    func stopCapture() -> URL? {
+    func stopCapture(beforeFinalizingRecording: (() -> Void)? = nil) -> URL? {
         guard let captureID = beginStoppingCapture() else { return nil }
-        let recordingURL = stopCurrentCapture(drainAndFlush: true, logSummary: true)
+        let recordingURL = stopCurrentCapture(
+            drainAndFlush: true,
+            logSummary: true,
+            beforeFinalizingRecording: beforeFinalizingRecording
+        )
         finishStoppingCapture(id: captureID)
         return recordingURL
     }
@@ -343,7 +347,11 @@ final class AudioCaptureManager: @unchecked Sendable {
         return recordingURL
     }
 
-    private func stopCurrentCapture(drainAndFlush: Bool, logSummary: Bool) -> URL? {
+    private func stopCurrentCapture(
+        drainAndFlush: Bool,
+        logSummary: Bool,
+        beforeFinalizingRecording: (() -> Void)? = nil
+    ) -> URL? {
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         // Keep the engine alive for reuse; only discard on start failure.
@@ -360,6 +368,8 @@ final class AudioCaptureManager: @unchecked Sendable {
             opusSampleAccumulator.removeAll(keepingCapacity: true)
         }
         opusEncoder = nil
+        // Signal ASR clients to finish immediately before writing debug audio to disk.
+        beforeFinalizingRecording?()
         let recordingURL = debugAudioRecorder?.finish()
         debugAudioRecorder = nil
         if logSummary {
@@ -785,7 +795,7 @@ enum DemoASRAudioPipeline {
     private static let bageshuoPacketSampleCount = 3200
     private static let androidOpusFrameSampleCount = 320
     private static let webTailSilencePacketCount = 2
-    private static let androidOpusTailSilenceFrameCount = 25
+    private static let androidOpusTailSilenceFrameCount = AudioCaptureManager.androidOpusTailSilenceFrameCount
 
     static func packets(from fileURL: URL, selection: ASRProviderSelection) throws -> DemoASRAudioPackets {
         let samples = try samples16kMonoFloat(from: fileURL)

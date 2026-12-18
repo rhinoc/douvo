@@ -864,15 +864,115 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
             return
         }
 
-        guard !queuedAudio.isEmpty else {
-            let shouldSendFinish = finishRequested && !finishFramesSent
-            if shouldSendFinish {
-                finishFramesSent = true
+        if finishRequested, !finishFramesSent {
+            // Burst-enqueue all remaining tail Opus frames followed by the final frame
+            // and FinishSession into URLSessionWebSocketTask's ordered send queue,
+            // avoiding per-frame async completion roundtrips at stop time.
+            var tailMessages: [(Data, Int64)] = []
+            tailMessages.reserveCapacity(queuedAudio.count)
+            while !queuedAudio.isEmpty {
+                let audio = queuedAudio.removeFirst()
+                let isFirst = frameIndex == 0
+                let timestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
+                frameIndex += 1
+                let message = AndroidASRProtobuf.request(
+                    appKey: "",
+                    methodName: "TaskRequest",
+                    payload: AndroidASRTaskRequestPayload.make(timestampMillis: timestamp, isFinal: false),
+                    audioData: audio,
+                    requestID: requestID,
+                    frameState: isFirst ? 1 : 3
+                )
+                tailMessages.append((message, frameIndex))
             }
+            finishFramesSent = true
+            isSendingAudio = true
+            let finalAudioFrame = latestAudioFrame
+            let finalTimestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
+            let lastFrameMessage: Data?
+            let finishTrigger: AndroidASRFinishTrigger?
+            if let finalAudioFrame {
+                lastFrameMessage = AndroidASRProtobuf.request(
+                    appKey: "",
+                    methodName: "TaskRequest",
+                    payload: AndroidASRTaskRequestPayload.make(timestampMillis: finalTimestamp, isFinal: true),
+                    audioData: finalAudioFrame,
+                    requestID: requestID,
+                    frameState: 9
+                )
+                finishTrigger = finishCoordinator.finalFrameDidSend()
+            } else {
+                lastFrameMessage = nil
+                finishTrigger = finishCoordinator.finishWithoutAudio()
+            }
+            let appKey = activeAppKey
+            let reqID = requestID
             lock.unlock()
-            if shouldSendFinish {
-                sendFinishFrames(socket: socket)
+
+            for (message, sentFrameCount) in tailMessages {
+                socket.send(.data(message)) { [weak self] error in
+                    guard let self, self.isCurrentActiveTask(socket) else { return }
+                    if let error {
+                        AppLog.error("Android ASR audio send failed error=\(error.localizedDescription)")
+                        self.markFailed(error)
+                        return
+                    }
+                    self.lock.lock()
+                    if Self.shouldSampleProgress(Int(sentFrameCount)) {
+                        Self.appendSummarySample("\(sentFrameCount)", to: &self.sentFrameSamples)
+                    }
+                    self.lock.unlock()
+                }
             }
+
+            if let lastFrameMessage, let finalAudioFrame {
+                socket.send(.data(lastFrameMessage)) { [weak self] error in
+                    guard let self, self.isCurrentActiveTask(socket) else { return }
+                    if let error {
+                        AppLog.error("Android ASR last frame send failed error=\(error.localizedDescription)")
+                        self.markFailed(error)
+                        self.logSummary(reason: "last_frame_failed")
+                        return
+                    }
+                    AppLog.info("Android ASR final Opus frame sent finishAudio=true forceTwopass=true bytes=\(finalAudioFrame.count)")
+                }
+            } else {
+                AppLog.info("Android ASR final Opus frame skipped; no encoded audio available")
+            }
+
+            if let finishTrigger {
+                AppLog.info("Android ASR sending FinishSession reason=\(finishTrigger.rawValue)")
+                let finish = AndroidASRProtobuf.request(
+                    appKey: appKey,
+                    methodName: "FinishSession",
+                    payload: "",
+                    audioData: Data(),
+                    requestID: reqID,
+                    frameState: 0
+                )
+                socket.send(.data(finish)) { [weak self] error in
+                    guard let self, self.isCurrentActiveTask(socket) else { return }
+                    self.lock.lock()
+                    self.isSendingAudio = false
+                    self.lock.unlock()
+                    if let error {
+                        AppLog.error("Android ASR FinishSession send failed error=\(error.localizedDescription)")
+                        self.logSummary(reason: "finish_session_failed")
+                        self.markFailed(error)
+                    } else {
+                        AppLog.info("Android ASR FinishSession sent")
+                    }
+                }
+            } else {
+                lock.lock()
+                isSendingAudio = false
+                lock.unlock()
+            }
+            return
+        }
+
+        guard !queuedAudio.isEmpty else {
+            lock.unlock()
             return
         }
 
@@ -907,85 +1007,6 @@ final class DoubaoAndroidASRClient: NSObject, URLSessionWebSocketDelegate, @unch
             }
             self.lock.unlock()
             self.sendNextAudio()
-        }
-    }
-
-    private func sendFinishFrames(socket: URLSessionWebSocketTask) {
-        lock.lock()
-        let finalAudioFrame = latestAudioFrame
-        lock.unlock()
-
-        guard let finalAudioFrame else {
-            AppLog.info("Android ASR final Opus frame skipped; no encoded audio available")
-            lock.lock()
-            let trigger = finishCoordinator.finishWithoutAudio()
-            lock.unlock()
-            if let trigger {
-                sendFinishSession(socket: socket, trigger: trigger)
-            }
-            return
-        }
-
-        let timestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
-        let lastFrame = AndroidASRProtobuf.request(
-            appKey: "",
-            methodName: "TaskRequest",
-            payload: AndroidASRTaskRequestPayload.make(timestampMillis: timestamp, isFinal: true),
-            // AudioCaptureManager appends encoded Opus silence before finishSending().
-            // Reuse its final packet so the protocol's last frame remains valid Opus.
-            audioData: finalAudioFrame,
-            requestID: requestID,
-            frameState: 9
-        )
-        socket.send(.data(lastFrame)) { [weak self] error in
-            guard let self else { return }
-            guard self.isCurrentActiveTask(socket) else { return }
-            if let error {
-                AppLog.error("Android ASR last frame send failed error=\(error.localizedDescription)")
-                self.markFailed(error)
-                self.logSummary(reason: "last_frame_failed")
-                return
-            }
-            AppLog.info("Android ASR final Opus frame sent finishAudio=true forceTwopass=true bytes=\(finalAudioFrame.count)")
-            self.lock.lock()
-            let trigger = self.finishCoordinator.finalFrameDidSend()
-            self.lock.unlock()
-            if let trigger {
-                self.sendFinishSession(socket: socket, trigger: trigger)
-            }
-        }
-    }
-
-    private func sendFinishSession(
-        socket: URLSessionWebSocketTask,
-        trigger: AndroidASRFinishTrigger
-    ) {
-        lock.lock()
-        guard state == .finishing, finishCoordinator.finishSessionRequested else {
-            lock.unlock()
-            return
-        }
-        let appKey = activeAppKey
-        lock.unlock()
-
-        AppLog.info("Android ASR sending FinishSession reason=\(trigger.rawValue)")
-        let finish = AndroidASRProtobuf.request(
-            appKey: appKey,
-            methodName: "FinishSession",
-            payload: "",
-            audioData: Data(),
-            requestID: requestID,
-            frameState: 0
-        )
-        socket.send(.data(finish)) { [weak self] error in
-            guard let self, self.isCurrentActiveTask(socket) else { return }
-            if let error {
-                AppLog.error("Android ASR FinishSession send failed error=\(error.localizedDescription)")
-                self.logSummary(reason: "finish_session_failed")
-                self.markFailed(error)
-            } else {
-                AppLog.info("Android ASR FinishSession sent")
-            }
         }
     }
 
