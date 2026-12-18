@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 final class HotkeyManager: @unchecked Sendable {
-    enum HotkeyEvent {
+    enum HotkeyEvent: Sendable {
         case toggleRecording
         case holdRecordingStarted
         case holdRecordingEnded
@@ -42,23 +42,31 @@ final class HotkeyManager: @unchecked Sendable {
         }
     }
 
+    private var persistShortcuts = true
+
     private(set) var toggleShortcut: HotkeyShortcut? {
         didSet {
-            HotkeyShortcutStore.saveToggleShortcut(toggleShortcut)
+            if persistShortcuts {
+                HotkeyShortcutStore.saveToggleShortcut(toggleShortcut)
+            }
             onShortcutChanged?()
         }
     }
 
     private(set) var holdShortcut: HotkeyShortcut? {
         didSet {
-            HotkeyShortcutStore.saveHoldShortcut(holdShortcut)
+            if persistShortcuts {
+                HotkeyShortcutStore.saveHoldShortcut(holdShortcut)
+            }
             onShortcutChanged?()
         }
     }
 
     private(set) var translationShortcut: HotkeyShortcut? {
         didSet {
-            HotkeyShortcutStore.saveTranslationShortcut(translationShortcut)
+            if persistShortcuts {
+                HotkeyShortcutStore.saveTranslationShortcut(translationShortcut)
+            }
             onShortcutChanged?()
         }
     }
@@ -79,6 +87,18 @@ final class HotkeyManager: @unchecked Sendable {
         }
         AppLog.info("HotkeyManager init toggleShortcut=\(toggleShortcut?.displayName ?? "none") holdShortcut=\(holdShortcut?.displayName ?? "none") translationShortcut=\(translationShortcut?.displayName ?? "none")")
         Self.requestAccessibilityPermission()
+    }
+
+    init(
+        toggleShortcut: HotkeyShortcut?,
+        holdShortcut: HotkeyShortcut?,
+        translationShortcut: HotkeyShortcut?,
+        persistShortcuts: Bool = false
+    ) {
+        self.persistShortcuts = persistShortcuts
+        self.toggleShortcut = toggleShortcut
+        self.holdShortcut = holdShortcut
+        self.translationShortcut = translationShortcut
     }
 
     static func requestAccessibilityPermission() {
@@ -251,15 +271,20 @@ final class HotkeyManager: @unchecked Sendable {
         AppLog.info("Translation shortcut cleared")
     }
 
-    fileprivate func handleEvent(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if isEventTapDisabledByApplication {
-                AppLog.info("Hotkey event tap remains disabled reason=application")
+                DispatchQueue.main.async {
+                    AppLog.info("Hotkey event tap remains disabled reason=application")
+                }
                 return Unmanaged.passUnretained(event)
             }
-            AppLog.error("Hotkey event tap disabled by system; re-enabling type=\(type.rawValue)")
             if let eventTap {
                 CGEvent.tapEnable(tap: eventTap, enable: true)
+            }
+            let rawType = type.rawValue
+            DispatchQueue.main.async {
+                AppLog.error("Hotkey event tap disabled by system; re-enabling type=\(rawType)")
             }
             return Unmanaged.passUnretained(event)
         }
@@ -289,15 +314,19 @@ final class HotkeyManager: @unchecked Sendable {
             toggleOtherKeyPressed = true
         }
         if keyCode == 53, shouldConsumeEscape {
-            onHotkeyEvent?(.cancel)
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                dispatchHotkeyEvent(.cancel)
+            }
             return nil
         }
 
         if let holdShortcut, !holdShortcut.isModifier, keyCode == holdShortcut.keyCode {
             if !holdTriggerDown {
                 holdTriggerDown = true
-                AppLog.info("Hold shortcut down shortcut=\(holdShortcut.displayName)")
-                onHotkeyEvent?(.holdRecordingStarted)
+                dispatchHotkeyEvent(
+                    .holdRecordingStarted,
+                    logMessage: "Hold shortcut down shortcut=\(holdShortcut.displayName)"
+                )
             }
             return nil
         }
@@ -326,8 +355,10 @@ final class HotkeyManager: @unchecked Sendable {
 
         if let holdShortcut, !holdShortcut.isModifier, keyCode == holdShortcut.keyCode, holdTriggerDown {
             holdTriggerDown = false
-            AppLog.info("Hold shortcut up shortcut=\(holdShortcut.displayName)")
-            onHotkeyEvent?(.holdRecordingEnded)
+            dispatchHotkeyEvent(
+                .holdRecordingEnded,
+                logMessage: "Hold shortcut up shortcut=\(holdShortcut.displayName)"
+            )
             return nil
         }
 
@@ -352,15 +383,19 @@ final class HotkeyManager: @unchecked Sendable {
             let isDown = holdShortcut.flagIsDown(in: event.flags)
             if isDown, !holdTriggerDown {
                 holdTriggerDown = true
-                AppLog.info("Hold shortcut down shortcut=\(holdShortcut.displayName)")
-                onHotkeyEvent?(.holdRecordingStarted)
+                dispatchHotkeyEvent(
+                    .holdRecordingStarted,
+                    logMessage: "Hold shortcut down shortcut=\(holdShortcut.displayName)"
+                )
                 return nil
             }
 
             if !isDown, holdTriggerDown {
                 holdTriggerDown = false
-                AppLog.info("Hold shortcut up shortcut=\(holdShortcut.displayName)")
-                onHotkeyEvent?(.holdRecordingEnded)
+                dispatchHotkeyEvent(
+                    .holdRecordingEnded,
+                    logMessage: "Hold shortcut up shortcut=\(holdShortcut.displayName)"
+                )
                 return nil
             }
 
@@ -409,12 +444,17 @@ final class HotkeyManager: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastToggleTime > debounceInterval {
             lastToggleTime = now
-            guard let onHotkeyEvent else {
-                AppLog.error("Hotkey toggle dropped: no handler shortcut=\(toggleShortcut.displayName)")
+            let displayName = toggleShortcut.displayName
+            guard onHotkeyEvent != nil else {
+                DispatchQueue.main.async {
+                    AppLog.error("Hotkey toggle dropped: no handler shortcut=\(displayName)")
+                }
                 return
             }
-            AppLog.info("Hotkey toggle fired shortcut=\(toggleShortcut.displayName) handler=true")
-            onHotkeyEvent(.toggleRecording)
+            dispatchHotkeyEvent(
+                .toggleRecording,
+                logMessage: "Hotkey toggle fired shortcut=\(displayName) handler=true"
+            )
         }
     }
 
@@ -423,12 +463,28 @@ final class HotkeyManager: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastTranslationTime > debounceInterval {
             lastTranslationTime = now
-            guard let onHotkeyEvent else {
-                AppLog.error("Hotkey translation dropped: no handler shortcut=\(translationShortcut.displayName)")
+            let displayName = translationShortcut.displayName
+            guard onHotkeyEvent != nil else {
+                DispatchQueue.main.async {
+                    AppLog.error("Hotkey translation dropped: no handler shortcut=\(displayName)")
+                }
                 return
             }
-            AppLog.info("Hotkey translation requested shortcut=\(translationShortcut.displayName) handler=true")
-            onHotkeyEvent(.translationRequested)
+            dispatchHotkeyEvent(
+                .translationRequested,
+                logMessage: "Hotkey translation requested shortcut=\(displayName) handler=true"
+            )
+        }
+    }
+
+    /// Always dispatch hotkey actions asynchronously so the CGEventTap callback
+    /// returns immediately without blocking WindowServer input delivery.
+    private func dispatchHotkeyEvent(_ event: HotkeyEvent, logMessage: String? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            if let logMessage {
+                AppLog.info(logMessage)
+            }
+            self?.onHotkeyEvent?(event)
         }
     }
 
@@ -450,5 +506,5 @@ private func hotkeyCallback(
         return Unmanaged.passUnretained(event)
     }
     let manager = Unmanaged<HotkeyManager>.fromOpaque(userInfo).takeUnretainedValue()
-    return manager.handleEvent(proxy, type, event)
+    return manager.handleEvent(type: type, event: event)
 }

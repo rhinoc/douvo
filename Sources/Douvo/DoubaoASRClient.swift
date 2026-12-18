@@ -6,7 +6,7 @@ enum DoubaoClient {
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 }
 
-final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+final class DoubaoASRClient: SharedWebSocketTaskDelegate, @unchecked Sendable {
     enum State: String, Sendable {
         case idle
         case connecting
@@ -17,14 +17,16 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         case failed
     }
 
-    private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+    private let webSocketSession: SharedWebSocketSession
     private var task: URLSessionWebSocketTask?
     private var state: State = .idle
     private var pendingAudio: [Data] = []
     private var queuedAudio: [Data] = []
+    private var queuedAudioHead = 0
     private var isSendingAudio = false
     private var finishRequested = false
     private var finishFrameSent = false
+    private var finishCallbackSent = false
     private var sentAudioCount = 0
     private var completedSendCount = 0
     private var receivedMessageCount = 0
@@ -45,6 +47,10 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
     var onFinish: (() -> Void)?
     var onError: ((Error?) -> Void)?
     var onAuthError: ((Error) -> Void)?
+
+    init(webSocketSession: SharedWebSocketSession = .shared) {
+        self.webSocketSession = webSocketSession
+    }
 
     func connect(params: DoubaoASRParams) {
         AppLog.info("ASR connect begin cookieCount=\(params.cookies.count) hasAuthCookies=\(params.hasRequiredAuthCookies) deviceIdSet=\(!params.deviceId.isEmpty) webIdSet=\(!params.webId.isEmpty)")
@@ -85,13 +91,15 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         request.timeoutInterval = 6
 
-        let socket = session.webSocketTask(with: request)
+        let socket = webSocketSession.makeWebSocketTask(with: request, delegate: self)
         lock.lock()
         task = socket
-        queuedAudio.removeAll()
+        queuedAudio.removeAll(keepingCapacity: true)
+        queuedAudioHead = 0
         isSendingAudio = false
         finishRequested = false
         finishFrameSent = false
+        finishCallbackSent = false
         sentAudioCount = 0
         completedSendCount = 0
         receivedMessageCount = 0
@@ -105,7 +113,7 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         state = .connecting
         lock.unlock()
         socket.resume()
-        receive()
+        receive(socket: socket)
         startConnectionTimeout()
         socket.sendPing { [weak self] error in
             guard let self else { return }
@@ -129,7 +137,7 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         if (state == .open || state == .finishing), task != nil {
             queuedAudio.append(data)
             sentAudioCount += 1
-            let queuedCount = queuedAudio.count
+            let queuedCount = queuedAudioCountLocked
             let count = sentAudioCount
             if Self.shouldSampleProgress(count) {
                 Self.appendSummarySample("\(count):queued=\(queuedCount):bytes=\(data.count)", to: &queuedAudioSamples)
@@ -161,7 +169,7 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         }
         let pendingCount = pendingAudio.count
         movePendingAudioToQueueLocked()
-        let queuedCount = queuedAudio.count
+        let queuedCount = queuedAudioCountLocked
         let shouldStartSending = !isSendingAudio
         lock.unlock()
         cancelConnectionTimeout()
@@ -182,17 +190,18 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         let socket = task
         task = nil
         let pendingCount = pendingAudio.count
-        let queuedCount = queuedAudio.count
+        let queuedCount = queuedAudioCountLocked
         pendingAudio.removeAll()
         queuedAudio.removeAll()
+        queuedAudioHead = 0
         isSendingAudio = false
         finishRequested = false
         finishFrameSent = false
         lock.unlock()
-        socket?.cancel(with: .normalClosure, reason: "1000-".data(using: .utf8))
-        // URLSession retains its delegate until invalidated. Each ASR client is
-        // single-use, so closing only the WebSocket task would retain this client.
-        session.invalidateAndCancel()
+        if let socket {
+            webSocketSession.unregister(task: socket)
+            socket.cancel(with: .normalClosure, reason: "1000-".data(using: .utf8))
+        }
         AppLog.info("ASR disconnected pendingDropped=\(pendingCount) queuedDropped=\(queuedCount) sentAudioCount=\(sentAudioCount)")
         logSummary(reason: "disconnect")
     }
@@ -204,8 +213,12 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         }
         let currentState = state
         let flushedCount = movePendingAudioToQueueLocked()
-        let queuedCount = queuedAudio.count
+        let queuedCount = queuedAudioCountLocked
         let shouldStartSending = !isSendingAudio
+        let shouldSendOpenCallback = !openCallbackSent
+        if shouldSendOpenCallback {
+            openCallbackSent = true
+        }
         lock.unlock()
 
         AppLog.info("ASR flushing buffered audio state=\(currentState.rawValue) count=\(flushedCount) queued=\(queuedCount)")
@@ -213,8 +226,7 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
             sendNextAudio()
         }
 
-        guard !openCallbackSent else { return }
-        openCallbackSent = true
+        guard shouldSendOpenCallback else { return }
         AppLog.info("ASR transport opened reason=\(reason)")
         onOpen?()
     }
@@ -249,43 +261,67 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         connectionTimeout = nil
     }
 
+    private var queuedAudioCountLocked: Int {
+        queuedAudio.count - queuedAudioHead
+    }
+
+    private func drainQueuedAudioLocked() -> [Data] {
+        guard queuedAudioHead < queuedAudio.count else { return [] }
+        let drained: [Data]
+        if queuedAudioHead == 0 {
+            drained = queuedAudio
+        } else {
+            drained = Array(queuedAudio[queuedAudioHead...])
+        }
+        queuedAudio.removeAll(keepingCapacity: true)
+        queuedAudioHead = 0
+        return drained
+    }
+
     @discardableResult
     private func movePendingAudioToQueueLocked() -> Int {
         let count = pendingAudio.count
         guard count > 0 else { return 0 }
         queuedAudio.append(contentsOf: pendingAudio)
         sentAudioCount += pendingAudio.count
-        pendingAudio.removeAll()
+        pendingAudio.removeAll(keepingCapacity: true)
         return count
     }
 
     private func sendNextAudio() {
-        lock.lock()
-        guard !isSendingAudio else {
-            lock.unlock()
-            return
-        }
+        // Pipeline all currently queued packets directly into URLSessionWebSocketTask's
+        // ordered send queue while holding `isSendingAudio` to preserve strict FIFO order.
+        while true {
+            lock.lock()
+            guard !isSendingAudio, (state == .open || state == .finishing), let socket = task else {
+                lock.unlock()
+                return
+            }
 
-        guard (state == .open || state == .finishing), let socket = task else {
-            lock.unlock()
-            return
-        }
+            let batch = drainQueuedAudioLocked()
+            let shouldSendFinish = finishRequested && !finishFrameSent
+            if shouldSendFinish {
+                finishFrameSent = true
+            }
+            guard !batch.isEmpty || shouldSendFinish else {
+                lock.unlock()
+                return
+            }
 
-        if finishRequested, !finishFrameSent {
-            let tailPackets = queuedAudio
-            queuedAudio.removeAll()
-            finishFrameSent = true
             isSendingAudio = true
             let totalCount = sentAudioCount
-            let expectedCompleted = completedSendCount + tailPackets.count
+            let expectedCompleted = completedSendCount + batch.count
             lock.unlock()
 
-            for data in tailPackets {
+            for data in batch {
                 socket.send(.data(data)) { [weak self] error in
                     guard let self else { return }
                     if let error {
                         self.lock.lock()
-                        self.isSendingAudio = false
+                        guard self.task === socket, self.state != .disconnected, self.state != .finished else {
+                            self.lock.unlock()
+                            return
+                        }
                         self.state = .failed
                         self.lock.unlock()
                         AppLog.error("ASR audio send failed error=\(error.localizedDescription)")
@@ -304,46 +340,19 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
                 }
             }
 
-            sendFinishFrame(socket: socket, completedCount: expectedCompleted, totalCount: totalCount)
+            if shouldSendFinish {
+                sendFinishFrame(socket: socket, completedCount: expectedCompleted, totalCount: totalCount)
+            }
+
             lock.lock()
             isSendingAudio = false
+            let hasMore = (state == .open || state == .finishing)
+                && task === socket
+                && (queuedAudioHead < queuedAudio.count || (finishRequested && !finishFrameSent))
             lock.unlock()
-            return
-        }
-
-        guard !queuedAudio.isEmpty else {
-            lock.unlock()
-            return
-        }
-
-        let data = queuedAudio.removeFirst()
-        isSendingAudio = true
-        lock.unlock()
-
-        socket.send(.data(data)) { [weak self] error in
-            guard let self else { return }
-            if let error {
-                self.lock.lock()
-                self.isSendingAudio = false
-                self.state = .failed
-                self.lock.unlock()
-                AppLog.error("ASR audio send failed error=\(error.localizedDescription)")
-                self.onError?(error)
-                self.disconnect()
+            if !hasMore {
                 return
             }
-
-            self.lock.lock()
-            self.completedSendCount += 1
-            let completedCount = self.completedSendCount
-            if Self.shouldSampleProgress(completedCount) {
-                Self.appendSummarySample("\(completedCount)", to: &self.completedSendSamples)
-            }
-            self.isSendingAudio = false
-            self.lock.unlock()
-
-            self.cancelConnectionTimeout()
-            self.sendNextAudio()
         }
     }
 
@@ -363,9 +372,11 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         }
     }
 
-    private func receive() {
-        task?.receive { [weak self] result in
+    private func receive(socket: URLSessionWebSocketTask) {
+        socket.receive { [weak self] result in
             guard let self else { return }
+            let isCurrent = self.lock.withLock { self.task === socket }
+            guard isCurrent else { return }
             switch result {
             case .success(let message):
                 self.lock.lock()
@@ -384,24 +395,35 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
                 @unknown default:
                     break
                 }
-                self.receive()
+                self.receive(socket: socket)
             case .failure(let error):
-                let failure = self.receiveFailureContext(for: error)
-                if failure.shouldSuppress {
-                    AppLog.info("ASR receive ended state=\(failure.state.rawValue) error=\(error.localizedDescription)")
-                    self.logSummary(reason: "receive_ended")
-                } else if failure.wasOpen {
-                    AppLog.error("ASR receive failed error=\(error.localizedDescription)")
-                    self.logSummary(reason: "receive_failed")
-                    self.onError?(self.asrError(error, stage: "receive_failed"))
-                } else {
-                    AppLog.error("ASR receive failed before open error=\(error.localizedDescription)")
-                    self.logSummary(reason: "receive_failed_before_open")
-                    self.onError?(self.asrError(error, stage: "receive_failed_before_open"))
-                }
-                self.disconnect()
+                self.handleReceiveFailure(error)
             }
         }
+    }
+
+    func handleReceiveFailure(_ error: Error) {
+        let failure = receiveFailureContext(for: error)
+        if failure.shouldEmitFinish {
+            AppLog.info("ASR receive ended cleanly during finish; emitting finish error=\(error.localizedDescription)")
+            logSummary(reason: "finish_receive_ended")
+            disconnect()
+            onFinish?()
+            return
+        }
+        if failure.shouldSuppress {
+            AppLog.info("ASR receive ended state=\(failure.state.rawValue) error=\(error.localizedDescription)")
+            logSummary(reason: "receive_ended")
+        } else if failure.wasOpen {
+            AppLog.error("ASR receive failed error=\(error.localizedDescription)")
+            logSummary(reason: "receive_failed")
+            onError?(asrError(error, stage: "receive_failed"))
+        } else {
+            AppLog.error("ASR receive failed before open error=\(error.localizedDescription)")
+            logSummary(reason: "receive_failed_before_open")
+            onError?(asrError(error, stage: "receive_failed_before_open"))
+        }
+        disconnect()
     }
 
     private func handleMessage(_ text: String) {
@@ -471,11 +493,13 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
            !text.isEmpty {
             onResult?(.web(text))
         } else if event == "finish" {
-            markFinished()
+            let shouldNotify = markFinished()
             AppLog.info("ASR finish received")
             logSummary(reason: "finish")
             disconnect()
-            onFinish?()
+            if shouldNotify {
+                onFinish?()
+            }
         }
     }
 
@@ -483,26 +507,41 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         code == 709599054 || code == 710022013 || message.contains("auth") || message.contains("login") || message.contains("session") || message.contains("cookie")
     }
 
-    private func receiveFailureContext(for error: Error) -> (shouldSuppress: Bool, state: State, wasOpen: Bool) {
+    private func receiveFailureContext(for error: Error) -> (shouldSuppress: Bool, shouldEmitFinish: Bool, state: State, wasOpen: Bool) {
         lock.lock()
         let previousState = state
-        let wasOpen = state == .open || state == .finishing || state == .finished
-        if state != .disconnected && state != .finished {
-            state = .failed
+        let wasFinishing = previousState == .finishing && finishRequested
+        let wasOpen = previousState == .open || previousState == .finishing || previousState == .finished
+        let expectedClose = Self.isExpectedCloseState(previousState) && Self.isExpectedCloseError(error)
+        let shouldEmitFinish: Bool
+        if wasFinishing, Self.isExpectedCloseError(error), !finishCallbackSent {
+            state = .finished
+            finishCallbackSent = true
+            shouldEmitFinish = true
+        } else {
+            shouldEmitFinish = false
+            if state != .disconnected && state != .finished {
+                state = .failed
+            }
         }
         lock.unlock()
 
         return (
-            shouldSuppress: Self.isExpectedCloseState(previousState) && Self.isExpectedCloseError(error),
+            shouldSuppress: expectedClose,
+            shouldEmitFinish: shouldEmitFinish,
             state: previousState,
             wasOpen: wasOpen
         )
     }
 
-    private func markFinished() {
+    @discardableResult
+    private func markFinished() -> Bool {
         lock.lock()
         state = .finished
+        let shouldNotify = !finishCallbackSent
+        finishCallbackSent = true
         lock.unlock()
+        return shouldNotify
     }
 
     private func markFailed() {
@@ -548,7 +587,7 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         lock.lock()
         let currentState = state.rawValue
         let pendingCount = pendingAudio.count
-        let queuedCount = queuedAudio.count
+        let queuedCount = queuedAudioCountLocked
         let sentCount = sentAudioCount
         let completedCount = completedSendCount
         let receivedCount = receivedMessageCount
@@ -575,29 +614,60 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         return metadata
     }
 
-    func urlSession(
+    func sharedWebSocket(
         _ session: URLSession,
         webSocketTask: URLSessionWebSocketTask,
         didOpenWithProtocol proto: String?
     ) {
+        let isCurrent = lock.withLock { task === webSocketTask }
+        guard isCurrent else { return }
         AppLog.info("ASR URLSession didOpen protocol=\(proto ?? "none")")
         markOpen(reason: "delegate")
     }
 
-    func urlSession(
+    func sharedWebSocket(
         _ session: URLSession,
         webSocketTask: URLSessionWebSocketTask,
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
+        let isCurrent = lock.withLock { task === webSocketTask }
+        guard isCurrent else { return }
+        handleWebSocketClosed(closeCode: closeCode, reason: reason)
+    }
+
+    func handleWebSocketClosed(closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         let reasonText = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         AppLog.info("ASR URLSession didClose code=\(closeCode.rawValue) reasonBytes=\(reason?.count ?? 0) reason=\"\(reasonText)\"")
         lock.lock()
-        if state != .finished && state != .disconnected {
-            state = .disconnected
+        let shouldEmitFinish: Bool
+        if finishRequested, state == .finishing, !finishCallbackSent {
+            state = .finished
+            finishCallbackSent = true
+            shouldEmitFinish = true
+        } else {
+            shouldEmitFinish = false
+            if state != .finished && state != .disconnected {
+                state = .disconnected
+            }
         }
         lock.unlock()
-        logSummary(reason: "socket_closed")
+
+        if shouldEmitFinish {
+            logSummary(reason: "finish_socket_closed")
+            disconnect()
+            onFinish?()
+        } else {
+            logSummary(reason: "socket_closed")
+        }
+    }
+
+    func setStateForTesting(state newState: State, finishRequested: Bool) {
+        lock.lock()
+        state = newState
+        self.finishRequested = finishRequested
+        finishCallbackSent = false
+        lock.unlock()
     }
 
     private func logSummary(reason: String) {
@@ -609,7 +679,7 @@ final class DoubaoASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked S
         summaryLogged = true
         let state = state.rawValue
         let pendingCount = pendingAudio.count
-        let queuedCount = queuedAudio.count
+        let queuedCount = queuedAudioCountLocked
         let sentCount = sentAudioCount
         let completedCount = completedSendCount
         let receivedCount = receivedMessageCount

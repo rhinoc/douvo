@@ -1,7 +1,7 @@
 import CommonCrypto
 import Foundation
 
-final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendable {
     var onOpen: (@Sendable () -> Void)?
     var onResult: (@Sendable (ASRRecognitionResult) -> Void)?
     var onFinish: (@Sendable () -> Void)?
@@ -11,8 +11,8 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 
     private static let endpoint = URL(string: "wss://srss.chatterfly.tencent.com/srss/v1/speech/streaming_recognize")!
     private static let callbackQueue = DispatchQueue.main
+    private let webSocketSession: SharedWebSocketSession
     private let queue = DispatchQueue(label: "Douvo.ChatterflyASR")
-    private var urlSession: URLSession?
     private var webSocket: URLSessionWebSocketTask?
     private var pendingPackets = [Data]()
     private var didOpen = false
@@ -21,6 +21,10 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
     private var isStopping = false
     private var stableResultText = ""
     private var temporaryResultText = ""
+
+    init(webSocketSession: SharedWebSocketSession = .shared) {
+        self.webSocketSession = webSocketSession
+    }
 
     func connect() {
         queue.async { [weak self] in
@@ -49,10 +53,11 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
                 self.finish()
                 return
             }
-            webSocket.send(.string("{}")) { [self] error in
+            webSocket.send(.string("{}")) { [weak self] error in
+                guard let self else { return }
                 self.queue.async {
                     if let error {
-                        fputs("Chatterfly ASR stop error=\(error.localizedDescription)\n", stderr)
+                        AppLog.error("Chatterfly ASR stop error=\(error.localizedDescription)")
                         self.report(error)
                     }
                 }
@@ -73,7 +78,6 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
         isStopping = false
         stableResultText = ""
         temporaryResultText = ""
-        pendingPackets.removeAll(keepingCapacity: true)
 
         guard let token = ChatterflyAuthTokenStore.accessToken, !token.isEmpty else {
             report(
@@ -88,14 +92,6 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
         let configuration = Self.nativeConfiguration(speechTerms: vocabularyWords)
         do {
             let json = try JSONSerialization.data(withJSONObject: configuration, options: [])
-            let redactedConfiguration = Self.redactedConfiguration(
-                configuration,
-                vocabularyWordCount: vocabularyWords.count
-            )
-            if let redactedJSON = try? JSONSerialization.data(withJSONObject: redactedConfiguration, options: [.sortedKeys]),
-               let redactedString = String(data: redactedJSON, encoding: .utf8) {
-                fputs("Chatterfly ASR redactedConfig=\(redactedString)\n", stderr)
-            }
             let material = try ChatterflyCrypto.encryptASRConfiguration(json)
             var request = URLRequest(url: Self.endpoint)
             request.httpMethod = "GET"
@@ -103,17 +99,11 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
             request.setValue(material.encryptedKey, forHTTPHeaderField: "X-Srss-Cipher-Key-Sec")
             request.setValue(material.encodedIV, forHTTPHeaderField: "X-Srss-Cipher-Key-Vec")
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-            urlSession = session
-            webSocket = session.webSocketTask(with: request)
+            let socket = webSocketSession.makeWebSocketTask(with: request, delegate: self)
+            webSocket = socket
             pendingConfiguration = material.encryptedConfiguration
-            let tokenDigest = token.data(using: .utf8).map { data -> String in
-                var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-                data.withUnsafeBytes { _ = CC_SHA256($0.baseAddress, CC_LONG(data.count), &digest) }
-                return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-            } ?? "none"
-            fputs("Chatterfly ASR connect tokenChars=\(token.count) tokenSha256=\(tokenDigest) configBytes=\(json.count) cipherBytes=\(material.encryptedConfiguration.count) rsaKeyChars=\(material.encryptedKey.count) ivChars=\(material.encodedIV.count)\n", stderr)
-            webSocket?.resume()
+            AppLog.info("Chatterfly ASR connect tokenSet=true vocabularyWords=\(vocabularyWords.count) configBytes=\(json.count) cipherBytes=\(material.encryptedConfiguration.count)")
+            socket.resume()
             receiveNext()
             queue.asyncAfter(deadline: .now() + 6) { [weak self] in
                 guard let self, !self.didOpen, !self.didReportError else { return }
@@ -203,17 +193,6 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
             "interim_results": true,
             "single_utterance": false
         ]
-    }
-
-    private static func redactedConfiguration(
-        _ configuration: [String: Any],
-        vocabularyWordCount: Int
-    ) -> [String: Any] {
-        var redacted = configuration
-        guard var config = redacted["config"] as? [String: Any] else { return redacted }
-        config["speech_contexts"] = "<\(vocabularyWordCount) vocabulary terms redacted>"
-        redacted["config"] = config
-        return redacted
     }
 
     private func report(_ error: Error, authenticationFailure: Bool = false) {
@@ -306,10 +285,11 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
     private func finish() {
         guard !didFinish else { return }
         didFinish = true
-        webSocket?.cancel(with: .normalClosure, reason: nil)
+        if let socket = webSocket {
+            webSocketSession.unregister(task: socket)
+            socket.cancel(with: .normalClosure, reason: nil)
+        }
         webSocket = nil
-        urlSession?.invalidateAndCancel()
-        urlSession = nil
         callback { [weak self] in
             self?.onFinish?()
         }
@@ -317,16 +297,17 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 
     private func disconnectOnQueue() {
         didFinish = true
-        webSocket?.cancel(with: .goingAway, reason: nil)
+        if let socket = webSocket {
+            webSocketSession.unregister(task: socket)
+            socket.cancel(with: .goingAway, reason: nil)
+        }
         webSocket = nil
-        urlSession?.invalidateAndCancel()
-        urlSession = nil
         pendingPackets.removeAll()
     }
 
     private func sendBinary(_ data: Data, over webSocket: URLSessionWebSocketTask) {
-        webSocket.send(.data(data)) { [self] error in
-            guard let error else { return }
+        webSocket.send(.data(data)) { [weak self] error in
+            guard let self, let error else { return }
             self.queue.async { self.report(error) }
         }
     }
@@ -336,11 +317,10 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
         if !pendingConfiguration.isEmpty {
             let configuration = pendingConfiguration
             pendingConfiguration = ""
-            webSocket.send(.string(configuration)) { [self] error in
-                if let error {
-                    fputs("Chatterfly ASR config send error=\(error.localizedDescription)\n", stderr)
-                    self.queue.async { self.report(error) }
-                }
+            webSocket.send(.string(configuration)) { [weak self] error in
+                guard let self, let error else { return }
+                AppLog.error("Chatterfly ASR config send error=\(error.localizedDescription)")
+                self.queue.async { self.report(error) }
             }
         }
         let packets = pendingPackets
@@ -351,29 +331,31 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
     }
 
     private static func frame(_ packet: Data) -> Data {
-        var frame = Data([UInt8((packet.count >> 8) & 0xff), UInt8(packet.count & 0xff)])
+        var frame = Data(capacity: packet.count + 2)
+        frame.append(UInt8((packet.count >> 8) & 0xff))
+        frame.append(UInt8(packet.count & 0xff))
         frame.append(packet)
         return frame
     }
 
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+    func sharedWebSocket(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         queue.async { [weak self] in
-            guard let self, !self.didFinish else { return }
+            guard let self, !self.didFinish, self.webSocket === webSocketTask else { return }
             self.didOpen = true
-            fputs("Chatterfly ASR websocket opened\n", stderr)
+            AppLog.info("Chatterfly ASR websocket opened")
             self.flushPendingPackets()
             self.callback { [weak self] in self?.onOpen?() }
         }
     }
 
-    func urlSession(
+    func sharedWebSocket(
         _ session: URLSession,
         webSocketTask: URLSessionWebSocketTask,
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
         queue.async { [weak self] in
-            guard let self, !self.didFinish else { return }
+            guard let self, !self.didFinish, self.webSocket === webSocketTask else { return }
             if self.isStopping {
                 self.finish()
             } else if let response = webSocketTask.response as? HTTPURLResponse,
@@ -383,7 +365,7 @@ final class ChatterflyASRClient: NSObject, URLSessionWebSocketDelegate, @uncheck
                     authenticationFailure: true
                 )
             } else {
-                fputs("Chatterfly ASR websocket closed code=\(closeCode.rawValue)\n", stderr)
+                AppLog.info("Chatterfly ASR websocket closed code=\(closeCode.rawValue)")
                 self.report(Self.makeError("Chatterfly 原生 ASR WebSocket 已关闭 (code=\(closeCode.rawValue))"))
             }
         }

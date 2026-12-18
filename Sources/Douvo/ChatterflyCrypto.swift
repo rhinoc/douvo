@@ -25,6 +25,51 @@ enum ChatterflyCryptoError: LocalizedError {
     }
 }
 
+private final class RSAPublicKeyCache: @unchecked Sendable {
+    static let shared = RSAPublicKeyCache()
+
+    private let lock = NSLock()
+    private var keysByBase64: [String: SecKey] = [:]
+
+    func key(forBase64 base64: String) throws -> SecKey {
+        lock.lock()
+        if let cached = keysByBase64[base64] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let keyData = Data(base64Encoded: base64) else {
+            throw ChatterflyCryptoError.invalidPublicKey
+        }
+        let attributes: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass: kSecAttrKeyClassPublic,
+            kSecAttrIsPermanent: false
+        ]
+        guard let publicKey = SecKeyCreateWithData(keyData as CFData, attributes as CFDictionary, nil) else {
+            throw ChatterflyCryptoError.invalidPublicKey
+        }
+
+        lock.lock()
+        keysByBase64[base64] = publicKey
+        lock.unlock()
+        return publicKey
+    }
+
+    var cachedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return keysByBase64.count
+    }
+
+    func invalidate() {
+        lock.lock()
+        keysByBase64.removeAll()
+        lock.unlock()
+    }
+}
+
 struct ChatterflyCrypto {
     // Extracted from SGSSERSAAESEncryptor in the installed Chatterfly build.
     static let rsaPublicKeyBase64 = [
@@ -84,23 +129,21 @@ struct ChatterflyCrypto {
         )
     }
 
+    static func cachedPublicKey(base64: String) throws -> SecKey {
+        try RSAPublicKeyCache.shared.key(forBase64: base64)
+    }
+
+    static var cachedPublicKeyCount: Int {
+        RSAPublicKeyCache.shared.cachedCount
+    }
+
     private static func rsaEncrypt(
         _ data: Data,
         publicKeyBase64: String,
         algorithm: SecKeyAlgorithm,
         oaepHash: ChatterflyOAEPHash?
     ) throws -> Data {
-        guard let keyData = Data(base64Encoded: publicKeyBase64) else {
-            throw ChatterflyCryptoError.invalidPublicKey
-        }
-        let attributes: [CFString: Any] = [
-            kSecAttrKeyType: kSecAttrKeyTypeRSA,
-            kSecAttrKeyClass: kSecAttrKeyClassPublic,
-            kSecAttrIsPermanent: false
-        ]
-        guard let publicKey = SecKeyCreateWithData(keyData as CFData, attributes as CFDictionary, nil) else {
-            throw ChatterflyCryptoError.invalidPublicKey
-        }
+        let publicKey = try cachedPublicKey(base64: publicKeyBase64)
         let input: Data
         if let oaepHash {
             input = try oaepEncode(data, keyByteCount: SecKeyGetBlockSize(publicKey), hash: oaepHash)
