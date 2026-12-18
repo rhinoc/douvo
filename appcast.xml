@@ -7,6 +7,22 @@
     <language>en</language>
 
     <item>
+      <title>Version 0.1.41</title>
+      <sparkle:version>0.1.41</sparkle:version>
+      <pubDate>Fri, 18 Dec 2026 04:46:00 +0000</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="markdown">
+## Changed
+
+- Reduce post-stop ASR wait by using a two-stage Doubao Web quiet-completion timer (1.5s initial safety timeout, 0.35s post-result debounce), firing ASR finish before saving debug audio, shortening Android tail silence to 200ms, and burst-flushing trailing frames on stop.
+      </description>
+      <enclosure
+        url="https://github.com/rhinoc/douvo/releases/download/v0.1.41/douvo-0.1.41-macos.dmg"
+        sparkle:edSignature="xLfcxGwG2A+SnXSWlacUZsmrZbGPgodGmpwwQIac6JdIllHNpzNuzV3swclEogKvHj3WOHQbVONgXxaBGpdEAA==" length="18873194"
+        type="application/octet-stream"/>
+    </item>
+
+    <item>
       <title>Version 0.1.40</title>
       <sparkle:version>0.1.40</sparkle:version>
       <pubDate>Fri, 18 Dec 2026 04:01:56 +0000</pubDate>
