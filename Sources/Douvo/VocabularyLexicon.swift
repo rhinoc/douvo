@@ -101,8 +101,9 @@ final class VocabularyUsageStore: @unchecked Sendable {
 }
 
 enum VocabularyLexicon {
-    private static let plainSeparators = CharacterSet(charactersIn: ",，、;；")
-    private static let aliasSeparators = CharacterSet(charactersIn: ",，、;；|")
+    private static let ruleSeparators = CharacterSet(charactersIn: ";；")
+    private static let plainSeparators = CharacterSet(charactersIn: ",，、")
+    private static let aliasSeparators = CharacterSet(charactersIn: ",，、|")
 
     /// Parses raw vocabulary text into structured entries while remaining fully backward-compatible
     /// with flat comma/newline-separated word lists.
@@ -129,17 +130,24 @@ enum VocabularyLexicon {
                 continue
             }
 
-            if let mapping = parseAliasMappingLine(line, appScope: currentScope) {
-                entries.append(mapping)
-                continue
-            }
+            // Semicolons split distinct rules/terms on a single line (helpful for CLI --vocabulary),
+            // while commas/pipes inside a rule separate multiple aliases for one `a, b => target` rule.
+            for rawSegment in line.components(separatedBy: ruleSeparators) {
+                let segment = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !segment.isEmpty else { continue }
 
-            let terms = line
-                .components(separatedBy: plainSeparators)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            for term in terms {
-                entries.append(VocabularyLexiconEntry(target: term, aliases: [], appScope: currentScope))
+                if let mapping = parseAliasMappingLine(segment, appScope: currentScope) {
+                    entries.append(mapping)
+                    continue
+                }
+
+                let terms = segment
+                    .components(separatedBy: plainSeparators)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                for term in terms {
+                    entries.append(VocabularyLexiconEntry(target: term, aliases: [], appScope: currentScope))
+                }
             }
         }
 

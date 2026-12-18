@@ -517,15 +517,21 @@ actor LocalASREngine {
 
     private var loadedModelID: String?
     private var loadedModel: Qwen3ASRModel?
+    private var inFlightLoad: (modelID: String, task: Task<Qwen3ASRModel, Error>)?
     private var idleUnloadTask: Task<Void, Never>?
     private var activePreviewCancel: AtomicCancelFlag?
-    private var isPrewarming = false
 
     func ensureLoaded(model: LocalASRModel) async throws -> Qwen3ASRModel {
         cancelIdleUnload()
         if loadedModelID == model.rawValue, let loadedModel {
             scheduleIdleUnload()
             return loadedModel
+        }
+
+        if let inFlightLoad, inFlightLoad.modelID == model.rawValue {
+            let instance = try await inFlightLoad.task.value
+            scheduleIdleUnload()
+            return instance
         }
 
         guard let modelDir = model.resolvedDirectoryURL else {
@@ -546,26 +552,39 @@ actor LocalASREngine {
             Memory.clearCache()
         }
 
-        let startedAt = ProcessInfo.processInfo.systemUptime
-        AppLog.info("Local ASR loading model=\(model.repositoryID) path=\(modelDir.path)")
-        let instance = try await Qwen3ASRModel.load(from: modelDir)
-        let loadMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
-        AppLog.info("Local ASR model ready model=\(model.repositoryID) loadMs=\(loadMs)")
-        loadedModelID = model.rawValue
-        loadedModel = instance
-        scheduleIdleUnload()
-        return instance
+        let loadTask = Task<Qwen3ASRModel, Error> {
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            AppLog.info("Local ASR loading model=\(model.repositoryID) path=\(modelDir.path)")
+            let instance = try await Qwen3ASRModel.load(from: modelDir)
+            let loadMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+            AppLog.info("Local ASR model ready model=\(model.repositoryID) loadMs=\(loadMs)")
+            return instance
+        }
+        inFlightLoad = (model.rawValue, loadTask)
+
+        do {
+            let instance = try await loadTask.value
+            if inFlightLoad?.modelID == model.rawValue {
+                inFlightLoad = nil
+            }
+            loadedModelID = model.rawValue
+            loadedModel = instance
+            scheduleIdleUnload()
+            return instance
+        } catch {
+            if inFlightLoad?.modelID == model.rawValue {
+                inFlightLoad = nil
+            }
+            throw error
+        }
     }
 
     func prewarm(model: LocalASRModel) async {
-        guard !isPrewarming else { return }
         if loadedModelID == model.rawValue, loadedModel != nil {
             scheduleIdleUnload()
             return
         }
         guard model.isDownloaded else { return }
-        isPrewarming = true
-        defer { isPrewarming = false }
         do {
             _ = try await ensureLoaded(model: model)
         } catch {

@@ -22,6 +22,14 @@ final class VocabularyLexiconTests: XCTestCase {
         XCTAssertEqual(entries[3], VocabularyLexiconEntry(target: "繁齐", aliases: ["凡齐"], appScope: nil))
         XCTAssertEqual(entries[4], VocabularyLexiconEntry(target: "微信群名", aliases: [], appScope: "com.tencent.xinWeChat"))
         XCTAssertEqual(entries[5], VocabularyLexiconEntry(target: "小繁", aliases: ["小凡"], appScope: "com.tencent.xinWeChat"))
+
+        // Semicolons allow mixing plain terms and alias rules on a single CLI line.
+        let singleLine = VocabularyLexicon.parseEntries(from: "繁齐; Douvo; Qwen3-ASR; pray, 背 => pre")
+        XCTAssertEqual(singleLine.count, 4)
+        XCTAssertEqual(singleLine[0].target, "繁齐")
+        XCTAssertEqual(singleLine[1].target, "Douvo")
+        XCTAssertEqual(singleLine[2].target, "Qwen3-ASR")
+        XCTAssertEqual(singleLine[3], VocabularyLexiconEntry(target: "pre", aliases: ["pray", "背"], appScope: nil))
     }
 
     func testRankedASRHotwordsExcludesAliasesAndRanksByScopeFrequencyAndRecency() {

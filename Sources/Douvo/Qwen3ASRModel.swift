@@ -400,7 +400,7 @@ func qwen3ASRFeatureOutputLength(forFrameCount frameCount: Int) -> Int {
     return fullChunks * 13 + remainderTokens
 }
 
-private final class Qwen3ASRSinusoidalPE: Module {
+private struct Qwen3ASRSinusoidalPE: @unchecked Sendable {
     let positionalEmbedding: MLXArray
 
     init(length: Int, channels: Int, maxTimescale: Float = 10_000.0) {
@@ -416,7 +416,6 @@ private final class Qwen3ASRSinusoidalPE: Module {
             [MLX.sin(scaledTime), MLX.cos(scaledTime)],
             axis: 1
         )
-        super.init()
     }
 
     func callAsFunction(_ seqLen: Int) -> MLXArray {
