@@ -7,6 +7,22 @@
     <language>en</language>
 
     <item>
+      <title>Version 0.1.40</title>
+      <sparkle:version>0.1.40</sparkle:version>
+      <pubDate>Fri, 18 Dec 2026 04:01:56 +0000</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="markdown">
+## Added
+
+- Add generic multi-turn incremental AI post-processing for long dictations across Chatterfly, Doubao Web, and Doubao Android using both local MLX and remote LLM backends.
+      </description>
+      <enclosure
+        url="https://github.com/rhinoc/douvo/releases/download/v0.1.40/douvo-0.1.40-macos.dmg"
+        sparkle:edSignature="+P0KgD63pJXmHk1XTZlQVV9Qs8uu53dOwK4+x/jWIbmt804pn3cNkS1wySlU5r4nnp2eLN5GIU1fD1RBllNbAQ==" length="18880236"
+        type="application/octet-stream"/>
+    </item>
+
+    <item>
       <title>Version 0.1.39</title>
       <sparkle:version>0.1.39</sparkle:version>
       <pubDate>Fri, 18 Dec 2026 03:43:05 +0000</pubDate>
