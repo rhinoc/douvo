@@ -129,6 +129,16 @@ final class PromptCacheAndPrewarmTests: XCTestCase {
         XCTAssertTrue(instructions.contains("上一句内容"))
     }
 
+    func testPrefixCacheSentinelsHaveDisjointLeadingCharacters() {
+        XCTAssertNotEqual(
+            LocalLLMPostProcessor.prefixSentinelA.first,
+            LocalLLMPostProcessor.prefixSentinelB.first,
+            "Prefix cache sentinels must start with distinct characters so longestCommonTokenPrefix never absorbs sentinel tokens."
+        )
+        XCTAssertFalse(LocalLLMPostProcessor.prefixSentinelA.isEmpty)
+        XCTAssertFalse(LocalLLMPostProcessor.prefixSentinelB.isEmpty)
+    }
+
     func testLongestCommonTokenPrefix() {
         XCTAssertEqual(
             LocalLLMPostProcessor.longestCommonTokenPrefix([1, 2, 3, 10, 11], [1, 2, 3, 20, 21]),

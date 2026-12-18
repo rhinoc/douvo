@@ -492,8 +492,10 @@ actor LocalLLMPostProcessor {
         let prefixCacheTokens: Int
     }
 
-    private static let prefixSentinelA = "__DOUVO_PREFIX_SENTINEL_A__"
-    private static let prefixSentinelB = "__DOUVO_PREFIX_SENTINEL_B__"
+    // Sentinels must start with distinct tokens so longestCommonTokenPrefix stops
+    // strictly at the chat-template boundary before user content begins.
+    static let prefixSentinelA = "ALPHA_SENTINEL_A"
+    static let prefixSentinelB = "OMEGA_SENTINEL_B"
 
     private var states: [LocalLLMModel: State] = [:]
     private var cachedSystemPrefix: CachedSystemPrefix?
