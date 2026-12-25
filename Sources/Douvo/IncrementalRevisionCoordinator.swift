@@ -292,7 +292,11 @@ struct IncrementalTranscriptChunker: Sendable {
 }
 
 enum IncrementalOutputJoiner {
-    static func join(_ segments: [String], punctuationStyle: PunctuationStyle) -> String {
+    static func join(
+        _ segments: [String],
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool = true
+    ) -> String {
         let nonEmpty = segments
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -311,9 +315,10 @@ enum IncrementalOutputJoiner {
             }
         }
 
-        return LocalLLMPostProcessor.applyPunctuationStyle(
+        return LocalLLMPostProcessor.applyOutputFormatting(
             to: combined,
-            style: punctuationStyle
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing
         )
     }
 
@@ -407,6 +412,7 @@ actor IncrementalRevisionCoordinator {
             userPromptTemplate: firstTurnConfiguration.userPromptTemplate,
             vocabulary: firstTurnConfiguration.vocabulary,
             punctuationStyle: firstTurnConfiguration.punctuationStyle,
+            cjkLatinSpacing: firstTurnConfiguration.cjkLatinSpacing,
             removeFillerWords: firstTurnConfiguration.removeFillerWords,
             softenEmotionalLanguage: firstTurnConfiguration.softenEmotionalLanguage,
             outputStyle: firstTurnConfiguration.outputStyle,
@@ -437,6 +443,7 @@ actor IncrementalRevisionCoordinator {
             userPromptTemplate: base.userPromptTemplate,
             vocabulary: base.vocabulary,
             punctuationStyle: turnPunctuationStyle,
+            cjkLatinSpacing: base.cjkLatinSpacing,
             removeFillerWords: base.removeFillerWords,
             softenEmotionalLanguage: base.softenEmotionalLanguage,
             outputStyle: base.outputStyle,
@@ -545,7 +552,8 @@ actor IncrementalRevisionCoordinator {
 
         let joined = IncrementalOutputJoiner.join(
             allOutputs,
-            punctuationStyle: basePromptConfiguration.punctuationStyle
+            punctuationStyle: basePromptConfiguration.punctuationStyle,
+            cjkLatinSpacing: basePromptConfiguration.cjkLatinSpacing
         )
         await turnClient.release()
 

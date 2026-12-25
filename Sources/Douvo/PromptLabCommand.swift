@@ -37,6 +37,7 @@ private struct PromptLabConfig: Decodable {
     let vocabulary: StringList
     let vocabularyFile: String?
     let punctuationStyle: String?
+    let cjkLatinSpacing: Bool?
     let removeFillerWords: Bool?
     let softenEmotionalLanguage: Bool?
     let outputStyle: String?
@@ -70,6 +71,7 @@ private struct PromptLabConfig: Decodable {
         case vocabulary
         case vocabularyFile
         case punctuationStyle
+        case cjkLatinSpacing
         case removeFillerWords
         case softenEmotionalLanguage
         case outputStyle
@@ -100,6 +102,7 @@ private struct PromptLabConfig: Decodable {
         vocabulary = try container.decodeIfPresent(StringList.self, forKey: .vocabulary) ?? StringList([])
         vocabularyFile = try container.decodeIfPresent(String.self, forKey: .vocabularyFile)
         punctuationStyle = try container.decodeIfPresent(String.self, forKey: .punctuationStyle)
+        cjkLatinSpacing = try container.decodeIfPresent(Bool.self, forKey: .cjkLatinSpacing)
         removeFillerWords = try container.decodeIfPresent(Bool.self, forKey: .removeFillerWords)
         softenEmotionalLanguage = try container.decodeIfPresent(Bool.self, forKey: .softenEmotionalLanguage)
         outputStyle = try container.decodeIfPresent(String.self, forKey: .outputStyle)
@@ -202,6 +205,7 @@ private struct PromptLabRunner {
             "models": modelResults,
             "runs": runs,
             "punctuation_style": promptConfiguration.punctuationStyle.rawValue,
+            "cjk_latin_spacing": promptConfiguration.cjkLatinSpacing,
             "remove_filler_words": promptConfiguration.removeFillerWords,
             "soften_emotional_language": promptConfiguration.softenEmotionalLanguage,
             "output_style": promptConfiguration.outputStyle.rawValue,
@@ -333,6 +337,7 @@ private struct PromptLabRunner {
             userPromptTemplate: userPrompt,
             vocabulary: vocabulary,
             punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: config.cjkLatinSpacing ?? LocalLLMSettingsStore.cjkLatinSpacing,
             removeFillerWords: config.removeFillerWords ?? LocalLLMSettingsStore.removeFillerWords,
             softenEmotionalLanguage: config.softenEmotionalLanguage ?? LocalLLMSettingsStore.softenEmotionalLanguage,
             outputStyle: outputStyle,

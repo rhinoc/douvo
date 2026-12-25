@@ -503,6 +503,7 @@ private final class SettingsPanelModel: ObservableObject {
     @Published var localVocabulary = LocalLLMSettingsStore.vocabulary
     @Published var bageshuoVocabularyWordCount = BageshuoVocabularyStore.importedWordCount
     @Published var localPunctuationStyle = LocalLLMSettingsStore.punctuationStyle
+    @Published var localCJKLatinSpacing = LocalLLMSettingsStore.cjkLatinSpacing
     @Published var localRemoveFillerWords = LocalLLMSettingsStore.removeFillerWords
     @Published var localSoftenEmotionalLanguage = LocalLLMSettingsStore.softenEmotionalLanguage
     @Published var localOutputStyle = LocalLLMSettingsStore.outputStyle
@@ -1659,6 +1660,24 @@ private struct SettingsPanelView: View {
                     settingsDivider()
 
                     correctionListRow(
+                        L10n.text(en: "Auto CJK-Latin Spacing", zh: "中英文自动空格"),
+                        help: L10n.text(
+                            en: "Automatically insert spaces between Chinese characters and English words or numbers (e.g., \"用 Qwen3 跑 50% 左右\"). Preserves URLs, emails, file paths, and code.",
+                            zh: "自动在中文与英文、数字之间插入半角空格（如“用 Qwen3 跑 50% 左右”），自动跳过链接、邮箱、文件路径和代码块。"
+                        ),
+                        height: 48,
+                        labelWidth: 168,
+                        contentAlignment: .trailing
+                    ) {
+                        Toggle("", isOn: cjkLatinSpacingBinding)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    settingsDivider()
+
+                    correctionListRow(
                         L10n.text(en: "Vocabulary", zh: "词库"),
                         help: L10n.text(
                             en: "Add words, names, or explicit mishearing rules like `pray => pre` or `pray, 背 => pre`. Target terms are sent as ASR hotwords while alias rules correct outputs deterministically.",
@@ -2673,6 +2692,18 @@ private struct SettingsPanelView: View {
             set: { newValue in
                 model.localPunctuationStyle = newValue
                 LocalLLMSettingsStore.punctuationStyle = newValue
+            }
+        )
+    }
+
+    private var cjkLatinSpacingBinding: Binding<Bool> {
+        Binding(
+            get: {
+                model.localCJKLatinSpacing
+            },
+            set: { newValue in
+                model.localCJKLatinSpacing = newValue
+                LocalLLMSettingsStore.cjkLatinSpacing = newValue
             }
         )
     }

@@ -1167,7 +1167,11 @@ final class TranscriptionManager {
                 } catch {
                     self.transcriptionTrace?.event("correction.failed", metadata: ["error": error.localizedDescription])
                     AppLog.error("Local LLM postprocess failed; using raw text error=\(error.localizedDescription)")
-                    finalText = correctionRequest.fallbackText
+                    finalText = LocalLLMPostProcessor.applyOutputFormatting(
+                        to: correctionRequest.fallbackText,
+                        punctuationStyle: LocalLLMSettingsStore.punctuationStyle,
+                        cjkLatinSpacing: LocalLLMSettingsStore.cjkLatinSpacing
+                    )
                 }
 
                 guard !Task.isCancelled, self.isCompletingTranscription else { return }
@@ -1869,6 +1873,7 @@ final class TranscriptionManager {
             userPromptTemplate: current.userPromptTemplate,
             vocabulary: current.vocabulary,
             punctuationStyle: current.punctuationStyle,
+            cjkLatinSpacing: current.cjkLatinSpacing,
             removeFillerWords: current.removeFillerWords,
             softenEmotionalLanguage: current.softenEmotionalLanguage,
             outputStyle: current.outputStyle,

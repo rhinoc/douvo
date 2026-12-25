@@ -288,6 +288,7 @@ struct LocalLLMPromptConfiguration: Sendable {
     let userPromptTemplate: String
     let vocabulary: String
     let punctuationStyle: PunctuationStyle
+    let cjkLatinSpacing: Bool
     let removeFillerWords: Bool
     let softenEmotionalLanguage: Bool
     let outputStyle: LocalLLMOutputStyle
@@ -312,6 +313,7 @@ struct LocalLLMPromptConfiguration: Sendable {
         userPromptTemplate: String,
         vocabulary: String,
         punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool = true,
         removeFillerWords: Bool,
         softenEmotionalLanguage: Bool,
         outputStyle: LocalLLMOutputStyle,
@@ -328,6 +330,7 @@ struct LocalLLMPromptConfiguration: Sendable {
         self.userPromptTemplate = userPromptTemplate
         self.vocabulary = vocabulary
         self.punctuationStyle = punctuationStyle
+        self.cjkLatinSpacing = cjkLatinSpacing
         self.removeFillerWords = removeFillerWords
         self.softenEmotionalLanguage = softenEmotionalLanguage
         self.outputStyle = outputStyle
@@ -347,6 +350,7 @@ struct LocalLLMPromptConfiguration: Sendable {
             userPromptTemplate: userPromptTemplate,
             vocabulary: vocabulary,
             punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing,
             removeFillerWords: removeFillerWords,
             softenEmotionalLanguage: softenEmotionalLanguage,
             outputStyle: outputStyle,
@@ -393,6 +397,7 @@ struct LocalLLMPromptConfiguration: Sendable {
             userPromptTemplate: userPromptTemplate,
             vocabulary: LocalLLMSettingsStore.effectiveVocabulary,
             punctuationStyle: LocalLLMSettingsStore.punctuationStyle,
+            cjkLatinSpacing: LocalLLMSettingsStore.cjkLatinSpacing,
             removeFillerWords: LocalLLMSettingsStore.removeFillerWords,
             softenEmotionalLanguage: LocalLLMSettingsStore.softenEmotionalLanguage,
             outputStyle: LocalLLMSettingsStore.outputStyle,
@@ -666,6 +671,7 @@ actor LocalLLMPostProcessor {
         let settingsEnabled = Self.isEnabled
         let shouldRun = !requiresEnabled || settingsEnabled
         let punctuationStyle = promptConfiguration.punctuationStyle
+        let cjkLatinSpacing = promptConfiguration.cjkLatinSpacing
         traceMetadata["enabled"] = String(settingsEnabled)
         traceMetadata["requires_enabled"] = String(requiresEnabled)
         traceMetadata["input_chars"] = String(input.count)
@@ -673,6 +679,7 @@ actor LocalLLMPostProcessor {
         traceMetadata["model_display_name"] = model.displayName
         traceMetadata["model_state_before"] = modelStateDescription(for: model)
         traceMetadata["punctuation_style"] = punctuationStyle.rawValue
+        traceMetadata["cjk_latin_spacing"] = String(cjkLatinSpacing)
         traceMetadata["remove_filler_words"] = String(promptConfiguration.removeFillerWords)
         traceMetadata["soften_emotional_language"] = String(promptConfiguration.softenEmotionalLanguage)
         traceMetadata["output_style"] = promptConfiguration.outputStyle.rawValue
@@ -699,7 +706,11 @@ actor LocalLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = Self.applyPunctuationStyle(to: fallbackRawText, style: punctuationStyle)
+            let finalText = Self.applyOutputFormatting(
+                to: fallbackRawText,
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
+            )
             timings.append(TraceTiming(
                 name: "correction.prepare",
                 milliseconds: Self.milliseconds(since: prepareStart),
@@ -722,7 +733,8 @@ actor LocalLLMPostProcessor {
             let finalText = Self.fallbackText(
                 for: fallbackRawText,
                 vocabulary: promptConfiguration.vocabulary,
-                punctuationStyle: punctuationStyle
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
             )
             AppLog.error("Local LLM postprocess skipped; runtime unavailable reason=\(runtimeUnavailableReason)")
             timings.append(TraceTiming(
@@ -756,7 +768,8 @@ actor LocalLLMPostProcessor {
             let finalText = Self.fallbackText(
                 for: fallbackRawText,
                 vocabulary: promptConfiguration.vocabulary,
-                punctuationStyle: punctuationStyle
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
             )
             AppLog.error("Local LLM postprocess skipped; model not downloaded model=\(model.repositoryID)")
             timings.append(TraceTiming(name: "correction.total", milliseconds: Self.milliseconds(since: totalStart)))
@@ -877,12 +890,17 @@ actor LocalLLMPostProcessor {
                 let finalText: String
                 if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
                     let normalized = Self.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
-                    finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
+                    finalText = Self.applyOutputFormatting(
+                        to: normalized,
+                        punctuationStyle: punctuationStyle,
+                        cjkLatinSpacing: cjkLatinSpacing
+                    )
                 } else {
                     finalText = Self.fallbackText(
                         for: fallbackRawText,
                         vocabulary: promptConfiguration.vocabulary,
                         punctuationStyle: punctuationStyle,
+                        cjkLatinSpacing: cjkLatinSpacing,
                         activeAppBundleID: promptConfiguration.activeAppBundleID
                     )
                 }
@@ -917,7 +935,11 @@ actor LocalLLMPostProcessor {
                     activeAppBundleID: promptConfiguration.activeAppBundleID
                 )
             }
-            let finalText = Self.applyPunctuationStyle(to: vocabularyNormalized, style: punctuationStyle)
+            let finalText = Self.applyOutputFormatting(
+                to: vocabularyNormalized,
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
+            )
 
             timings.append(TraceTiming(
                 name: "correction.clean_validate",
@@ -943,12 +965,17 @@ actor LocalLLMPostProcessor {
             let finalText: String
             if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
                 let normalized = Self.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
-                finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
+                finalText = Self.applyOutputFormatting(
+                    to: normalized,
+                    punctuationStyle: punctuationStyle,
+                    cjkLatinSpacing: cjkLatinSpacing
+                )
             } else {
                 finalText = Self.fallbackText(
                     for: fallbackRawText,
                     vocabulary: promptConfiguration.vocabulary,
-                    punctuationStyle: punctuationStyle
+                    punctuationStyle: punctuationStyle,
+                    cjkLatinSpacing: cjkLatinSpacing
                 )
             }
             markRuntimeUnavailableIfNeeded(error)
@@ -1925,12 +1952,14 @@ actor LocalLLMPostProcessor {
         for rawText: String,
         vocabulary: String,
         punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool = true,
         activeAppBundleID: String = ""
     ) -> String {
         fallbackText(
             for: rawText,
             vocabulary: vocabulary,
             punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing,
             activeAppBundleID: activeAppBundleID
         )
     }
@@ -1966,6 +1995,18 @@ actor LocalLLMPostProcessor {
         style: PunctuationStyle
     ) -> String {
         applyPunctuationStyle(to: text, style: style)
+    }
+
+    static func applyCorrectionOutputFormatting(
+        to text: String,
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool
+    ) -> String {
+        applyOutputFormatting(
+            to: text,
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing
+        )
     }
 
     static func cleanCorrectionResponse(_ response: String) -> String {
@@ -2155,6 +2196,7 @@ actor LocalLLMPostProcessor {
         for rawText: String,
         vocabulary: String,
         punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool = true,
         activeAppBundleID: String = ""
     ) -> String {
         let normalized = applyVocabularyNormalizations(
@@ -2162,7 +2204,11 @@ actor LocalLLMPostProcessor {
             vocabulary: vocabulary,
             activeAppBundleID: activeAppBundleID
         )
-        return applyPunctuationStyle(to: normalized, style: punctuationStyle)
+        return applyOutputFormatting(
+            to: normalized,
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing
+        )
     }
 
     private static func applyVocabularyNormalizations(
@@ -3364,6 +3410,16 @@ actor LocalLLMPostProcessor {
         text.reduce(0) { count, character in
             character.unicodeScalars.contains(where: isCJKScalar) ? count + 1 : count
         }
+    }
+
+    static func applyOutputFormatting(
+        to text: String,
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool
+    ) -> String {
+        let punctuated = applyPunctuationStyle(to: text, style: punctuationStyle)
+        guard cjkLatinSpacing else { return punctuated }
+        return TextSpacingFormatter.applyCJKLatinSpacing(to: punctuated)
     }
 
     static func applyPunctuationStyle(

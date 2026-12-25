@@ -595,9 +595,10 @@ actor CorrectionPostProcessor {
             guard candidates.isEmpty else { return nil }
         }
 
-        return LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+        return LocalLLMPostProcessor.applyCorrectionOutputFormatting(
             to: trimmed,
-            style: promptConfiguration.punctuationStyle
+            punctuationStyle: promptConfiguration.punctuationStyle,
+            cjkLatinSpacing: promptConfiguration.cjkLatinSpacing
         )
     }
 
@@ -637,7 +638,8 @@ actor CorrectionPostProcessor {
                     "outcome": fastText == input ? "unchanged" : "corrected",
                     "input_chars": String(input.count),
                     "output_chars": String(fastText.count),
-                    "punctuation_style": fastPathConfig.punctuationStyle.rawValue
+                    "punctuation_style": fastPathConfig.punctuationStyle.rawValue,
+                    "cjk_latin_spacing": String(fastPathConfig.cjkLatinSpacing)
                 ]
                 let debugInfo = LocalLLMPostprocessDebugInfo(
                     systemPrompt: nil,
@@ -802,6 +804,7 @@ actor RemoteLLMPostProcessor {
         let settingsEnabled = LocalLLMPostProcessor.isCorrectionEnabled
         let shouldRun = !requiresEnabled || settingsEnabled
         let punctuationStyle = promptConfiguration.punctuationStyle
+        let cjkLatinSpacing = promptConfiguration.cjkLatinSpacing
 
         metadata["backend"] = "remote"
         metadata["enabled"] = String(settingsEnabled)
@@ -812,6 +815,7 @@ actor RemoteLLMPostProcessor {
         metadata["model"] = configuration.model
         metadata["base_url_host"] = Self.hostDescription(configuration.baseURL)
         metadata["punctuation_style"] = punctuationStyle.rawValue
+        metadata["cjk_latin_spacing"] = String(cjkLatinSpacing)
         metadata["remove_filler_words"] = String(promptConfiguration.removeFillerWords)
         metadata["soften_emotional_language"] = String(promptConfiguration.softenEmotionalLanguage)
         metadata["output_style"] = promptConfiguration.outputStyle.rawValue
@@ -836,7 +840,8 @@ actor RemoteLLMPostProcessor {
             let finalText = LocalLLMPostProcessor.fallbackCorrectionText(
                 for: fallbackRawText,
                 vocabulary: "",
-                punctuationStyle: punctuationStyle
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
             )
             timings.append(TraceTiming(
                 name: "correction.prepare",
@@ -854,7 +859,8 @@ actor RemoteLLMPostProcessor {
             let finalText = LocalLLMPostProcessor.fallbackCorrectionText(
                 for: fallbackRawText,
                 vocabulary: promptConfiguration.vocabulary,
-                punctuationStyle: punctuationStyle
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
             )
             timings.append(TraceTiming(
                 name: "correction.prepare",
@@ -939,15 +945,17 @@ actor RemoteLLMPostProcessor {
                 let finalText: String
                 if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
                     let normalized = LocalLLMPostProcessor.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
-                    finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+                    finalText = LocalLLMPostProcessor.applyCorrectionOutputFormatting(
                         to: normalized,
-                        style: punctuationStyle
+                        punctuationStyle: punctuationStyle,
+                        cjkLatinSpacing: cjkLatinSpacing
                     )
                 } else {
                     finalText = LocalLLMPostProcessor.fallbackCorrectionText(
                         for: fallbackRawText,
                         vocabulary: promptConfiguration.vocabulary,
                         punctuationStyle: punctuationStyle,
+                        cjkLatinSpacing: cjkLatinSpacing,
                         activeAppBundleID: promptConfiguration.activeAppBundleID
                     )
                 }
@@ -973,9 +981,10 @@ actor RemoteLLMPostProcessor {
                     activeAppBundleID: promptConfiguration.activeAppBundleID
                 )
             }
-            let finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+            let finalText = LocalLLMPostProcessor.applyCorrectionOutputFormatting(
                 to: vocabularyNormalized,
-                style: punctuationStyle
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
             )
             timings.append(TraceTiming(
                 name: "correction.clean_validate",
@@ -991,15 +1000,17 @@ actor RemoteLLMPostProcessor {
             let finalText: String
             if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
                 let normalized = LocalLLMPostProcessor.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
-                finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+                finalText = LocalLLMPostProcessor.applyCorrectionOutputFormatting(
                     to: normalized,
-                    style: punctuationStyle
+                    punctuationStyle: punctuationStyle,
+                    cjkLatinSpacing: cjkLatinSpacing
                 )
             } else {
                 finalText = LocalLLMPostProcessor.fallbackCorrectionText(
                     for: fallbackRawText,
                     vocabulary: promptConfiguration.vocabulary,
-                    punctuationStyle: punctuationStyle
+                    punctuationStyle: punctuationStyle,
+                    cjkLatinSpacing: cjkLatinSpacing
                 )
             }
             timings.append(TraceTiming(name: "correction.total", milliseconds: Self.milliseconds(since: totalStart)))

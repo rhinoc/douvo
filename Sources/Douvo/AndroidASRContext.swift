@@ -90,6 +90,7 @@ extension LocalLLMPromptConfiguration {
             userPromptTemplate: userPromptTemplate,
             vocabulary: vocabulary,
             punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing,
             removeFillerWords: removeFillerWords,
             softenEmotionalLanguage: softenEmotionalLanguage,
             outputStyle: outputStyle,
