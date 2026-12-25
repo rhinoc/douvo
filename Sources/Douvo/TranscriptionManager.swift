@@ -1391,7 +1391,11 @@ final class TranscriptionManager {
                 vocabulary: vocabulary,
                 activeAppBundleID: activeAppBundleID
             )
-            finalText = aliasResult.text
+            if aliasResult.text != trimmed && LocalLLMSettingsStore.cjkLatinSpacing {
+                finalText = TextSpacingFormatter.applyCJKLatinSpacing(to: aliasResult.text)
+            } else {
+                finalText = aliasResult.text
+            }
             let matchedTargets = aliasResult.matchedTargets + VocabularyLexicon.matchedTargetWords(
                 in: finalText,
                 vocabulary: vocabulary,

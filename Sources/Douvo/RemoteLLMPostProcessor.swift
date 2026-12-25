@@ -837,9 +837,10 @@ actor RemoteLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = LocalLLMPostProcessor.fallbackCorrectionText(
-                for: fallbackRawText,
-                vocabulary: "",
+            let finalText = LocalLLMPostProcessor.applyDisabledOutputFormatting(
+                to: fallbackRawText,
+                vocabulary: promptConfiguration.vocabulary,
+                activeAppBundleID: promptConfiguration.activeAppBundleID,
                 punctuationStyle: punctuationStyle,
                 cjkLatinSpacing: cjkLatinSpacing
             )

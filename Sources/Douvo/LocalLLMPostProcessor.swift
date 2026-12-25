@@ -706,8 +706,10 @@ actor LocalLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = Self.applyOutputFormatting(
+            let finalText = Self.applyDisabledOutputFormatting(
                 to: fallbackRawText,
+                vocabulary: promptConfiguration.vocabulary,
+                activeAppBundleID: promptConfiguration.activeAppBundleID,
                 punctuationStyle: punctuationStyle,
                 cjkLatinSpacing: cjkLatinSpacing
             )
@@ -3410,6 +3412,25 @@ actor LocalLLMPostProcessor {
         text.reduce(0) { count, character in
             character.unicodeScalars.contains(where: isCJKScalar) ? count + 1 : count
         }
+    }
+
+    static func applyDisabledOutputFormatting(
+        to text: String,
+        vocabulary: String,
+        activeAppBundleID: String = "",
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool
+    ) -> String {
+        let aliasApplied = VocabularyLexicon.applyExplicitAliases(
+            to: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        ).text
+        return applyOutputFormatting(
+            to: aliasApplied,
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing
+        )
     }
 
     static func applyOutputFormatting(

@@ -128,4 +128,28 @@ final class TextSpacingFormatterTests: XCTestCase {
             "用 Qwen3 的效果很好。"
         )
     }
+
+    func testExplicitAliasesRunBeforeCJKLatinSpacingWhenAIDisabled() {
+        XCTAssertEqual(
+            LocalLLMPostProcessor.applyDisabledOutputFormatting(
+                to: "C加加代码，用千问跑50%左右。",
+                vocabulary: """
+                C加加 => C++
+                千问 => Qwen
+                """,
+                punctuationStyle: .complete,
+                cjkLatinSpacing: true
+            ),
+            "C++ 代码，用 Qwen 跑 50% 左右。"
+        )
+        XCTAssertEqual(
+            LocalLLMPostProcessor.applyDisabledOutputFormatting(
+                to: "C加加代码。",
+                vocabulary: "C加加 => C++",
+                punctuationStyle: .omitFinal,
+                cjkLatinSpacing: true
+            ),
+            "C++ 代码"
+        )
+    }
 }
