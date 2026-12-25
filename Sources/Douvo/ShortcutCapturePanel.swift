@@ -4246,6 +4246,7 @@ private struct LocalASRSettingsSectionView: View {
     @ObservedObject private var downloadManager = LocalASRDownloadManager.shared
     @State private var selectedModel = LocalASRSettingsStore.model
     @State private var livePreviewEnabled = LocalASRSettingsStore.livePreviewEnabled
+    @State private var speculativeDecodingEnabled = LocalASRSettingsStore.speculativeDecodingEnabled
     @State private var refreshNonce = 0
     let onModelAvailabilityChanged: () -> Void
     let onPresentToast: (String, SettingsToastKind) -> Void
@@ -4282,6 +4283,13 @@ private struct LocalASRSettingsSectionView: View {
             .padding(.horizontal, 14)
             .frame(height: 44)
 
+            if let draft = selectedModel.recommendedDFlashDraft {
+                Divider()
+                    .padding(.horizontal, 14)
+
+                dflashDraftRow(draft)
+            }
+
             Divider()
                 .padding(.horizontal, 14)
 
@@ -4311,6 +4319,88 @@ private struct LocalASRSettingsSectionView: View {
             refreshNonce += 1
             onModelAvailabilityChanged()
         }
+        .onChange(of: downloadManager.draftDownloadStates) { _, _ in
+            refreshNonce += 1
+        }
+    }
+
+    private func dflashDraftRow(_ draft: LocalASRDFlashDraftModel) -> some View {
+        let _ = refreshNonce
+        let isDownloaded = draft.isDownloaded
+        let downloadState = downloadManager.draftDownloadStates[draft]
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(L10n.text(en: "Speculative Decoding (DFlash)", zh: "投机解码加速 (DFlash)"))
+                        .font(.system(size: 13))
+                        .foregroundColor(.primary)
+                    Text("Lossless")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+                Text("\(draft.detailText) · \(draft.downloadSizeText)")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            if case .downloading(_, let progress) = downloadState {
+                HStack(spacing: 6) {
+                    ProgressView(value: progress)
+                        .frame(width: 64)
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .frame(width: 32, alignment: .trailing)
+                    Button(L10n.text(en: "Cancel", zh: "取消")) {
+                        downloadManager.cancelDraftDownload(draft)
+                    }
+                    .controlSize(.small)
+                    .focusable(false)
+                }
+            } else if isDownloaded {
+                HStack(spacing: 8) {
+                    Toggle("", isOn: Binding(
+                        get: { speculativeDecodingEnabled },
+                        set: { newValue in
+                            speculativeDecodingEnabled = newValue
+                            LocalASRSettingsStore.speculativeDecodingEnabled = newValue
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    Button(L10n.text(en: "Delete", zh: "删除")) {
+                        Task {
+                            do {
+                                try await downloadManager.deleteDownloadedDraft(draft)
+                                refreshNonce += 1
+                            } catch {
+                                onPresentToast(error.localizedDescription, .error)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .focusable(false)
+                }
+            } else {
+                Button(L10n.text(en: "Download", zh: "下载")) {
+                    speculativeDecodingEnabled = true
+                    LocalASRSettingsStore.speculativeDecodingEnabled = true
+                    downloadManager.startDraftDownload(draft)
+                }
+                .controlSize(.small)
+                .focusable(false)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 
     private func modelRow(_ model: LocalASRModel) -> some View {

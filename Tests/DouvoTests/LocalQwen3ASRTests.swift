@@ -446,5 +446,135 @@ final class LocalQwen3ASRTests: XCTestCase {
         XCTAssertEqual(parsed.localModelID, "cohereTranscribe2Nano8Bit")
         XCTAssertEqual(parsed.appleLocale, "zh-Hans-CN")
         XCTAssertEqual(parsed.selection, ASRProviderSelection(.local))
+        XCTAssertFalse(parsed.benchmarkSpeculative)
+
+        let bench = try ASRLabCommand.options(from: [
+            "Douvo",
+            "--asr-lab", "/tmp/demo.wav",
+            "--providers", "local",
+            "--local-model", "qwen3ASR17B4Bit",
+            "--benchmark-speculative"
+        ])
+        XCTAssertTrue(bench.benchmarkSpeculative)
+        XCTAssertEqual(bench.localModelID, "qwen3ASR17B4Bit")
+    }
+
+    func testDFlashConfigDecodingSpeculatorsAndZLabFormats() throws {
+        let speculatorsJSON = """
+        {
+          "architectures": ["DFlashDraftModel"],
+          "aux_hidden_state_layer_ids": [2, 14, 25],
+          "block_size": 8,
+          "draft_vocab_size": 48000,
+          "mask_token_id": 151705,
+          "sample_from_anchor": false,
+          "sliding_window_non_causal": false,
+          "speculators_model_type": "dflash",
+          "transformer_layer_config": {
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": { "rope_theta": 1000000 },
+            "sliding_window": 32768,
+            "vocab_size": 151936,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"]
+          }
+        }
+        """
+        let specCfg = try Qwen3ASRDFlashConfig.decode(from: Data(speculatorsJSON.utf8))
+        XCTAssertEqual(specCfg.auxLayerIDs, [2, 14, 25])
+        XCTAssertEqual(specCfg.blockSize, 8)
+        XCTAssertEqual(specCfg.numSpeculativeTokens, 7)
+        XCTAssertEqual(specCfg.draftVocabSize, 48000)
+        XCTAssertEqual(specCfg.hiddenSize, 2048)
+        XCTAssertEqual(specCfg.targetHiddenSize, 2048)
+        XCTAssertEqual(specCfg.maskTokenID, 151705)
+        XCTAssertTrue(specCfg.isCausal(layerIndex: 0))
+
+        let zlabJSON = """
+        {
+          "architectures": ["DFlashDraftModel"],
+          "model_type": "qwen3",
+          "block_size": 16,
+          "dflash_config": {
+            "mask_token_id": 151705,
+            "target_layer_ids": [1, 7, 13, 19, 25]
+          },
+          "hidden_size": 2048,
+          "intermediate_size": 6144,
+          "num_hidden_layers": 5,
+          "num_attention_heads": 16,
+          "num_key_value_heads": 8,
+          "head_dim": 128,
+          "rms_norm_eps": 1e-6,
+          "rope_theta": 1000000,
+          "vocab_size": 151936,
+          "layer_types": ["full_attention", "full_attention", "full_attention", "full_attention", "full_attention"]
+        }
+        """
+        let zlabCfg = try Qwen3ASRDFlashConfig.decode(from: Data(zlabJSON.utf8))
+        XCTAssertEqual(zlabCfg.auxLayerIDs, [1, 7, 13, 19, 25])
+        XCTAssertEqual(zlabCfg.blockSize, 16)
+        XCTAssertEqual(zlabCfg.numSpeculativeTokens, 15)
+        XCTAssertNil(zlabCfg.draftVocabSize)
+        XCTAssertFalse(zlabCfg.isCausal(layerIndex: 0))
+
+        // Verify target hidden_size compatibility check rejects mismatched target/draft pairs.
+        let textConfig06B = try JSONDecoder().decode(
+            Qwen3TextConfig.self,
+            from: Data(#"{"hidden_size": 1024, "num_hidden_layers": 28}"#.utf8)
+        )
+        let textConfig17B = try JSONDecoder().decode(
+            Qwen3TextConfig.self,
+            from: Data(#"{"hidden_size": 2048, "num_hidden_layers": 28}"#.utf8)
+        )
+        XCTAssertNoThrow(try specCfg.validateCompatibility(with: textConfig17B))
+        XCTAssertThrowsError(try specCfg.validateCompatibility(with: textConfig06B))
+    }
+
+    func testDFlashDraftTokenOffsetMappingAndSelfSpeculativeCursor() {
+        // Speculators `d2t` stores offsets: target_id = draft_id + d2t[draft_id].
+        let offsets = [0, 0, 1, 1, 5]
+        XCTAssertEqual(Qwen3ASRDFlashDraftModel.mapDraftTokenID(0, offsetTable: offsets), 0)
+        XCTAssertEqual(Qwen3ASRDFlashDraftModel.mapDraftTokenID(2, offsetTable: offsets), 3)
+        XCTAssertEqual(Qwen3ASRDFlashDraftModel.mapDraftTokenID(4, offsetTable: offsets), 9)
+
+        // Self-speculative cursor should propose blocks and re-sync after a hotword edit.
+        let pass1Tokens = [10, 20, 30, 40, 50, 60, 70, 80, 90]
+        var cursor = 0
+        let firstDraft = Qwen3ASRModel.proposeSelfSpeculativeTokens(
+            anchorToken: 10,
+            seedTokens: pass1Tokens,
+            cursor: &cursor,
+            blockWidth: 4
+        )
+        XCTAssertEqual(firstDraft, [20, 30, 40, 50])
+        XCTAssertEqual(cursor, 1)
+
+        // Suppose Pass 2 accepted [20] and substituted 999 instead of 30, then next token is 50 (re-sync).
+        cursor += 1
+        let diverged = Qwen3ASRModel.proposeSelfSpeculativeTokens(
+            anchorToken: 999,
+            seedTokens: pass1Tokens,
+            cursor: &cursor,
+            blockWidth: 4
+        )
+        XCTAssertEqual(diverged, [])
+        let resynced = Qwen3ASRModel.proposeSelfSpeculativeTokens(
+            anchorToken: 50,
+            seedTokens: pass1Tokens,
+            cursor: &cursor,
+            blockWidth: 4
+        )
+        XCTAssertEqual(resynced, [60, 70, 80, 90])
+
+        XCTAssertEqual(LocalASRModel.qwen3ASR17B4Bit.recommendedDFlashDraft, .qwen3ASR17B)
+        XCTAssertEqual(LocalASRModel.qwen3ASR17B8Bit.recommendedDFlashDraft, .qwen3ASR17B)
+        XCTAssertEqual(LocalASRModel.qwen3ASR06B8Bit.recommendedDFlashDraft, .qwen3ASR06B)
+        XCTAssertNil(LocalASRModel.cohereTranscribe2Nano8Bit.recommendedDFlashDraft)
     }
 }

@@ -286,6 +286,30 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
         self = custom
     }
 
+    var recommendedDFlashDraft: LocalASRDFlashDraftModel? {
+        guard engineKind == .qwen3ASR else { return nil }
+        switch rawValue {
+        case Self.qwen3ASR17B4Bit.rawValue, Self.qwen3ASR17B8Bit.rawValue:
+            return .qwen3ASR17B
+        case Self.qwen3ASR06B8Bit.rawValue:
+            return .qwen3ASR06B
+        default:
+            // Detect hidden_size from custom local Qwen3-ASR folder config.json.
+            guard let dir = resolvedDirectoryURL,
+                  let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+                  let cfg = try? JSONDecoder().decode(Qwen3ASRConfiguration.self, from: data) else {
+                return nil
+            }
+            if cfg.textConfig.hiddenSize == 2048 {
+                return .qwen3ASR17B
+            }
+            if cfg.textConfig.hiddenSize == 1024 {
+                return .qwen3ASR06B
+            }
+            return nil
+        }
+    }
+
     static func localDirectory(id: String, displayName: String, path: String) -> LocalASRModel {
         let url = URL(fileURLWithPath: path, isDirectory: true)
         let detected = LocalASREngineKind.detect(in: url) ?? .qwen3ASR
@@ -362,12 +386,118 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     }
 }
 
+// MARK: - DFlash Speculative Draft Catalog
+
+struct LocalASRDFlashDraftModel: Hashable, Identifiable, Sendable {
+    let rawValue: String
+    let displayName: String
+    let detailText: String
+    let downloadSizeText: String
+    let repositoryID: String
+    let targetHiddenSize: Int
+
+    var id: String { rawValue }
+
+    static let qwen3ASR17B = LocalASRDFlashDraftModel(
+        rawValue: "qwen3ASR17BDFlash",
+        displayName: "Qwen3-ASR 1.7B DFlash",
+        detailText: "Lossless ~2-3× decoder speedup · ZH/EN/JA (8-bit runtime)",
+        downloadSizeText: "726 MB",
+        repositoryID: "wilsonzheng0327/Qwen3-ASR-1.7B-dflash",
+        targetHiddenSize: 2048
+    )
+
+    static let qwen3ASR06B = LocalASRDFlashDraftModel(
+        rawValue: "qwen3ASR06BDFlash",
+        displayName: "Qwen3-ASR 0.6B DFlash",
+        detailText: "Lossless ~2× decoder speedup · ZH/EN/JA (8-bit runtime)",
+        downloadSizeText: "263 MB",
+        repositoryID: "wilsonzheng0327/Qwen3-ASR-0.6B-dflash",
+        targetHiddenSize: 1024
+    )
+
+    static let downloadSnapshotFilePatterns = [
+        "*.safetensors",
+        "config.json"
+    ]
+
+    var cacheURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub", isDirectory: true)
+            .appendingPathComponent(
+                "models--\(repositoryID.replacingOccurrences(of: "/", with: "--"))",
+                isDirectory: true
+            )
+    }
+
+    var resolvedDirectoryURL: URL? {
+        Self.resolveSnapshotDirectory(in: cacheURL)
+    }
+
+    var isDownloaded: Bool {
+        resolvedDirectoryURL != nil
+    }
+
+    static func isValidDraftDirectory(_ directory: URL) -> Bool {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        let names = Set(contents.map(\.lastPathComponent))
+        let hasConfig = names.contains("config.json")
+        let hasWeights = contents.contains { $0.pathExtension == "safetensors" }
+        guard hasConfig && hasWeights else { return false }
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json")),
+              (try? Qwen3ASRDFlashConfig.decode(from: data)) != nil else {
+            return false
+        }
+        return true
+    }
+
+    static func resolveSnapshotDirectory(in cacheURL: URL) -> URL? {
+        let fm = FileManager.default
+        let snapshotsRoot = cacheURL.appendingPathComponent("snapshots", isDirectory: true)
+
+        let refsMain = cacheURL
+            .appendingPathComponent("refs", isDirectory: true)
+            .appendingPathComponent("main")
+        if let revision = try? String(contentsOf: refsMain, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !revision.isEmpty {
+            let candidate = snapshotsRoot.appendingPathComponent(revision, isDirectory: true)
+            if isValidDraftDirectory(candidate) {
+                return candidate
+            }
+        }
+
+        guard let snapshotDirs = try? fm.contentsOfDirectory(
+            at: snapshotsRoot,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        let sorted = snapshotDirs.sorted { lhs, rhs in
+            let lhsDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rhsDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lhsDate > rhsDate
+        }
+        return sorted.first(where: isValidDraftDirectory(_:))
+    }
+}
+
 // MARK: - Settings Store
 
 enum LocalASRSettingsStore {
     private enum Key {
         static let model = "localASR.model"
         static let livePreviewEnabled = "localASR.livePreviewEnabled"
+        static let speculativeDecodingEnabled = "localASR.speculativeDecodingEnabled"
         static let customModels = "localASR.customModels"
     }
 
@@ -408,6 +538,19 @@ enum LocalASRSettingsStore {
         }
         set {
             defaults.set(newValue, forKey: Key.livePreviewEnabled)
+        }
+    }
+
+    static var speculativeDecodingEnabled: Bool {
+        get {
+            if defaults.object(forKey: Key.speculativeDecodingEnabled) == nil {
+                return true
+            }
+            return defaults.bool(forKey: Key.speculativeDecodingEnabled)
+        }
+        set {
+            defaults.set(newValue, forKey: Key.speculativeDecodingEnabled)
+            AppLog.info("Local ASR speculative decoding set to \(newValue)")
         }
     }
 
@@ -494,6 +637,8 @@ final class LocalASRDownloadManager: ObservableObject, @unchecked Sendable {
 
     @Published private(set) var downloadStates: [LocalASRModel: LocalASRDownloadState] = [:]
     @Published private(set) var downloadErrors: [LocalASRModel: String] = [:]
+    @Published private(set) var draftDownloadStates: [LocalASRDFlashDraftModel: LocalASRDownloadState] = [:]
+    @Published private(set) var draftDownloadErrors: [LocalASRDFlashDraftModel: String] = [:]
 
     private struct ActiveDownload {
         let id: UUID
@@ -501,8 +646,9 @@ final class LocalASRDownloadManager: ObservableObject, @unchecked Sendable {
     }
 
     private var activeDownloads: [LocalASRModel: ActiveDownload] = [:]
+    private var activeDraftDownloads: [LocalASRDFlashDraftModel: ActiveDownload] = [:]
 
-    var activeDownloadCount: Int { activeDownloads.count }
+    var activeDownloadCount: Int { activeDownloads.count + activeDraftDownloads.count }
 
     func isDownloading(_ model: LocalASRModel) -> Bool {
         activeDownloads[model] != nil
@@ -576,6 +722,134 @@ final class LocalASRDownloadManager: ObservableObject, @unchecked Sendable {
         }
         downloadStates.removeValue(forKey: model)
         downloadErrors.removeValue(forKey: model)
+    }
+
+    func startDraftDownload(_ draft: LocalASRDFlashDraftModel) {
+        guard activeDraftDownloads[draft] == nil else { return }
+        if draft.isDownloaded {
+            draftDownloadStates.removeValue(forKey: draft)
+            draftDownloadErrors.removeValue(forKey: draft)
+            return
+        }
+
+        let downloadID = UUID()
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        draftDownloadErrors.removeValue(forKey: draft)
+        draftDownloadStates[draft] = .downloading(startedAt: startedAt, progress: 0)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await Self.downloadDraftSnapshot(for: draft) { [weak self] progress in
+                    guard let self, self.activeDraftDownloads[draft]?.id == downloadID else { return }
+                    let clamped = max(0, min(1, progress))
+                    self.draftDownloadStates[draft] = .downloading(startedAt: startedAt, progress: clamped)
+                }
+                try Task.checkCancellation()
+                guard draft.isDownloaded else {
+                    throw NSError(
+                        domain: "Douvo.LocalASR.DFlash",
+                        code: 30,
+                        userInfo: [NSLocalizedDescriptionKey: "Downloaded files for \(draft.displayName) are incomplete. Please retry."]
+                    )
+                }
+                if self.activeDraftDownloads[draft]?.id == downloadID {
+                    self.activeDraftDownloads.removeValue(forKey: draft)
+                    self.draftDownloadStates.removeValue(forKey: draft)
+                    self.draftDownloadErrors.removeValue(forKey: draft)
+                    AppLog.info("Local ASR DFlash draft download complete draft=\(draft.repositoryID)")
+                }
+            } catch is CancellationError {
+                if self.activeDraftDownloads[draft]?.id == downloadID {
+                    self.activeDraftDownloads.removeValue(forKey: draft)
+                    self.draftDownloadStates.removeValue(forKey: draft)
+                }
+            } catch {
+                if self.activeDraftDownloads[draft]?.id == downloadID {
+                    self.activeDraftDownloads.removeValue(forKey: draft)
+                    let message = error.localizedDescription
+                    self.draftDownloadErrors[draft] = message
+                    self.draftDownloadStates[draft] = .failed(message: message)
+                    AppLog.error("Local ASR DFlash draft download failed draft=\(draft.repositoryID) error=\(message)")
+                }
+            }
+        }
+        activeDraftDownloads[draft] = ActiveDownload(id: downloadID, task: task)
+    }
+
+    func cancelDraftDownload(_ draft: LocalASRDFlashDraftModel) {
+        activeDraftDownloads[draft]?.task.cancel()
+        activeDraftDownloads.removeValue(forKey: draft)
+        draftDownloadStates.removeValue(forKey: draft)
+    }
+
+    func deleteDownloadedDraft(_ draft: LocalASRDFlashDraftModel) async throws {
+        cancelDraftDownload(draft)
+        await LocalASREngine.shared.detachDFlashDraft(ifMatching: draft)
+        let cacheURL = draft.cacheURL
+        if FileManager.default.fileExists(atPath: cacheURL.path) {
+            try FileManager.default.removeItem(at: cacheURL)
+        }
+        draftDownloadStates.removeValue(forKey: draft)
+        draftDownloadErrors.removeValue(forKey: draft)
+    }
+
+    private static func downloadDraftSnapshot(
+        for draft: LocalASRDFlashDraftModel,
+        onProgress: @escaping ProgressHandler
+    ) async throws {
+        guard let repoID = LocalLLMModel.hubRepoID(from: draft.repositoryID) else {
+            throw NSError(
+                domain: "Douvo.LocalASR.DFlash",
+                code: 31,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid DFlash draft repository ID: \(draft.repositoryID)"]
+            )
+        }
+
+        AppLog.info("Local ASR DFlash draft download start draft=\(draft.repositoryID)")
+        let cacheURL = draft.cacheURL
+        let stagingDirectory = cacheURL
+            .appendingPathComponent("douvo-download-staging", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: stagingDirectory)
+        }
+
+        _ = try await HubClient().downloadSnapshot(
+            of: repoID,
+            to: stagingDirectory,
+            revision: "main",
+            matching: LocalASRDFlashDraftModel.downloadSnapshotFilePatterns,
+            progressHandler: { progress in
+                let fraction = progress.fractionCompleted
+                Task { @MainActor in
+                    onProgress(fraction)
+                }
+            }
+        )
+
+        if LocalASRDFlashDraftModel.resolveSnapshotDirectory(in: cacheURL) == nil {
+            let snapshotsRoot = cacheURL.appendingPathComponent("snapshots", isDirectory: true)
+            let refsMain = cacheURL.appendingPathComponent("refs/main")
+            let revision = (try? String(contentsOf: refsMain, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { $0.isEmpty ? nil : $0 } ?? "main"
+            let targetSnapshot = snapshotsRoot.appendingPathComponent(revision, isDirectory: true)
+            try FileManager.default.createDirectory(at: targetSnapshot, withIntermediateDirectories: true)
+            let stagedFiles = (try? FileManager.default.contentsOfDirectory(
+                at: stagingDirectory,
+                includingPropertiesForKeys: nil
+            )) ?? []
+            for file in stagedFiles {
+                let dest = targetSnapshot.appendingPathComponent(file.lastPathComponent)
+                if !FileManager.default.fileExists(atPath: dest.path) {
+                    try? FileManager.default.copyItem(at: file, to: dest)
+                }
+            }
+        }
+
+        onProgress(1.0)
     }
 
     private static func downloadSnapshot(
@@ -682,19 +956,63 @@ actor LocalASREngine {
 
     private var loadedModelID: String?
     private var loadedModel: LoadedLocalASRBackend?
+    private var loadedDraftID: String?
     private var inFlightLoad: (modelID: String, task: Task<LoadedLocalASRBackend, Error>)?
     private var idleUnloadTask: Task<Void, Never>?
     private var activePreviewCancel: AtomicCancelFlag?
 
-    private func ensureLoaded(model: LocalASRModel) async throws -> LoadedLocalASRBackend {
+    private func syncDFlashDraftIfNeeded(
+        for model: LocalASRModel,
+        qwen3: Qwen3ASRModel,
+        speculativeEnabled: Bool
+    ) {
+        guard speculativeEnabled,
+              let draftSpec = model.recommendedDFlashDraft,
+              let draftDir = draftSpec.resolvedDirectoryURL else {
+            if loadedDraftID != nil || qwen3.hasDFlashDraftModel {
+                try? qwen3.attachDFlashDraftModel(nil)
+                loadedDraftID = nil
+                Memory.clearCache()
+            }
+            return
+        }
+
+        if loadedDraftID == draftSpec.rawValue && qwen3.hasDFlashDraftModel {
+            return
+        }
+
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        do {
+            let draft = try Qwen3ASRDFlashDraftModel.load(from: draftDir, runtimeQuantizeBits: 8)
+            try qwen3.attachDFlashDraftModel(draft)
+            loadedDraftID = draftSpec.rawValue
+            let loadMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+            AppLog.info("Local ASR DFlash draft attached draft=\(draftSpec.repositoryID) quant=8bit loadMs=\(loadMs)")
+        } catch {
+            loadedDraftID = nil
+            try? qwen3.attachDFlashDraftModel(nil)
+            AppLog.error("Local ASR DFlash draft load failed draft=\(draftSpec.repositoryID) error=\(error.localizedDescription)")
+        }
+    }
+
+    private func ensureLoaded(
+        model: LocalASRModel,
+        speculativeEnabled: Bool = LocalASRSettingsStore.speculativeDecodingEnabled
+    ) async throws -> LoadedLocalASRBackend {
         cancelIdleUnload()
         if loadedModelID == model.rawValue, let loadedModel {
+            if case .qwen3(let qwen3) = loadedModel {
+                syncDFlashDraftIfNeeded(for: model, qwen3: qwen3, speculativeEnabled: speculativeEnabled)
+            }
             scheduleIdleUnload()
             return loadedModel
         }
 
         if let inFlightLoad, inFlightLoad.modelID == model.rawValue {
             let instance = try await inFlightLoad.task.value
+            if case .qwen3(let qwen3) = instance {
+                syncDFlashDraftIfNeeded(for: model, qwen3: qwen3, speculativeEnabled: speculativeEnabled)
+            }
             scheduleIdleUnload()
             return instance
         }
@@ -716,6 +1034,7 @@ actor LocalASREngine {
         if loadedModel != nil {
             loadedModel = nil
             loadedModelID = nil
+            loadedDraftID = nil
             Memory.clearCache()
         }
 
@@ -750,6 +1069,9 @@ actor LocalASREngine {
             }
             loadedModelID = model.rawValue
             loadedModel = instance
+            if case .qwen3(let qwen3) = instance {
+                syncDFlashDraftIfNeeded(for: model, qwen3: qwen3, speculativeEnabled: speculativeEnabled)
+            }
             scheduleIdleUnload()
             return instance
         } catch {
@@ -839,7 +1161,8 @@ actor LocalASREngine {
         hasWeakTrailingAudio: Bool,
         windowCache: Qwen3ASRWindowFeatureCache? = nil,
         coldTailRecall: (@Sendable (String) -> [String])? = nil,
-        appleLocaleIdentifier: String? = nil
+        appleLocaleIdentifier: String? = nil,
+        useSpeculativeDecoding: Bool? = nil
     ) async throws -> Qwen3ASRTranscriptionOutput {
         activePreviewCancel?.cancel()
         if model.engineKind == .appleSpeechAnalyzer {
@@ -849,7 +1172,11 @@ actor LocalASREngine {
                 localeIdentifier: appleLocaleIdentifier
             )
         }
-        let instance = try await ensureLoaded(model: model)
+        let speculativeEnabled = useSpeculativeDecoding ?? LocalASRSettingsStore.speculativeDecodingEnabled
+        let ensureDraftLoaded = useSpeculativeDecoding == nil
+            ? speculativeEnabled
+            : (speculativeEnabled || LocalASRSettingsStore.speculativeDecodingEnabled)
+        let instance = try await ensureLoaded(model: model, speculativeEnabled: ensureDraftLoaded)
         let output: Qwen3ASRTranscriptionOutput
         switch instance {
         case .qwen3(let qwen3):
@@ -859,7 +1186,8 @@ actor LocalASREngine {
                 previousTranscript: previousTranscript,
                 hasWeakTrailingAudio: hasWeakTrailingAudio,
                 windowCache: windowCache,
-                coldTailRecall: coldTailRecall
+                coldTailRecall: coldTailRecall,
+                useSpeculativeDecoding: speculativeEnabled
             )
         case .cohere(let cohere):
             output = cohere.transcribe(
@@ -877,6 +1205,17 @@ actor LocalASREngine {
         return output
     }
 
+    func detachDFlashDraft(ifMatching draft: LocalASRDFlashDraftModel? = nil) {
+        if let draft, loadedDraftID != draft.rawValue {
+            return
+        }
+        if case .qwen3(let qwen3) = loadedModel {
+            try? qwen3.attachDFlashDraftModel(nil)
+        }
+        loadedDraftID = nil
+        Memory.clearCache()
+    }
+
     func unload(ifMatching model: LocalASRModel? = nil) {
         if let model, loadedModelID != model.rawValue {
             return
@@ -885,6 +1224,7 @@ actor LocalASREngine {
         activePreviewCancel?.cancel()
         loadedModel = nil
         loadedModelID = nil
+        loadedDraftID = nil
         Memory.clearCache()
         AppLog.info("Local ASR model unloaded")
     }
@@ -1525,8 +1865,10 @@ final class LocalASRClient: @unchecked Sendable {
                         windowCache: useCacheAlignedInput ? snapshot.windowCache : nil,
                         coldTailRecall: coldTailRecall
                     )
+                    let meanAcceptText = output.speculativeMeanAcceptedTokens
+                        .map { String(format: "%.2f", $0) } ?? "n/a"
                     AppLog.info(
-                        "Local ASR final complete model=\(snapshot.model.repositoryID) durationMs=\(output.durationMilliseconds) promptTokens=\(output.promptTokens) genTokens=\(output.generationTokens) lang=\(output.language ?? "auto") chars=\(output.text.count) twoPass=\(output.usedTwoPass) recalled=\(output.recalledHotwords.count) cachedWindows=\(output.cachedWindowHits)"
+                        "Local ASR final complete model=\(snapshot.model.repositoryID) durationMs=\(output.durationMilliseconds) promptTokens=\(output.promptTokens) genTokens=\(output.generationTokens) lang=\(output.language ?? "auto") chars=\(output.text.count) twoPass=\(output.usedTwoPass) recalled=\(output.recalledHotwords.count) cachedWindows=\(output.cachedWindowHits) specRounds=\(output.speculativeVerifyRounds) meanAccept=\(meanAcceptText)"
                     )
                     tailText = output.text
                 } else {

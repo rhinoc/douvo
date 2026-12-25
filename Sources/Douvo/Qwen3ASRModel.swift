@@ -915,6 +915,22 @@ private final class Qwen3ASRTextModel: Module {
         inputsEmbeds: MLXArray? = nil,
         cache: [KVCache]? = nil
     ) -> MLXArray {
+        forwardWithAux(
+            inputIds: inputIds,
+            inputsEmbeds: inputsEmbeds,
+            cache: cache,
+            auxLayerIDs: nil
+        ).hidden
+    }
+
+    /// Runs the text decoder stack and optionally captures hidden states entering the specified
+    /// `auxLayerIDs` (in the exact order listed in `auxLayerIDs`), as required by DFlash.
+    func forwardWithAux(
+        inputIds: MLXArray? = nil,
+        inputsEmbeds: MLXArray? = nil,
+        cache: [KVCache]? = nil,
+        auxLayerIDs: [Int]? = nil
+    ) -> (hidden: MLXArray, auxHiddenStates: [MLXArray]) {
         var h: MLXArray
         if let embeds = inputsEmbeds {
             h = embeds
@@ -925,10 +941,24 @@ private final class Qwen3ASRTextModel: Module {
         }
 
         let mask = createAttentionMask(h: h, cache: cache?.first)
+        guard let auxLayerIDs, !auxLayerIDs.isEmpty else {
+            for (i, layer) in layers.enumerated() {
+                h = layer(h, mask: mask, cache: cache?[i])
+            }
+            return (norm(h), [])
+        }
+
+        let auxSet = Set(auxLayerIDs)
+        var capturedByLayer: [Int: MLXArray] = [:]
+        capturedByLayer.reserveCapacity(auxSet.count)
         for (i, layer) in layers.enumerated() {
+            if auxSet.contains(i) {
+                capturedByLayer[i] = h
+            }
             h = layer(h, mask: mask, cache: cache?[i])
         }
-        return norm(h)
+        let orderedAux = auxLayerIDs.compactMap { capturedByLayer[$0] }
+        return (norm(h), orderedAux)
     }
 }
 
@@ -1074,6 +1104,10 @@ struct Qwen3ASRTranscriptionOutput: Sendable, Equatable {
     let usedTwoPass: Bool
     let recalledHotwords: [String]
     let cachedWindowHits: Int
+    let speculativeVerifyRounds: Int
+    let speculativeMeanAcceptedTokens: Double?
+    let audioEncodeMilliseconds: Int
+    let decodeMilliseconds: Int
 
     init(
         text: String,
@@ -1083,7 +1117,11 @@ struct Qwen3ASRTranscriptionOutput: Sendable, Equatable {
         durationMilliseconds: Int,
         usedTwoPass: Bool = false,
         recalledHotwords: [String] = [],
-        cachedWindowHits: Int = 0
+        cachedWindowHits: Int = 0,
+        speculativeVerifyRounds: Int = 0,
+        speculativeMeanAcceptedTokens: Double? = nil,
+        audioEncodeMilliseconds: Int = 0,
+        decodeMilliseconds: Int = 0
     ) {
         self.text = text
         self.language = language
@@ -1093,6 +1131,10 @@ struct Qwen3ASRTranscriptionOutput: Sendable, Equatable {
         self.usedTwoPass = usedTwoPass
         self.recalledHotwords = recalledHotwords
         self.cachedWindowHits = cachedWindowHits
+        self.speculativeVerifyRounds = speculativeVerifyRounds
+        self.speculativeMeanAcceptedTokens = speculativeMeanAcceptedTokens
+        self.audioEncodeMilliseconds = audioEncodeMilliseconds
+        self.decodeMilliseconds = decodeMilliseconds
     }
 }
 
@@ -1128,6 +1170,18 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
 
     private var tokenizer: (any Tokenizers.Tokenizer)?
+    private var dflashDraftModel: Qwen3ASRDFlashDraftModel?
+
+    var hasDFlashDraftModel: Bool {
+        dflashDraftModel != nil
+    }
+
+    func attachDFlashDraftModel(_ draftModel: Qwen3ASRDFlashDraftModel?) throws {
+        if let draftModel {
+            try draftModel.config.validateCompatibility(with: config.textConfig)
+        }
+        self.dflashDraftModel = draftModel
+    }
 
     init(_ config: Qwen3ASRConfiguration) {
         self.config = config
@@ -1505,6 +1559,27 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         return model.embedTokens.asLinear(hidden)
     }
 
+    private func decodeStepWithAux(
+        inputIds: MLXArray,
+        inputEmbeddings: MLXArray? = nil,
+        cache: [KVCache],
+        auxLayerIDs: [Int]
+    ) -> (logits: MLXArray, auxHiddenStates: [MLXArray]) {
+        let result = model.forwardWithAux(
+            inputIds: inputEmbeddings == nil ? inputIds : nil,
+            inputsEmbeds: inputEmbeddings,
+            cache: cache,
+            auxLayerIDs: auxLayerIDs
+        )
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(result.hidden)
+        } else {
+            logits = model.embedTokens.asLinear(result.hidden)
+        }
+        return (logits, result.auxHiddenStates)
+    }
+
     private func mergeAudioFeatures(
         inputsEmbeds: MLXArray,
         audioFeatures: MLXArray,
@@ -1592,6 +1667,7 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         hasWeakTrailingAudio: Bool = false,
         windowCache: Qwen3ASRWindowFeatureCache? = nil,
         coldTailRecall: (@Sendable (String) -> [String])? = nil,
+        useSpeculativeDecoding: Bool = true,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> Qwen3ASRTranscriptionOutput {
         guard tokenizer != nil else {
@@ -1624,6 +1700,7 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
                 hasWeakTrailingAudio: hasWeakTrailingAudio,
                 windowCache: windowCache,
                 coldTailRecall: coldTailRecall,
+                useSpeculativeDecoding: useSpeculativeDecoding,
                 shouldCancel: shouldCancel
             )
         }
@@ -1637,6 +1714,10 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         var anyTwoPass = false
         var allRecalled: [String] = []
         var totalCacheHits = 0
+        var totalVerifyRounds = 0
+        var totalSpecTokens = 0
+        var totalEncodeMs = 0
+        var totalDecodeMs = 0
 
         for (idx, chunk) in chunks.enumerated() {
             if shouldCancel?() == true || Task.isCancelled {
@@ -1654,6 +1735,7 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
                 hasWeakTrailingAudio: isLast ? hasWeakTrailingAudio : false,
                 windowCache: nil,
                 coldTailRecall: coldTailRecall,
+                useSpeculativeDecoding: useSpeculativeDecoding,
                 shouldCancel: shouldCancel
             )
             if !chunkOut.text.isEmpty {
@@ -1668,9 +1750,18 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             anyTwoPass = anyTwoPass || chunkOut.usedTwoPass
             allRecalled.append(contentsOf: chunkOut.recalledHotwords)
             totalCacheHits += chunkOut.cachedWindowHits
+            totalEncodeMs += chunkOut.audioEncodeMilliseconds
+            totalDecodeMs += chunkOut.decodeMilliseconds
+            if chunkOut.speculativeVerifyRounds > 0, let mean = chunkOut.speculativeMeanAcceptedTokens {
+                totalVerifyRounds += chunkOut.speculativeVerifyRounds
+                totalSpecTokens += Int((mean * Double(chunkOut.speculativeVerifyRounds)).rounded())
+            }
         }
 
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+        let meanAccepted: Double? = totalVerifyRounds > 0
+            ? Double(totalSpecTokens) / Double(totalVerifyRounds)
+            : nil
         return Qwen3ASRTranscriptionOutput(
             text: LocalASRAudioSegmenter.joinSegments(chunkTexts),
             language: detectedLanguage,
@@ -1679,7 +1770,11 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             durationMilliseconds: durationMs,
             usedTwoPass: anyTwoPass,
             recalledHotwords: Array(NSOrderedSet(array: allRecalled)) as? [String] ?? allRecalled,
-            cachedWindowHits: totalCacheHits
+            cachedWindowHits: totalCacheHits,
+            speculativeVerifyRounds: totalVerifyRounds,
+            speculativeMeanAcceptedTokens: meanAccepted,
+            audioEncodeMilliseconds: totalEncodeMs,
+            decodeMilliseconds: totalDecodeMs
         )
     }
 
@@ -1694,6 +1789,7 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         hasWeakTrailingAudio: Bool,
         windowCache: Qwen3ASRWindowFeatureCache?,
         coldTailRecall: (@Sendable (String) -> [String])?,
+        useSpeculativeDecoding: Bool,
         shouldCancel: (@Sendable () -> Bool)?
     ) throws -> Qwen3ASRTranscriptionOutput {
         let startedAt = ProcessInfo.processInfo.systemUptime
@@ -1735,6 +1831,7 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         }
 
         // Encode audio ONCE (reusing any cached 8-second leading windows).
+        let encodeStartedAt = ProcessInfo.processInfo.systemUptime
         let encoded = audioTower.encode(
             inputFeatures,
             windowFingerprints: windowFingerprints,
@@ -1742,12 +1839,16 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         )
         let audioFeatures = encoded.features
         eval(audioFeatures)
+        let encodeMs = Int((ProcessInfo.processInfo.systemUptime - encodeStartedAt) * 1_000)
 
         if shouldCancel?() == true || Task.isCancelled {
             throw CancellationError()
         }
 
+        let activeDraft = useSpeculativeDecoding ? dflashDraftModel : nil
+
         // Pass 1 decode.
+        let decodeStartedAt = ProcessInfo.processInfo.systemUptime
         let pass1 = try decodeFromAudioFeatures(
             audioFeatures: audioFeatures,
             numAudioTokens: numAudioTokens,
@@ -1758,12 +1859,16 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             repetitionPenalty: repetitionPenalty,
             repetitionContextSize: repetitionContextSize,
             hasWeakTrailingAudio: hasWeakTrailingAudio,
+            draftModel: activeDraft,
+            seedDraftTokens: nil,
             shouldCancel: shouldCancel
         )
+        let pass1DecodeMs = Int((ProcessInfo.processInfo.systemUptime - decodeStartedAt) * 1_000)
 
         // Optional Two-Pass: if full-vocabulary phonetic recall finds cold-tail targets NOT in Pass 1
         // hotwords, reuse the already-computed `audioFeatures` (skipping Mel + Audio Encoder) and
-        // run a lightweight focused Text Decoder pass (~80-150ms on 0.6B).
+        // run a lightweight focused Text Decoder pass. Pass 1's tokens act as a zero-cost self-speculative
+        // draft when DFlash is not active (almost all tokens outside the recalled hotwords match verbatim).
         if let coldTailRecall, !pass1.text.isEmpty {
             let recalled = coldTailRecall(pass1.text)
             if !recalled.isEmpty, shouldCancel?() != true, !Task.isCancelled {
@@ -1796,11 +1901,19 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
                     repetitionPenalty: repetitionPenalty,
                     repetitionContextSize: repetitionContextSize,
                     hasWeakTrailingAudio: hasWeakTrailingAudio,
+                    draftModel: activeDraft,
+                    seedDraftTokens: useSpeculativeDecoding ? pass1.generatedTokens : nil,
                     shouldCancel: shouldCancel
                 )
                 let pass2Ms = Int((ProcessInfo.processInfo.systemUptime - pass2Start) * 1_000)
                 let totalDurationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
-                AppLog.info("Local ASR two-pass cold-tail redecode recalled=\(recalled.count) pass2Ms=\(pass2Ms) totalMs=\(totalDurationMs)")
+                AppLog.info("Local ASR two-pass cold-tail redecode recalled=\(recalled.count) pass2Ms=\(pass2Ms) totalMs=\(totalDurationMs) pass2VerifyRounds=\(pass2.verifyRounds)")
+
+                let totalRounds = pass1.verifyRounds + pass2.verifyRounds
+                let totalSpecCommitted = pass1.speculativeCommittedTokens + pass2.speculativeCommittedTokens
+                let meanAccepted: Double? = totalRounds > 0
+                    ? Double(totalSpecCommitted) / Double(totalRounds)
+                    : nil
 
                 let chosenText = pass2.text.isEmpty ? pass1.text : pass2.text
                 return Qwen3ASRTranscriptionOutput(
@@ -1811,12 +1924,19 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
                     durationMilliseconds: totalDurationMs,
                     usedTwoPass: true,
                     recalledHotwords: recalled,
-                    cachedWindowHits: encoded.cacheHits
+                    cachedWindowHits: encoded.cacheHits,
+                    speculativeVerifyRounds: totalRounds,
+                    speculativeMeanAcceptedTokens: meanAccepted,
+                    audioEncodeMilliseconds: encodeMs,
+                    decodeMilliseconds: pass1DecodeMs + pass2Ms
                 )
             }
         }
 
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+        let meanAccepted: Double? = pass1.verifyRounds > 0
+            ? Double(pass1.speculativeCommittedTokens) / Double(pass1.verifyRounds)
+            : nil
         return Qwen3ASRTranscriptionOutput(
             text: pass1.text,
             language: pass1.language,
@@ -1825,8 +1945,82 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             durationMilliseconds: durationMs,
             usedTwoPass: false,
             recalledHotwords: [],
-            cachedWindowHits: encoded.cacheHits
+            cachedWindowHits: encoded.cacheHits,
+            speculativeVerifyRounds: pass1.verifyRounds,
+            speculativeMeanAcceptedTokens: meanAccepted,
+            audioEncodeMilliseconds: encodeMs,
+            decodeMilliseconds: pass1DecodeMs
         )
+    }
+
+    private struct DecodePassResult {
+        let text: String
+        let language: String?
+        let promptTokens: Int
+        let generationTokens: Int
+        let generatedTokens: [Int]
+        let verifyRounds: Int
+        let speculativeCommittedTokens: Int
+    }
+
+    /// Selects the greedy next token from a 1D `[vocabSize]` logits slice while applying
+    /// `repetitionPenalty` identically to the standard autoregressive loop.
+    ///
+    /// Fast path: because `repetitionPenalty > 1.0` strictly decreases (never increases) the logits
+    /// of recent tokens, if the unpenalized `argMax` is not in `recentTokens`, it is mathematically
+    /// guaranteed to remain the penalized `argMax` without modifying the logits vector.
+    private static func selectGreedyToken(
+        logitsRow: MLXArray,
+        unpenalizedArgMax: Int,
+        recentTokens: ArraySlice<Int>,
+        applyRepPenalty: Bool,
+        penaltyArray: MLXArray
+    ) -> Int {
+        guard applyRepPenalty, !recentTokens.isEmpty else {
+            return unpenalizedArgMax
+        }
+        if !recentTokens.contains(unpenalizedArgMax) {
+            return unpenalizedArgMax
+        }
+        let uniqueRecent = Array(Set(recentTokens)).map { Int32($0) }
+        let recentArr = MLXArray(uniqueRecent)
+        let row = logitsRow.expandedDimensions(axis: 0) // [1, vocab]
+        let recentLogits = row[0..., recentArr]
+        let penalized = MLX.where(
+            recentLogits .> 0,
+            recentLogits / penaltyArray,
+            recentLogits * penaltyArray
+        )
+        row[0..., recentArr] = penalized
+        return row.argMax(axis: -1).item(Int.self)
+    }
+
+    private static func hasHitRepetitionBackstop(_ generatedTokens: [Int]) -> Bool {
+        guard generatedTokens.count >= 24 else { return false }
+        return Set(generatedTokens.suffix(24)).count <= 3
+    }
+
+    /// Aligns a cursor into Pass 1's token sequence and proposes up to `blockWidth` follow-up
+    /// tokens for zero-cost self-speculative Pass-2 verification.
+    static func proposeSelfSpeculativeTokens(
+        anchorToken: Int,
+        seedTokens: [Int],
+        cursor: inout Int,
+        maxLookahead: Int = 8,
+        blockWidth: Int = 8
+    ) -> [Int] {
+        guard !seedTokens.isEmpty, cursor < seedTokens.count else { return [] }
+        let searchEnd = min(seedTokens.count, cursor + maxLookahead)
+        for idx in cursor..<searchEnd {
+            if seedTokens[idx] == anchorToken {
+                let draftStart = idx + 1
+                cursor = draftStart
+                guard draftStart < seedTokens.count else { return [] }
+                let draftEnd = min(seedTokens.count, draftStart + blockWidth)
+                return Array(seedTokens[draftStart..<draftEnd])
+            }
+        }
+        return []
     }
 
     private func decodeFromAudioFeatures(
@@ -1839,8 +2033,10 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
         repetitionPenalty: Float,
         repetitionContextSize: Int,
         hasWeakTrailingAudio: Bool,
+        draftModel: Qwen3ASRDFlashDraftModel?,
+        seedDraftTokens: [Int]?,
         shouldCancel: (@Sendable () -> Bool)?
-    ) throws -> (text: String, language: String?, promptTokens: Int, generationTokens: Int) {
+    ) throws -> DecodePassResult {
         guard let tokenizer else {
             throw NSError(
                 domain: "Douvo.LocalASR",
@@ -1874,6 +2070,83 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             KVCacheSimple()
         }
 
+        let generatedTokens: [Int]
+        let verifyRounds: Int
+        let speculativeCommittedTokens: Int
+
+        if let draftModel {
+            let spec = try decodeWithDFlash(
+                inputIds: inputIds,
+                mergedEmbeds: mergedEmbeds,
+                cache: cache,
+                draftModel: draftModel,
+                maxTokens: maxTokens,
+                repetitionPenalty: repetitionPenalty,
+                repetitionContextSize: repetitionContextSize,
+                shouldCancel: shouldCancel
+            )
+            generatedTokens = spec.tokens
+            verifyRounds = spec.verifyRounds
+            speculativeCommittedTokens = spec.committedTokens
+        } else if let seedDraftTokens, seedDraftTokens.count >= 4 {
+            let spec = try decodeWithSelfSpeculation(
+                inputIds: inputIds,
+                mergedEmbeds: mergedEmbeds,
+                cache: cache,
+                seedDraftTokens: seedDraftTokens,
+                maxTokens: maxTokens,
+                repetitionPenalty: repetitionPenalty,
+                repetitionContextSize: repetitionContextSize,
+                shouldCancel: shouldCancel
+            )
+            generatedTokens = spec.tokens
+            verifyRounds = spec.verifyRounds
+            speculativeCommittedTokens = spec.committedTokens
+        } else {
+            generatedTokens = try decodeStandardAutoregressive(
+                inputIds: inputIds,
+                mergedEmbeds: mergedEmbeds,
+                cache: cache,
+                maxTokens: maxTokens,
+                repetitionPenalty: repetitionPenalty,
+                repetitionContextSize: repetitionContextSize,
+                shouldCancel: shouldCancel
+            )
+            verifyRounds = 0
+            speculativeCommittedTokens = 0
+        }
+
+        let decoded = tokenizer.decode(tokens: generatedTokens)
+        let parsed = Self.parseGeneratedText(
+            decoded,
+            forcedLanguage: language,
+            supportLanguages: config.supportLanguages
+        )
+        let filteredText = Qwen3ASREchoFilter.filter(
+            text: parsed.text,
+            hotwords: hotwords,
+            hasWeakTrailingAudio: hasWeakTrailingAudio
+        )
+        return DecodePassResult(
+            text: filteredText,
+            language: parsed.language,
+            promptTokens: promptTokenCount,
+            generationTokens: generatedTokens.count,
+            generatedTokens: generatedTokens,
+            verifyRounds: verifyRounds,
+            speculativeCommittedTokens: speculativeCommittedTokens
+        )
+    }
+
+    private func decodeStandardAutoregressive(
+        inputIds: MLXArray,
+        mergedEmbeds: MLXArray,
+        cache: [KVCache],
+        maxTokens: Int,
+        repetitionPenalty: Float,
+        repetitionContextSize: Int,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> [Int] {
         let prefillStepSize = 1024
         let totalTokens = inputIds.dim(1)
         var processedTokens = 0
@@ -1885,8 +2158,9 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             let n = min(prefillStepSize, remaining)
             let chunkIds = inputIds[0..., processedTokens..<(processedTokens + n)]
             let chunkEmbeds = mergedEmbeds[0..., processedTokens..<(processedTokens + n), 0...]
-            let chunkLogits = decodeStep(inputIds: chunkIds, inputEmbeddings: chunkEmbeds, cache: cache)
-            eval(chunkLogits)
+            let chunkHidden = model(inputIds: nil, inputsEmbeds: chunkEmbeds, cache: cache)
+            eval(chunkHidden)
+            _ = chunkIds
             processedTokens += n
         }
 
@@ -1912,11 +2186,8 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             generatedTokens.append(tokenID)
 
             // Hard repetition backstop (safety net even with repetition penalty).
-            if generatedTokens.count >= 24 {
-                let tail = generatedTokens.suffix(24)
-                if Set(tail).count <= 3 {
-                    break
-                }
+            if Self.hasHitRepetitionBackstop(generatedTokens) {
+                break
             }
 
             if step == maxTokens - 1 {
@@ -1940,18 +2211,340 @@ final class Qwen3ASRModel: Module, @unchecked Sendable {
             nextTokenArray = lastLogits.argMax(axis: -1)
             asyncEval(nextTokenArray)
         }
+        return generatedTokens
+    }
 
-        let decoded = tokenizer.decode(tokens: generatedTokens)
-        let parsed = Self.parseGeneratedText(
-            decoded,
-            forcedLanguage: language,
-            supportLanguages: config.supportLanguages
+    /// Lossless DFlash block-diffusion speculative decoding loop.
+    /// Every accepted token and bonus token is verified against the target Qwen3-ASR decoder
+    /// (including `repetitionPenalty`), guaranteeing exact token parity with `decodeStandardAutoregressive`.
+    private func decodeWithDFlash(
+        inputIds: MLXArray,
+        mergedEmbeds: MLXArray,
+        cache: [KVCache],
+        draftModel: Qwen3ASRDFlashDraftModel,
+        maxTokens: Int,
+        repetitionPenalty: Float,
+        repetitionContextSize: Int,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> (tokens: [Int], verifyRounds: Int, committedTokens: Int) {
+        let auxLayerIDs = draftModel.config.auxLayerIDs
+        let draftCaches = draftModel.makeCaches()
+
+        // 1. Prefill target and inject prompt context K/V into draft caches.
+        let prefillStepSize = 1024
+        let totalTokens = inputIds.dim(1)
+        var processedTokens = 0
+        while totalTokens - processedTokens > 1 {
+            if shouldCancel?() == true || Task.isCancelled {
+                throw CancellationError()
+            }
+            let remaining = (totalTokens - processedTokens) - 1
+            let n = min(prefillStepSize, remaining)
+            let chunkEmbeds = mergedEmbeds[0..., processedTokens..<(processedTokens + n), 0...]
+            let prefillOut = model.forwardWithAux(
+                inputIds: nil,
+                inputsEmbeds: chunkEmbeds,
+                cache: cache,
+                auxLayerIDs: auxLayerIDs
+            )
+            draftModel.appendContext(auxHiddenStates: prefillOut.auxHiddenStates, caches: draftCaches)
+            eval(prefillOut.hidden)
+            processedTokens += n
+        }
+
+        let lastIds = inputIds[0..., processedTokens..<totalTokens]
+        let lastEmbeds = mergedEmbeds[0..., processedTokens..<totalTokens, 0...]
+        let firstStep = decodeStepWithAux(
+            inputIds: lastIds,
+            inputEmbeddings: lastEmbeds,
+            cache: cache,
+            auxLayerIDs: auxLayerIDs
         )
-        let filteredText = Qwen3ASREchoFilter.filter(
-            text: parsed.text,
-            hotwords: hotwords,
-            hasWeakTrailingAudio: hasWeakTrailingAudio
-        )
-        return (filteredText, parsed.language, promptTokenCount, generatedTokens.count)
+        draftModel.appendContext(auxHiddenStates: firstStep.auxHiddenStates, caches: draftCaches)
+
+        let firstToken = firstStep.logits[0..., -1, 0...].argMax(axis: -1).item(Int.self)
+        if Self.eosTokenIDs.contains(firstToken) || maxTokens <= 0 {
+            return ([], 0, 0)
+        }
+
+        var generatedTokens: [Int] = [firstToken]
+        generatedTokens.reserveCapacity(min(maxTokens, 256))
+        if generatedTokens.count >= maxTokens {
+            return (generatedTokens, 0, 0)
+        }
+
+        let applyRepPenalty = repetitionPenalty > 1.0001
+        let penaltyArray = MLXArray(repetitionPenalty)
+        let repWindow = max(1, repetitionContextSize)
+
+        var anchorToken = firstToken
+        var verifyRounds = 0
+        var totalSpecCommitted = 0
+
+        // 2. Speculative draft -> parallel verify -> KV trim -> context inject loop.
+        while generatedTokens.count < maxTokens {
+            if shouldCancel?() == true || Task.isCancelled {
+                throw CancellationError()
+            }
+
+            let proposed = draftModel.proposeTokens(
+                anchorTokenID: anchorToken,
+                caches: draftCaches,
+                targetEmbedTokens: model.embedTokens,
+                targetLMHead: lmHead
+            )
+
+            let remainingBudget = maxTokens - generatedTokens.count
+            // Need at most `remainingBudget` draft tokens (actually `remainingBudget - 1` before bonus,
+            // but keeping up to `remainingBudget` avoids edge cases if bonus is EOS).
+            let draftTokens = proposed.count > remainingBudget
+                ? Array(proposed.prefix(remainingBudget))
+                : proposed
+
+            var verifyTokenIDs = [Int32]()
+            verifyTokenIDs.reserveCapacity(1 + draftTokens.count)
+            verifyTokenIDs.append(Int32(anchorToken))
+            for tok in draftTokens {
+                verifyTokenIDs.append(Int32(tok))
+            }
+
+            let verifyInput = MLXArray(verifyTokenIDs).expandedDimensions(axis: 0) // [1, 1 + K]
+            let verifyStep = decodeStepWithAux(
+                inputIds: verifyInput,
+                cache: cache,
+                auxLayerIDs: auxLayerIDs
+            )
+            let logits2D = verifyStep.logits[0] // [1 + K, vocab]
+            let rawArgMax = logits2D.argMax(axis: -1).asArray(Int32.self).map(Int.init)
+            verifyRounds += 1
+
+            var acceptedDraftCount = 0
+            var bonusToken: Int?
+            var stoppedEarly = false
+
+            for j in 0..<draftTokens.count {
+                let recent = generatedTokens.suffix(repWindow)
+                let pred = Self.selectGreedyToken(
+                    logitsRow: logits2D[j],
+                    unpenalizedArgMax: rawArgMax[j],
+                    recentTokens: recent,
+                    applyRepPenalty: applyRepPenalty,
+                    penaltyArray: penaltyArray
+                )
+
+                if pred == draftTokens[j] {
+                    if Self.eosTokenIDs.contains(pred) {
+                        stoppedEarly = true
+                        break
+                    }
+                    generatedTokens.append(pred)
+                    acceptedDraftCount += 1
+                    if Self.hasHitRepetitionBackstop(generatedTokens) || generatedTokens.count >= maxTokens {
+                        stoppedEarly = true
+                        break
+                    }
+                } else {
+                    bonusToken = pred
+                    break
+                }
+            }
+
+            if !stoppedEarly && bonusToken == nil {
+                let bonusPos = draftTokens.count
+                let recent = generatedTokens.suffix(repWindow)
+                bonusToken = Self.selectGreedyToken(
+                    logitsRow: logits2D[bonusPos],
+                    unpenalizedArgMax: rawArgMax[bonusPos],
+                    recentTokens: recent,
+                    applyRepPenalty: applyRepPenalty,
+                    penaltyArray: penaltyArray
+                )
+            }
+
+            let committedThisRound = acceptedDraftCount + (bonusToken.map { !Self.eosTokenIDs.contains($0) } == true ? 1 : 0)
+            totalSpecCommitted += max(1, committedThisRound)
+
+            if stoppedEarly {
+                break
+            }
+
+            guard let nextAnchor = bonusToken, !Self.eosTokenIDs.contains(nextAnchor) else {
+                break
+            }
+
+            generatedTokens.append(nextAnchor)
+            if Self.hasHitRepetitionBackstop(generatedTokens) || generatedTokens.count >= maxTokens {
+                break
+            }
+
+            // Trim target KV cache for rejected draft positions.
+            // `verifyTokenIDs` had `1 + draftTokens.count` tokens; `1 + acceptedDraftCount` are valid.
+            let rejectedCount = draftTokens.count - acceptedDraftCount
+            if rejectedCount > 0 {
+                _ = trimPromptCache(cache, numTokens: rejectedCount)
+            }
+
+            // Inject newly confirmed target auxiliary hidden states into draft context KV caches.
+            let committedInputCount = 1 + acceptedDraftCount
+            let slicedAux = verifyStep.auxHiddenStates.map { aux in
+                aux[0..., 0..<committedInputCount, 0...]
+            }
+            draftModel.appendContext(auxHiddenStates: slicedAux, caches: draftCaches)
+
+            anchorToken = nextAnchor
+        }
+
+        return (generatedTokens, verifyRounds, totalSpecCommitted)
+    }
+
+    /// Zero-cost self-speculative decoder used for Two-Pass cold-tail hotword re-decoding when
+    /// no external DFlash model is loaded. Reuses Pass 1's output tokens as draft proposals.
+    private func decodeWithSelfSpeculation(
+        inputIds: MLXArray,
+        mergedEmbeds: MLXArray,
+        cache: [KVCache],
+        seedDraftTokens: [Int],
+        maxTokens: Int,
+        repetitionPenalty: Float,
+        repetitionContextSize: Int,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> (tokens: [Int], verifyRounds: Int, committedTokens: Int) {
+        let prefillStepSize = 1024
+        let totalTokens = inputIds.dim(1)
+        var processedTokens = 0
+        while totalTokens - processedTokens > 1 {
+            if shouldCancel?() == true || Task.isCancelled {
+                throw CancellationError()
+            }
+            let remaining = (totalTokens - processedTokens) - 1
+            let n = min(prefillStepSize, remaining)
+            let chunkEmbeds = mergedEmbeds[0..., processedTokens..<(processedTokens + n), 0...]
+            let chunkHidden = model(inputIds: nil, inputsEmbeds: chunkEmbeds, cache: cache)
+            eval(chunkHidden)
+            processedTokens += n
+        }
+
+        let lastIds = inputIds[0..., processedTokens..<totalTokens]
+        let lastEmbeds = mergedEmbeds[0..., processedTokens..<totalTokens, 0...]
+        let firstLogits = decodeStep(inputIds: lastIds, inputEmbeddings: lastEmbeds, cache: cache)
+        let firstToken = firstLogits[0..., -1, 0...].argMax(axis: -1).item(Int.self)
+        if Self.eosTokenIDs.contains(firstToken) || maxTokens <= 0 {
+            return ([], 0, 0)
+        }
+
+        var generatedTokens: [Int] = [firstToken]
+        generatedTokens.reserveCapacity(min(maxTokens, 256))
+        if generatedTokens.count >= maxTokens {
+            return (generatedTokens, 0, 0)
+        }
+
+        let applyRepPenalty = repetitionPenalty > 1.0001
+        let penaltyArray = MLXArray(repetitionPenalty)
+        let repWindow = max(1, repetitionContextSize)
+
+        var anchorToken = firstToken
+        var seedCursor = 0
+        var verifyRounds = 0
+        var totalSpecCommitted = 0
+
+        while generatedTokens.count < maxTokens {
+            if shouldCancel?() == true || Task.isCancelled {
+                throw CancellationError()
+            }
+
+            let remainingBudget = maxTokens - generatedTokens.count
+            let proposed = Self.proposeSelfSpeculativeTokens(
+                anchorToken: anchorToken,
+                seedTokens: seedDraftTokens,
+                cursor: &seedCursor,
+                maxLookahead: 8,
+                blockWidth: min(8, remainingBudget)
+            )
+
+            var verifyTokenIDs = [Int32]()
+            verifyTokenIDs.reserveCapacity(1 + proposed.count)
+            verifyTokenIDs.append(Int32(anchorToken))
+            for tok in proposed {
+                verifyTokenIDs.append(Int32(tok))
+            }
+
+            let verifyInput = MLXArray(verifyTokenIDs).expandedDimensions(axis: 0)
+            let verifyLogits = decodeStep(inputIds: verifyInput, cache: cache)
+            let logits2D = verifyLogits[0]
+            let rawArgMax = logits2D.argMax(axis: -1).asArray(Int32.self).map(Int.init)
+            if !proposed.isEmpty {
+                verifyRounds += 1
+            }
+
+            var acceptedDraftCount = 0
+            var bonusToken: Int?
+            var stoppedEarly = false
+
+            for j in 0..<proposed.count {
+                let recent = generatedTokens.suffix(repWindow)
+                let pred = Self.selectGreedyToken(
+                    logitsRow: logits2D[j],
+                    unpenalizedArgMax: rawArgMax[j],
+                    recentTokens: recent,
+                    applyRepPenalty: applyRepPenalty,
+                    penaltyArray: penaltyArray
+                )
+
+                if pred == proposed[j] {
+                    if Self.eosTokenIDs.contains(pred) {
+                        stoppedEarly = true
+                        break
+                    }
+                    generatedTokens.append(pred)
+                    acceptedDraftCount += 1
+                    if Self.hasHitRepetitionBackstop(generatedTokens) || generatedTokens.count >= maxTokens {
+                        stoppedEarly = true
+                        break
+                    }
+                } else {
+                    bonusToken = pred
+                    break
+                }
+            }
+
+            if !stoppedEarly && bonusToken == nil {
+                let bonusPos = proposed.count
+                let recent = generatedTokens.suffix(repWindow)
+                bonusToken = Self.selectGreedyToken(
+                    logitsRow: logits2D[bonusPos],
+                    unpenalizedArgMax: rawArgMax[bonusPos],
+                    recentTokens: recent,
+                    applyRepPenalty: applyRepPenalty,
+                    penaltyArray: penaltyArray
+                )
+            }
+
+            if !proposed.isEmpty {
+                let committedThisRound = acceptedDraftCount + (bonusToken.map { !Self.eosTokenIDs.contains($0) } == true ? 1 : 0)
+                totalSpecCommitted += max(1, committedThisRound)
+                seedCursor = max(0, seedCursor + acceptedDraftCount)
+            }
+
+            if stoppedEarly {
+                break
+            }
+
+            guard let nextAnchor = bonusToken, !Self.eosTokenIDs.contains(nextAnchor) else {
+                break
+            }
+
+            generatedTokens.append(nextAnchor)
+            if Self.hasHitRepetitionBackstop(generatedTokens) || generatedTokens.count >= maxTokens {
+                break
+            }
+
+            let rejectedCount = proposed.count - acceptedDraftCount
+            if rejectedCount > 0 {
+                _ = trimPromptCache(cache, numTokens: rejectedCount)
+            }
+            anchorToken = nextAnchor
+        }
+
+        return (generatedTokens, verifyRounds, totalSpecCommitted)
     }
 }
