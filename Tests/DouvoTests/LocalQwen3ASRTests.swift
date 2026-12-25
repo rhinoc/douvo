@@ -333,6 +333,14 @@ final class LocalQwen3ASRTests: XCTestCase {
         let quietResult = LocalASRAudioSegmenter.trimSilence(quietMic)
         XCTAssertTrue(quietResult.hasSpeech, "Adaptive VAD should preserve quiet low-gain speech")
 
+        // Clean low-gain USB mic with sparse speech in a 10s recording (0.00009 floor, 0.0022 speech).
+        var sparseQuietMic = [Float](repeating: 0.00009, count: 10 * 16_000)
+        for i in (5 * 16_000)..<(5 * 16_000 + 8_000) {
+            sparseQuietMic[i] = 0.0022
+        }
+        let sparseResult = LocalASRAudioSegmenter.trimSilence(sparseQuietMic)
+        XCTAssertTrue(sparseResult.hasSpeech, "Adaptive VAD should preserve clean low-gain sparse speech")
+
         // Steady flat fan noise (0.015 constant amplitude, SNR ~ 1.0): must be rejected as non-speech.
         let steadyNoise = [Float](repeating: 0.015, count: 16_000)
         let noiseResult = LocalASRAudioSegmenter.trimSilence(steadyNoise)
@@ -373,8 +381,8 @@ final class LocalQwen3ASRTests: XCTestCase {
         XCTAssertTrue(builtIns.contains(.qwen3ASR06B8Bit))
         XCTAssertTrue(builtIns.contains(.cohereTranscribe2Nano8Bit))
         XCTAssertTrue(builtIns.contains(.cohereTranscribe28Bit))
-        XCTAssertTrue(builtIns.contains(.mossTranscribeDiarize8Bit))
-        XCTAssertTrue(builtIns.contains(.mossTranscribeDiarizeBF16))
+        XCTAssertFalse(builtIns.contains(.mossTranscribeDiarize8Bit))
+        XCTAssertFalse(builtIns.contains(.mossTranscribeDiarizeBF16))
         if AppleSpeechAnalyzerSupport.isSupportedOS {
             XCTAssertTrue(builtIns.contains(.appleSpeechAnalyzer))
             XCTAssertTrue(LocalASRModel.appleSpeechAnalyzer.isDownloaded)

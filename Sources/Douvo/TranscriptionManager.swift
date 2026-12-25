@@ -138,6 +138,10 @@ final class TranscriptionManager {
     var onAuthExpired: (() -> Void)?
     var onStateChanged: (() -> Void)?
 
+    func prewarmAudioEngine() {
+        audioCapture.prewarmEngineIfAuthorized()
+    }
+
     init(
         appState: AppState,
         webViewManager: WebViewManager,

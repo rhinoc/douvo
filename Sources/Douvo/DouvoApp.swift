@@ -374,11 +374,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .notDetermined:
             AppLog.info("Microphone permission not determined; requesting")
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 AppLog.info("Microphone permission request result granted=\(granted)")
+                if granted {
+                    DispatchQueue.main.async {
+                        self?.transcriptionManager?.prewarmAudioEngine()
+                    }
+                }
             }
         case .authorized:
             AppLog.info("Microphone permission authorized")
+            transcriptionManager?.prewarmAudioEngine()
         case .denied:
             AppLog.error("Microphone permission denied")
         case .restricted:

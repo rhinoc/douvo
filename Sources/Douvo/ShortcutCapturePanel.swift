@@ -2825,26 +2825,28 @@ private struct SettingsPanelView: View {
                     }
                 }
 
-                TextField(L10n.text(en: "Add term or a => b", zh: "添加词条或 误听 => 目标"), text: $vocabularyDraft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(.primary)
-                    .frame(width: 148, height: 24)
-                    .padding(.horizontal, 8)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-                    )
-                    .focused($isVocabularyFieldFocused)
-                    .onSubmit {
-                        commitVocabularyDraft()
-                    }
-                    .onChange(of: isVocabularyFieldFocused) { _, isFocused in
-                        if !isFocused {
+                HStack(spacing: 0) {
+                    TextField(L10n.text(en: "Add term or a => b", zh: "添加词条或 误听 => 目标"), text: $vocabularyDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundColor(.primary)
+                        .focused($isVocabularyFieldFocused)
+                        .onSubmit {
                             commitVocabularyDraft()
                         }
-                    }
+                        .onChange(of: isVocabularyFieldFocused) { _, isFocused in
+                            if !isFocused {
+                                commitVocabularyDraft()
+                            }
+                        }
+                }
+                .padding(.horizontal, 8)
+                .frame(width: 176, height: 24, alignment: .center)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                )
             }
             .frame(width: Self.correctionContentWidth, alignment: .leading)
 
@@ -4247,6 +4249,8 @@ private struct LocalASRSettingsSectionView: View {
     @State private var selectedModel = LocalASRSettingsStore.model
     @State private var livePreviewEnabled = LocalASRSettingsStore.livePreviewEnabled
     @State private var speculativeDecodingEnabled = LocalASRSettingsStore.speculativeDecodingEnabled
+    @State private var deletingModels: Set<LocalASRModel> = []
+    @State private var deletingDrafts: Set<LocalASRDFlashDraftModel> = []
     @State private var refreshNonce = 0
     let onModelAvailabilityChanged: () -> Void
     let onPresentToast: (String, SettingsToastKind) -> Void
@@ -4257,10 +4261,12 @@ private struct LocalASRSettingsSectionView: View {
     }
 
     var body: some View {
+        let models = allModels
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
                 Text(L10n.text(en: "Live Preview", zh: "实时预览"))
-                    .font(.system(size: 13))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(.primary)
                     .help(L10n.text(
                         en: "Show interim local transcription while speaking and pre-transcribe long utterances at silence pauses.",
@@ -4284,36 +4290,48 @@ private struct LocalASRSettingsSectionView: View {
             .frame(height: 44)
 
             if let draft = selectedModel.recommendedDFlashDraft {
-                Divider()
-                    .padding(.horizontal, 14)
-
+                sectionDivider()
                 dflashDraftRow(draft)
             }
 
-            Divider()
-                .padding(.horizontal, 14)
+            sectionDivider()
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(L10n.text(en: "Local ASR Model", zh: "本地识别模型"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.secondary)
+            HStack(spacing: 8) {
+                Text(L10n.text(en: "Models", zh: "模型"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
 
-                    Spacer()
+                Spacer(minLength: 8)
 
-                    Button(L10n.text(en: "Add Folder…", zh: "添加本地目录…")) {
-                        pickLocalASRFolder()
-                    }
-                    .controlSize(.small)
-                    .focusable(false)
+                Button(action: pickLocalASRFolder) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 24, height: 24)
                 }
-
-                ForEach(allModels) { model in
-                    modelRow(model)
-                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help(L10n.text(
+                    en: "Add a local ASR folder with config, tokenizer, and safetensors files.",
+                    zh: "添加包含 config、tokenizer 和 safetensors 文件的本地识别模型文件夹。"
+                ))
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+
+            VStack(spacing: 0) {
+                ForEach(models) { model in
+                    modelRow(model)
+                    if model != models.last {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.06))
+                            .frame(height: 1)
+                            .padding(.leading, 40)
+                            .padding(.trailing, 10)
+                    }
+                }
+            }
         }
         .onChange(of: downloadManager.downloadStates) { _, _ in
             refreshNonce += 1
@@ -4324,47 +4342,79 @@ private struct LocalASRSettingsSectionView: View {
         }
     }
 
+    private func sectionDivider() -> some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.06))
+            .frame(height: 1)
+            .padding(.horizontal, 14)
+    }
+
     private func dflashDraftRow(_ draft: LocalASRDFlashDraftModel) -> some View {
         let _ = refreshNonce
         let isDownloaded = draft.isDownloaded
+        let isDeleting = deletingDrafts.contains(draft)
         let downloadState = downloadManager.draftDownloadStates[draft]
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(L10n.text(en: "Speculative Decoding (DFlash)", zh: "投机解码加速 (DFlash)"))
-                        .font(.system(size: 13))
-                        .foregroundColor(.primary)
-                    Text("Lossless")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
-                }
-                Text("\(draft.detailText) · \(draft.downloadSizeText)")
+                Text(L10n.text(en: "Speculative Decoding (DFlash)", zh: "投机解码加速 (DFlash)"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+
+                Text(dflashSubtitleText(draft, downloadState: downloadState))
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
             if case .downloading(_, let progress) = downloadState {
-                HStack(spacing: 6) {
-                    ProgressView(value: progress)
-                        .frame(width: 64)
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundColor(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                    Button(L10n.text(en: "Cancel", zh: "取消")) {
+                HStack(spacing: 2) {
+                    CircularDownloadProgress(progress: progress)
+                        .frame(width: 28, height: 28)
+
+                    Button {
                         downloadManager.cancelDraftDownload(draft)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 28, height: 28)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .focusable(false)
+                    .help(L10n.text(en: "Cancel download", zh: "取消下载"))
                 }
+                .frame(width: SettingsPanelLayoutMetrics.localModelDownloadAccessoryWidth, alignment: .trailing)
+            } else if case .failed(let message) = downloadState {
+                HStack(spacing: 2) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .frame(width: 28, height: 28)
+                        .help(message)
+
+                    Button {
+                        downloadManager.startDraftDownload(draft)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(L10n.text(en: "Retry download: \(message)", zh: "重试下载：\(message)"))
+                }
+                .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+            } else if isDeleting {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 28, height: 28)
             } else if isDownloaded {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Toggle("", isOn: Binding(
                         get: { speculativeDecodingEnabled },
                         set: { newValue in
@@ -4376,27 +4426,42 @@ private struct LocalASRSettingsSectionView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
 
-                    Button(L10n.text(en: "Delete", zh: "删除")) {
+                    Button {
+                        deletingDrafts.insert(draft)
                         Task {
                             do {
                                 try await downloadManager.deleteDownloadedDraft(draft)
-                                refreshNonce += 1
                             } catch {
                                 onPresentToast(error.localizedDescription, .error)
                             }
+                            deletingDrafts.remove(draft)
+                            refreshNonce += 1
                         }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 28, height: 28)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .focusable(false)
+                    .help(L10n.text(en: "Delete \(draft.displayName)", zh: "删除 \(draft.displayName)"))
                 }
             } else {
-                Button(L10n.text(en: "Download", zh: "下载")) {
+                Button {
                     speculativeDecodingEnabled = true
                     LocalASRSettingsStore.speculativeDecodingEnabled = true
                     downloadManager.startDraftDownload(draft)
+                } label: {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.accentColor)
+                        .frame(width: 28, height: 28)
                 }
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .focusable(false)
+                .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+                .help(L10n.text(en: "Download \(draft.displayName)", zh: "下载 \(draft.displayName)"))
             }
         }
         .padding(.horizontal, 14)
@@ -4406,9 +4471,10 @@ private struct LocalASRSettingsSectionView: View {
     private func modelRow(_ model: LocalASRModel) -> some View {
         let isSelected = selectedModel == model
         let isDownloaded = model.isDownloaded
+        let isDeleting = deletingModels.contains(model)
         let downloadState = downloadManager.downloadStates[model]
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             Button {
                 selectedModel = model
                 LocalASRSettingsStore.model = model
@@ -4416,105 +4482,210 @@ private struct LocalASRSettingsSectionView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 13))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundColor(isSelected ? .accentColor : .secondary)
+                        .frame(width: 22, height: 22)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(model.displayName)
-                                .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
-                                .foregroundColor(.primary)
-                            Text(model.engineKind.badgeText)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(
-                                    Color.primary.opacity(0.07),
-                                    in: Capsule()
-                                )
-                        }
-                        Text("\(model.detailText) · \(model.downloadSizeText)")
+                        Text(model.displayName)
+                            .font(.system(size: 13))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                            .help(model.displayName)
+
+                        Text(modelSubtitleText(model, downloadState: downloadState))
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
+
+                    Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .focusable(false)
-
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(L10n.text(en: "Use \(model.displayName) for local speech recognition", zh: "使用 \(model.displayName) 进行本地语音识别"))
 
             if case .downloading(_, let progress) = downloadState {
-                HStack(spacing: 6) {
-                    ProgressView(value: progress)
-                        .frame(width: 72)
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundColor(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                    Button(L10n.text(en: "Cancel", zh: "取消")) {
+                HStack(spacing: 2) {
+                    CircularDownloadProgress(progress: progress)
+                        .frame(width: 28, height: 28)
+
+                    Button {
                         downloadManager.cancelDownload(model)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 28, height: 28)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .focusable(false)
+                    .help(L10n.text(en: "Cancel download", zh: "取消下载"))
                 }
-            } else if model.isSystemModel {
-                HStack(spacing: 5) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(.green)
-                    Text(L10n.text(en: "Ready", zh: "就绪"))
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                }
-            } else if isDownloaded {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(.green)
-                    if model.isLocalDirectoryModel {
-                        Button(L10n.text(en: "Remove", zh: "移除")) {
-                            LocalASRSettingsStore.removeCustomLocalModel(model)
-                            selectedModel = LocalASRSettingsStore.model
-                            refreshNonce += 1
-                            onModelAvailabilityChanged()
-                        }
-                        .controlSize(.small)
-                        .focusable(false)
-                    } else {
-                        Button(L10n.text(en: "Delete", zh: "删除")) {
-                            Task {
-                                do {
-                                    try await downloadManager.deleteDownloadedModel(model)
-                                    refreshNonce += 1
-                                    onModelAvailabilityChanged()
-                                } catch {
-                                    onPresentToast(error.localizedDescription, .error)
-                                }
-                            }
-                        }
-                        .controlSize(.small)
-                        .focusable(false)
+                .frame(width: SettingsPanelLayoutMetrics.localModelDownloadAccessoryWidth, alignment: .trailing)
+            } else if case .failed(let message) = downloadState {
+                HStack(spacing: 2) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .frame(width: 28, height: 28)
+                        .help(message)
+
+                    Button {
+                        downloadManager.startDownload(model)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                            .frame(width: 28, height: 28)
                     }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(L10n.text(en: "Retry download: \(message)", zh: "重试下载：\(message)"))
                 }
-            } else {
-                Button(L10n.text(en: "Download", zh: "下载")) {
-                    selectedModel = model
-                    LocalASRSettingsStore.model = model
-                    downloadManager.startDownload(model)
+                .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+            } else if isDeleting {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .controlSize(.small)
+                        .frame(width: 28, height: 28)
+
+                    Text(L10n.text(en: "Deleting", zh: "删除中"))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(width: SettingsPanelLayoutMetrics.localModelProgressTextWidth, alignment: .leading)
                 }
-                .controlSize(.small)
+                .frame(width: SettingsPanelLayoutMetrics.localModelDownloadAccessoryWidth, alignment: .trailing)
+            } else if model.isSystemModel {
+                Color.clear
+                    .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, height: 28)
+            } else if model.isLocalDirectoryModel {
+                HStack(spacing: isDownloaded ? 2 : 6) {
+                    if !isDownloaded {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.orange)
+                            .frame(width: 28, height: 28)
+                            .help(L10n.text(en: "Local model folder is missing required files", zh: "本地模型文件夹缺少必要文件"))
+                    }
+
+                    Button {
+                        LocalASRSettingsStore.removeCustomLocalModel(model)
+                        selectedModel = LocalASRSettingsStore.model
+                        refreshNonce += 1
+                        onModelAvailabilityChanged()
+                    } label: {
+                        Image(systemName: "xmark.circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(L10n.text(en: "Remove \(model.displayName) from the model list", zh: "从模型列表中移除 \(model.displayName)"))
+                }
+                .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+            } else if isDownloaded {
+                Button {
+                    deletingModels.insert(model)
+                    Task {
+                        do {
+                            try await downloadManager.deleteDownloadedModel(model)
+                            onModelAvailabilityChanged()
+                        } catch {
+                            onPresentToast(error.localizedDescription, .error)
+                        }
+                        deletingModels.remove(model)
+                        refreshNonce += 1
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
                 .focusable(false)
+                .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+                .help(L10n.text(en: "Delete \(model.displayName)", zh: "删除 \(model.displayName)"))
+            } else {
+                Button {
+                    downloadManager.startDownload(model)
+                } label: {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.accentColor)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .frame(width: SettingsPanelLayoutMetrics.localModelActionColumnWidth, alignment: .trailing)
+                .help(L10n.text(en: "Download \(model.displayName)", zh: "下载 \(model.displayName)"))
             }
         }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 8)
-        .background(
-            isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03),
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
+
+    private func dflashSubtitleText(
+        _ draft: LocalASRDFlashDraftModel,
+        downloadState: LocalASRDownloadState?
+    ) -> String {
+        if case .failed = downloadState {
+            return L10n.text(en: "Download failed · Click retry", zh: "下载失败 · 点击重试")
+        }
+        return L10n.text(
+            en: "Lossless speedup · \(draft.downloadSizeText)",
+            zh: "无损解码加速 · \(draft.downloadSizeText)"
         )
+    }
+
+    private func modelDetailText(_ model: LocalASRModel) -> String {
+        switch model.rawValue {
+        case LocalASRModel.appleSpeechAnalyzer.rawValue:
+            return L10n.text(en: "System native · streaming · hotwords", zh: "系统原生 · 流式 · 支持热词")
+        case LocalASRModel.qwen3ASR06B8Bit.rawValue:
+            return L10n.text(en: "Lightweight · ZH/EN · hotwords", zh: "轻量 · 中英 · 支持热词")
+        case LocalASRModel.qwen3ASR17B4Bit.rawValue:
+            return L10n.text(en: "Recommended · ZH/EN · hotwords", zh: "推荐 · 中英 · 支持热词")
+        case LocalASRModel.qwen3ASR17B8Bit.rawValue:
+            return L10n.text(en: "High accuracy · ZH/EN · hotwords", zh: "高精度 · 中英 · 支持热词")
+        case LocalASRModel.cohereTranscribe2Nano8Bit.rawValue:
+            return L10n.text(en: "Ultra-fast · compact · clean output", zh: "极速轻量 · 零幻觉")
+        case LocalASRModel.cohereTranscribe28Bit.rawValue:
+            return L10n.text(en: "Multilingual · high accuracy · clean", zh: "多语高精度 · 零幻觉")
+        default:
+            return model.isLocalDirectoryModel
+                ? L10n.text(en: "Local \(model.engineKind.badgeText) model", zh: "本地 \(model.engineKind.badgeText) 模型")
+                : model.detailText
+        }
+    }
+
+    private func modelSizeText(_ model: LocalASRModel) -> String {
+        if model.isSystemModel {
+            return L10n.text(en: "Built-in", zh: "内置")
+        }
+        if model.isLocalDirectoryModel {
+            return L10n.text(en: "Local Folder", zh: "本地文件夹")
+        }
+        return model.downloadSizeText
+    }
+
+    private func modelSubtitleText(
+        _ model: LocalASRModel,
+        downloadState: LocalASRDownloadState?
+    ) -> String {
+        if case .failed = downloadState {
+            return L10n.text(en: "Download failed · Click retry", zh: "下载失败 · 点击重试")
+        }
+        return "\(modelDetailText(model)) · \(modelSizeText(model))"
     }
 
     private func pickLocalASRFolder() {

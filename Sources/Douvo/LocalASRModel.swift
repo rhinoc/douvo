@@ -161,7 +161,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     static let qwen3ASR06B8Bit = LocalASRModel(
         rawValue: "qwen3ASR06B8Bit",
         displayName: "Qwen3-ASR 0.6B 8bit",
-        detailText: "Fastest · ZH/EN + Two-Pass hotwords",
+        detailText: "Lightweight · ZH/EN · hotwords",
         downloadSizeText: "950 MB",
         engineKind: .qwen3ASR,
         source: .huggingFace(repositoryID: "mlx-community/Qwen3-ASR-0.6B-8bit")
@@ -170,7 +170,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     static let qwen3ASR17B4Bit = LocalASRModel(
         rawValue: "qwen3ASR17B4Bit",
         displayName: "Qwen3-ASR 1.7B 4bit",
-        detailText: "Recommended · ZH/EN + Two-Pass hotwords",
+        detailText: "Recommended · ZH/EN · hotwords",
         downloadSizeText: "1.4 GB",
         engineKind: .qwen3ASR,
         source: .huggingFace(repositoryID: "mlx-community/Qwen3-ASR-1.7B-4bit")
@@ -179,7 +179,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     static let qwen3ASR17B8Bit = LocalASRModel(
         rawValue: "qwen3ASR17B8Bit",
         displayName: "Qwen3-ASR 1.7B 8bit",
-        detailText: "Highest Qwen3 accuracy",
+        detailText: "High accuracy · ZH/EN · hotwords",
         downloadSizeText: "2.4 GB",
         engineKind: .qwen3ASR,
         source: .huggingFace(repositoryID: "mlx-community/Qwen3-ASR-1.7B-8bit")
@@ -188,7 +188,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     static let cohereTranscribe2Nano8Bit = LocalASRModel(
         rawValue: "cohereTranscribe2Nano8Bit",
         displayName: "Cohere Transcribe 2.0 Nano 8bit",
-        detailText: "Ultra-fast 0.45B · clean/verbatim · 0 hallucination",
+        detailText: "Ultra-fast · compact · clean output",
         downloadSizeText: "560 MB",
         engineKind: .cohereTranscribe,
         source: .huggingFace(repositoryID: "mlx-community/cohere-transcribe-2.0-nano-8bit")
@@ -197,7 +197,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
     static let cohereTranscribe28Bit = LocalASRModel(
         rawValue: "cohereTranscribe28Bit",
         displayName: "Cohere Transcribe 2.0 8bit",
-        detailText: "2B multilingual SOTA · clean/verbatim",
+        detailText: "Multilingual · high accuracy · clean",
         downloadSizeText: "2.3 GB",
         engineKind: .cohereTranscribe,
         source: .huggingFace(repositoryID: "mlx-community/cohere-transcribe-2.0-8bit")
@@ -231,9 +231,7 @@ struct LocalASRModel: Hashable, Identifiable, Sendable {
             .qwen3ASR17B4Bit,
             .qwen3ASR17B8Bit,
             .cohereTranscribe2Nano8Bit,
-            .cohereTranscribe28Bit,
-            .mossTranscribeDiarize8Bit,
-            .mossTranscribeDiarizeBF16
+            .cohereTranscribe28Bit
         ])
         return list
     }
@@ -1251,8 +1249,8 @@ actor LocalASREngine {
 
 enum LocalASRAudioSegmenter {
     static let sampleRate = 16_000
-    static let minimumVoiceRMSThreshold: Float = 0.0028
-    static let minimumPauseRMSThreshold: Float = 0.0045
+    static let minimumVoiceRMSThreshold: Float = 0.0008
+    static let minimumPauseRMSThreshold: Float = 0.0014
 
     struct AdaptiveEnergyThresholds: Equatable, Sendable {
         let noiseFloor: Float
@@ -1273,27 +1271,28 @@ enum LocalASRAudioSegmenter {
     }
 
     /// Estimates adaptive noise floor (P15) and hysteresis voice thresholds from 20ms frame RMS values.
-    /// Handles both low-gain microphones (quiet speech against low floor) and noisy rooms (high steady floor).
+    /// Handles both clean low-gain USB microphones (quiet speech against a ~0.0001 floor) and noisy rooms.
     static func adaptiveThresholds(fromFrameEnergies energies: [Float]) -> AdaptiveEnergyThresholds {
         guard !energies.isEmpty else {
             return AdaptiveEnergyThresholds(
                 noiseFloor: 0,
                 speechPeak: 0,
                 startThreshold: minimumVoiceRMSThreshold,
-                sustainThreshold: 0.0018,
+                sustainThreshold: 0.00045,
                 pauseThreshold: minimumPauseRMSThreshold
             )
         }
 
         let sorted = energies.sorted()
         let p15Index = min(sorted.count - 1, max(0, Int(Float(sorted.count - 1) * 0.15)))
-        let p95Index = min(sorted.count - 1, max(0, Int(Float(sorted.count - 1) * 0.95)))
+        // Use P98 instead of P95 so short spoken phrases inside longer recordings are not diluted by pauses.
+        let p98Index = min(sorted.count - 1, max(0, Int(Float(sorted.count - 1) * 0.98)))
         let rawFloor = sorted[p15Index]
-        let speechPeak = sorted[p95Index]
+        let speechPeak = sorted[p98Index]
 
-        let clampedFloor = min(0.03, max(0.0005, rawFloor))
-        let startThreshold = max(minimumVoiceRMSThreshold, min(0.028, clampedFloor * 2.6))
-        let sustainThreshold = max(0.0018, startThreshold * 0.65)
+        let clampedFloor = min(0.03, max(0.00015, rawFloor))
+        let startThreshold = max(minimumVoiceRMSThreshold, min(0.028, clampedFloor * 2.8))
+        let sustainThreshold = max(0.00045, startThreshold * 0.55)
         let pauseThreshold = max(minimumPauseRMSThreshold, min(0.025, clampedFloor * 2.2))
 
         return AdaptiveEnergyThresholds(
@@ -1354,7 +1353,7 @@ enum LocalASRAudioSegmenter {
         let thresholds = adaptiveThresholds(fromFrameEnergies: frameEnergies)
 
         // Reject pure digital silence or flat steady background noise (low SNR).
-        let requiredPeak = max(minimumVoiceRMSThreshold, thresholds.noiseFloor * 1.6)
+        let requiredPeak = max(minimumVoiceRMSThreshold, thresholds.noiseFloor * 1.8)
         guard thresholds.speechPeak >= requiredPeak else {
             return ([], false, true)
         }
@@ -1872,6 +1871,9 @@ final class LocalASRClient: @unchecked Sendable {
                     )
                     tailText = output.text
                 } else {
+                    AppLog.info(
+                        "Local ASR final skipped: no speech detected by VAD samples=\(snapshot.remainingSamples.count) model=\(snapshot.model.repositoryID)"
+                    )
                     tailText = ""
                 }
 

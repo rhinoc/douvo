@@ -483,22 +483,62 @@ final class AudioCaptureManager: @unchecked Sendable {
     var onLevel: ((Float) -> Void)?
     var onAudioMeter: ((Float, AudioBandLevels, Float) -> Void)?
 
+    /// Pre-initializes `AVAudioEngine` and its CoreAudio `inputNode` graph in the background
+    /// without calling `start()`, avoiding the 2s+ cold-start stall on the first recording
+    /// (especially with USB microphones) while keeping the macOS microphone indicator off.
+    func prewarmEngineIfAuthorized() {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            return
+        }
+        let shouldPrewarm = withStateLock { () -> Bool in
+            guard case .idle = captureState, audioEngine == nil else {
+                return false
+            }
+            return true
+        }
+        guard shouldPrewarm else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let engine = AVAudioEngine()
+            let inputNode = engine.inputNode
+            let inputFormat = inputNode.inputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+                return
+            }
+
+            let installed = self.withStateLock { () -> Bool in
+                guard case .idle = self.captureState, self.audioEngine == nil else {
+                    return false
+                }
+                self.audioEngine = engine
+                return true
+            }
+            if installed {
+                let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1_000)
+                AppLog.info("Audio engine prewarmed ms=\(elapsedMs) sampleRate=\(inputFormat.sampleRate) channels=\(inputFormat.channelCount)")
+            }
+        }
+    }
+
     func startCapture(mode: CaptureMode = .webPCM) throws {
         let captureID = UUID()
         guard beginStartingCapture(id: captureID) else { return }
 
         let t0 = CFAbsoluteTimeGetCurrent()
         // Reuse the engine across recordings to avoid repeated hardware initialization.
-        // Virtual audio devices (Feishu, Zoom) can take 3+ seconds on each new AVAudioEngine().
+        // Virtual audio devices (Feishu, Zoom) and USB mics can take 2-3+ seconds on a cold AVAudioEngine().
         var engine: AVAudioEngine
         var reusedEngine = false
-        if let existing = audioEngine {
+        let existingEngine = withStateLock { audioEngine }
+        if let existing = existingEngine {
             engine = existing
             reusedEngine = true
             AppLog.info("Audio reusing existing engine")
         } else {
             engine = AVAudioEngine()
-            audioEngine = engine
+            withStateLock { audioEngine = engine }
             AppLog.info("Audio created new engine")
         }
         let t1 = CFAbsoluteTimeGetCurrent()
@@ -654,7 +694,9 @@ final class AudioCaptureManager: @unchecked Sendable {
     }
 
     private func discardEngine() {
-        audioEngine = nil
+        withStateLock {
+            audioEngine = nil
+        }
         appliedInputDeviceID = nil
         appliedDeviceGeneration = 0
         converter = nil
