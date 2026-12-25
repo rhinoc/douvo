@@ -585,4 +585,40 @@ final class LocalQwen3ASRTests: XCTestCase {
         XCTAssertEqual(LocalASRModel.qwen3ASR06B8Bit.recommendedDFlashDraft, .qwen3ASR06B)
         XCTAssertNil(LocalASRModel.cohereTranscribe2Nano8Bit.recommendedDFlashDraft)
     }
+
+    func testMLXMemoryPressurePolicyRespectsActiveWorkAndIdleThreshold() {
+        // Never interrupt unloaded or busy engines.
+        XCTAssertEqual(
+            MLXMemoryPressurePolicy.action(isLoaded: false, isBusy: false, idleSeconds: 120),
+            .ignore
+        )
+        XCTAssertEqual(
+            MLXMemoryPressurePolicy.action(isLoaded: true, isBusy: true, idleSeconds: 120),
+            .ignore
+        )
+
+        // Idle for >= 60s under pressure -> immediate unload.
+        XCTAssertEqual(
+            MLXMemoryPressurePolicy.action(isLoaded: true, isBusy: false, idleSeconds: 60),
+            .unloadNow
+        )
+        XCTAssertEqual(
+            MLXMemoryPressurePolicy.action(isLoaded: true, isBusy: false, idleSeconds: 180),
+            .unloadNow
+        )
+
+        // Recently used -> expedite unload to the remaining time (min 5s floor).
+        XCTAssertEqual(
+            MLXMemoryPressurePolicy.action(isLoaded: true, isBusy: false, idleSeconds: 20),
+            .scheduleUnload(afterSeconds: 40)
+        )
+        XCTAssertEqual(
+            MLXMemoryPressurePolicy.action(isLoaded: true, isBusy: false, idleSeconds: 58),
+            .scheduleUnload(afterSeconds: 5)
+        )
+        XCTAssertEqual(
+            MLXMemoryPressurePolicy.action(isLoaded: true, isBusy: false, idleSeconds: nil),
+            .scheduleUnload(afterSeconds: 60)
+        )
+    }
 }

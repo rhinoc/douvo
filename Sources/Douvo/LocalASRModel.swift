@@ -951,13 +951,17 @@ actor LocalASREngine {
     static let shared = LocalASREngine()
 
     private static let defaultIdleUnloadSeconds: UInt64 = 300
+    private static let postInferenceCacheReclaimDelaySeconds: UInt64 = 15
 
     private var loadedModelID: String?
     private var loadedModel: LoadedLocalASRBackend?
     private var loadedDraftID: String?
     private var inFlightLoad: (modelID: String, task: Task<LoadedLocalASRBackend, Error>)?
     private var idleUnloadTask: Task<Void, Never>?
+    private var cacheReclaimTask: Task<Void, Never>?
     private var activePreviewCancel: AtomicCancelFlag?
+    private var activeInferenceCount = 0
+    private var lastIdleAt: TimeInterval?
 
     private func syncDFlashDraftIfNeeded(
         for model: LocalASRModel,
@@ -1027,6 +1031,7 @@ actor LocalASREngine {
         }
 
         let resolvedKind = LocalASREngineKind.detect(in: modelDir) ?? model.engineKind
+        MLXMemoryCoordinator.shared.configureCacheLimitIfNeeded(reason: "local_asr")
 
         // Unload previous model before loading a new one to keep memory footprint bounded.
         if loadedModel != nil {
@@ -1123,6 +1128,9 @@ actor LocalASREngine {
             throw CancellationError()
         }
 
+        beginInference()
+        defer { endInference(reclaimTemporaryCache: true) }
+
         let output: Qwen3ASRTranscriptionOutput
         switch instance {
         case .qwen3(let qwen3):
@@ -1147,7 +1155,6 @@ actor LocalASREngine {
                 isCancelled: { cancelFlag.isCancelled }
             )
         }
-        scheduleIdleUnload()
         return output
     }
 
@@ -1175,6 +1182,9 @@ actor LocalASREngine {
             ? speculativeEnabled
             : (speculativeEnabled || LocalASRSettingsStore.speculativeDecodingEnabled)
         let instance = try await ensureLoaded(model: model, speculativeEnabled: ensureDraftLoaded)
+        beginInference()
+        defer { endInference(reclaimTemporaryCache: true) }
+
         let output: Qwen3ASRTranscriptionOutput
         switch instance {
         case .qwen3(let qwen3):
@@ -1199,8 +1209,35 @@ actor LocalASREngine {
                 coldTailRecall: coldTailRecall
             )
         }
-        scheduleIdleUnload()
         return output
+    }
+
+    func handleMemoryPressure(
+        level: MLXMemoryPressureLevel,
+        idleThresholdSeconds: TimeInterval = MLXMemoryPressurePolicy.defaultIdleThresholdSeconds
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let idleSeconds = lastIdleAt.map { max(0, now - $0) }
+        let decision = MLXMemoryPressurePolicy.action(
+            isLoaded: loadedModel != nil,
+            isBusy: activeInferenceCount > 0 || inFlightLoad != nil,
+            idleSeconds: idleSeconds,
+            thresholdSeconds: idleThresholdSeconds
+        )
+        switch decision {
+        case .ignore:
+            return
+        case .unloadNow:
+            AppLog.info(
+                "Local ASR unloading under memory pressure level=\(level.rawValue) idleSeconds=\(Int(idleSeconds ?? 0))"
+            )
+            unload()
+        case .scheduleUnload(let afterSeconds):
+            AppLog.info(
+                "Local ASR expediting idle unload under memory pressure level=\(level.rawValue) afterSeconds=\(Int(afterSeconds.rounded()))"
+            )
+            scheduleIdleUnload(afterSeconds: UInt64(max(1, Int(afterSeconds.rounded()))))
+        }
     }
 
     func detachDFlashDraft(ifMatching draft: LocalASRDFlashDraftModel? = nil) {
@@ -1219,12 +1256,62 @@ actor LocalASREngine {
             return
         }
         cancelIdleUnload()
+        cancelCacheReclaim()
         activePreviewCancel?.cancel()
         loadedModel = nil
         loadedModelID = nil
         loadedDraftID = nil
+        lastIdleAt = nil
         Memory.clearCache()
         AppLog.info("Local ASR model unloaded")
+    }
+
+    private func beginInference() {
+        cancelIdleUnload()
+        cancelCacheReclaim()
+        activeInferenceCount += 1
+    }
+
+    private func endInference(reclaimTemporaryCache: Bool) {
+        activeInferenceCount = max(0, activeInferenceCount - 1)
+        if activeInferenceCount == 0 {
+            lastIdleAt = ProcessInfo.processInfo.systemUptime
+            if reclaimTemporaryCache {
+                scheduleTemporaryCacheReclaim()
+            }
+            scheduleIdleUnload()
+        }
+    }
+
+    private func cancelCacheReclaim() {
+        cacheReclaimTask?.cancel()
+        cacheReclaimTask = nil
+    }
+
+    private func scheduleTemporaryCacheReclaim() {
+        cacheReclaimTask?.cancel()
+        cacheReclaimTask = Task(priority: .utility) { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: Self.postInferenceCacheReclaimDelaySeconds * 1_000_000_000)
+            } catch {
+                return
+            }
+            await self?.reclaimTemporaryCacheIfIdle()
+        }
+    }
+
+    private func reclaimTemporaryCacheIfIdle() {
+        cacheReclaimTask = nil
+        guard activeInferenceCount == 0, loadedModel != nil else { return }
+        let before = Memory.snapshot()
+        Memory.clearCache()
+        let after = Memory.snapshot()
+        if before.cacheMemory > after.cacheMemory {
+            AppLog.info(
+                "Local ASR MLX cache reclaimed active_bytes=\(after.activeMemory) "
+                    + "cache_before_bytes=\(before.cacheMemory) cache_after_bytes=\(after.cacheMemory)"
+            )
+        }
     }
 
     private func cancelIdleUnload() {
@@ -1232,11 +1319,14 @@ actor LocalASREngine {
         idleUnloadTask = nil
     }
 
-    private func scheduleIdleUnload() {
+    private func scheduleIdleUnload(afterSeconds: UInt64 = defaultIdleUnloadSeconds) {
         idleUnloadTask?.cancel()
+        if lastIdleAt == nil && activeInferenceCount == 0 && loadedModel != nil {
+            lastIdleAt = ProcessInfo.processInfo.systemUptime
+        }
         idleUnloadTask = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: Self.defaultIdleUnloadSeconds * 1_000_000_000)
+                try await Task.sleep(nanoseconds: afterSeconds * 1_000_000_000)
             } catch {
                 return
             }

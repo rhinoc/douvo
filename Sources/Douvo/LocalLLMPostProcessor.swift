@@ -610,10 +610,13 @@ actor LocalLLMPostProcessor {
     )
     private var inFlightPrefixBuilds: [LocalLLMPrefixCacheKey: InFlightPrefixBuild] = [:]
     private var idleReclaimTask: Task<Void, Never>?
+    private var pressureUnloadTask: Task<Void, Never>?
+    private var activeInferenceCount = 0
+    private var lastIdleAt: TimeInterval?
     private var runtimeUnavailableReason: String?
 
     private init() {
-        Memory.cacheLimit = min(Memory.cacheLimit, Self.mlxCacheLimitBytes)
+        MLXMemoryCoordinator.shared.configureCacheLimitIfNeeded(reason: "local_llm")
         Self.logMLXMemory(reason: "configured")
     }
 
@@ -1134,7 +1137,9 @@ actor LocalLLMPostProcessor {
 
     func releaseAll(reason: String) {
         cancelIdleMLXCacheReclaim()
+        cancelPressureUnload()
         invalidateSystemPrefixCache(reason: reason)
+        lastIdleAt = nil
         let staleModels = Array(states.keys)
         guard !staleModels.isEmpty else { return }
 
@@ -1204,6 +1209,9 @@ actor LocalLLMPostProcessor {
                     throw CancellationError()
                 }
                 states[model] = .loaded(container)
+                if activeInferenceCount == 0 {
+                    lastIdleAt = ProcessInfo.processInfo.systemUptime
+                }
                 return container
             } catch {
                 if case .loading(let currentLoadID, _) = states[model],
@@ -1395,9 +1403,71 @@ actor LocalLLMPostProcessor {
         idleReclaimTask = nil
     }
 
+    private func cancelPressureUnload() {
+        pressureUnloadTask?.cancel()
+        pressureUnloadTask = nil
+    }
+
+    func handleMemoryPressure(
+        level: MLXMemoryPressureLevel,
+        idleThresholdSeconds: TimeInterval = MLXMemoryPressurePolicy.defaultIdleThresholdSeconds
+    ) {
+        invalidateSystemPrefixCache(reason: "memory_pressure_\(level.rawValue)")
+        let hasLoadedOrLoading = states.values.contains { state in
+            switch state {
+            case .idle:
+                return false
+            case .loading, .loaded:
+                return true
+            }
+        }
+        let isLoading = states.values.contains { state in
+            if case .loading = state { return true }
+            return false
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let idleSeconds = lastIdleAt.map { max(0, now - $0) }
+        let decision = MLXMemoryPressurePolicy.action(
+            isLoaded: hasLoadedOrLoading,
+            isBusy: activeInferenceCount > 0 || isLoading,
+            idleSeconds: idleSeconds,
+            thresholdSeconds: idleThresholdSeconds
+        )
+        switch decision {
+        case .ignore:
+            return
+        case .unloadNow:
+            AppLog.info(
+                "Local LLM unloading under memory pressure level=\(level.rawValue) idleSeconds=\(Int(idleSeconds ?? 0))"
+            )
+            releaseAll(reason: "memory_pressure_\(level.rawValue)")
+        case .scheduleUnload(let afterSeconds):
+            AppLog.info(
+                "Local LLM scheduling unload under memory pressure level=\(level.rawValue) afterSeconds=\(Int(afterSeconds.rounded()))"
+            )
+            cancelPressureUnload()
+            pressureUnloadTask = Task(priority: .utility) { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(max(1, Int(afterSeconds.rounded()))) * 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await self?.performScheduledPressureUnload(level: level)
+            }
+        }
+    }
+
+    private func performScheduledPressureUnload(level: MLXMemoryPressureLevel) {
+        pressureUnloadTask = nil
+        guard activeInferenceCount == 0 else { return }
+        releaseAll(reason: "memory_pressure_\(level.rawValue)")
+    }
+
     private func scheduleIdleMLXCacheReclaim(
         delayNanoseconds: UInt64 = LocalLLMPostProcessor.defaultIdleCacheReclaimDelayNanoseconds
     ) {
+        lastIdleAt = ProcessInfo.processInfo.systemUptime
         idleReclaimTask?.cancel()
         idleReclaimTask = Task(priority: .utility) { [weak self] in
             do {
@@ -1424,6 +1494,14 @@ actor LocalLLMPostProcessor {
         userPrompt: String,
         generationProfile: LocalLLMGenerationProfile
     ) async throws -> GenerationOutput {
+        cancelPressureUnload()
+        activeInferenceCount += 1
+        defer {
+            activeInferenceCount = max(0, activeInferenceCount - 1)
+            if activeInferenceCount == 0 {
+                lastIdleAt = ProcessInfo.processInfo.systemUptime
+            }
+        }
         let parameters = GenerateParameters(
             maxTokens: generationProfile.maxTokens,
             temperature: 0
