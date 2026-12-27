@@ -168,8 +168,10 @@ On first use, Douvo generates:
 It then calls the device registration endpoint:
 
 ```text
-https://log.snssdk.com/service/2/device_register/
+https://log-klink.zijieapi.com/service/2/device_register/
 ```
+
+If that host fails or times out, Douvo falls back to `https://log.snssdk.com/service/2/device_register/`.
 
 Registration uses Doubao IME Android client metadata, including:
 
@@ -182,15 +184,7 @@ Registration uses Doubao IME Android client metadata, including:
 | `device_type` / `device_model` | `Pixel 7 Pro` |
 | `os_version` | `16` |
 
-If registration succeeds, the server returns `deviceId` and `installId`. Douvo then requests the settings endpoint to fetch the ASR token:
-
-```text
-https://is.snssdk.com/service/settings/v3/
-```
-
-The app key is read from `data.settings.asr_config.app_key`. It is distinct from
-the device authentication JSON attached to the WebSocket URL. The complete
-Android credential set is saved locally:
+If registration succeeds, the server returns `deviceId` and `installId`. Douvo pairs those identifiers with the built-in official Doubao IME ASR app key (`OrnqKvSSrs`) rather than fetching the legacy `asr_config.app_key` default from `is.snssdk.com/service/settings/v3/`. The complete Android credential set is saved locally:
 
 ```text
 ~/Library/Application Support/Douvo/android_asr_credentials.json
@@ -344,15 +338,15 @@ Douvo keeps a separate transcript accumulator for every selected provider so rou
 The Android provider needs these domains to be reachable:
 
 ```text
-log.snssdk.com
-is.snssdk.com
+log-klink.zijieapi.com
+log.snssdk.com (fallback only)
 frontier-audio-ime-ws.doubao.com
 ime.oceancloudapi.com
 keyhub.zijieapi.com
 speech.bytedance.com
 ```
 
-`log.snssdk.com` is commonly matched by ad-blocking rules. If a router, proxy, OpenClash, or fake-ip setup redirects or blocks it, device registration can fail. In the app log, this often appears as a TLS connection failure. When this happens, check ad filters, rule sets, and DNS fake-ip policies for the domains above.
+`log.snssdk.com` is commonly matched by ad-blocking rules, so Douvo registers against `log-klink.zijieapi.com` first and only uses `log.snssdk.com` as a fallback. If a router, proxy, OpenClash, or fake-ip setup redirects or blocks these domains, device registration or recognition can fail. In the app log, this often appears as a TLS connection failure. When this happens, check ad filters, rule sets, and DNS fake-ip policies for the domains above.
 
 The Web provider needs normal access to Doubao Web and `ws-samantha.doubao.com`, and the locally saved cookies must still be valid.
 

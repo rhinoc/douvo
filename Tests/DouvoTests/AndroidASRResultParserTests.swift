@@ -7,12 +7,40 @@ final class AndroidASRResultParserTests: XCTestCase {
             DoubaoAndroidClientIdentity.webSocketURL.absoluteString,
             "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws"
         )
+        XCTAssertEqual(DoubaoAndroidClientIdentity.defaultASRAppKey, "OrnqKvSSrs")
         XCTAssertEqual(DoubaoAndroidClientIdentity.versionCode, "100102018")
         XCTAssertEqual(DoubaoAndroidClientIdentity.versionName, "1.1.2")
         XCTAssertTrue(
             DoubaoAndroidClientIdentity.userAgent.hasPrefix(
                 "com.bytedance.android.doubaoime/100102018 "
             )
+        )
+    }
+
+    func testAndroidCredentialsNormalizeLegacyTokenToBuiltInASRAppKey() {
+        let legacy = DoubaoAndroidCredentials(
+            deviceId: "1234567890123456",
+            installId: "6543210987654321",
+            cdid: "cdid-1",
+            openudid: "openudid-1",
+            clientudid: "clientudid-1",
+            token: "RTIHIRzbwS"
+        )
+
+        let normalized = legacy.normalized()
+        XCTAssertEqual(normalized.token, DoubaoAndroidClientIdentity.defaultASRAppKey)
+        XCTAssertEqual(normalized.deviceId, legacy.deviceId)
+        XCTAssertEqual(normalized.installId, legacy.installId)
+        XCTAssertEqual(DoubaoAndroidCredentials.generated().token, DoubaoAndroidClientIdentity.defaultASRAppKey)
+    }
+
+    func testAndroidDeviceRegistrationPrefersLogKlinkWithSnssdkFallback() {
+        XCTAssertEqual(
+            DoubaoAndroidCredentialStore.registerURLs.map(\.absoluteString),
+            [
+                "https://log-klink.zijieapi.com/service/2/device_register/",
+                "https://log.snssdk.com/service/2/device_register/"
+            ]
         )
     }
 

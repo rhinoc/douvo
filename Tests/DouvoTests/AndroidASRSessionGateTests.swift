@@ -421,6 +421,139 @@ final class AndroidASRSessionGateTests: XCTestCase {
         XCTAssertNil(weakClient)
     }
 
+    func testServiceDiscoveryFailureAfterSessionOpenTriggersFallbackBeforeFirstResult() {
+        var coordinator = AndroidASRAppKeyFallbackCoordinator()
+        coordinator.reset(primaryAppKey: "RTIHIRzbwS")
+
+        XCTAssertEqual(
+            coordinator.receiveServerError(
+                statusCode: AndroidASRErrorClassifier.serviceDiscoveryFailureStatusCode,
+                message: "read backend response: rpc error: code = 2 desc = service discovery failure",
+                sessionIsConnecting: false,
+                hasReceivedRecognitionResult: false
+            ),
+            .closeThenRetry
+        )
+        XCTAssertEqual(
+            coordinator.transportDidRelease(closeAcknowledged: true),
+            AndroidASRAppKeyFallbackCoordinator.fallbackAppKey
+        )
+        XCTAssertTrue(coordinator.fallbackUsed)
+        XCTAssertEqual(coordinator.attempt, .fallback)
+    }
+
+    func testServiceDiscoveryFailureDoesNotRetryAfterRecognitionResultArrived() {
+        var coordinator = AndroidASRAppKeyFallbackCoordinator()
+        coordinator.reset(primaryAppKey: "RTIHIRzbwS")
+
+        XCTAssertEqual(
+            coordinator.receiveServerError(
+                statusCode: AndroidASRErrorClassifier.serviceDiscoveryFailureStatusCode,
+                message: "read backend response: rpc error: code = 2 desc = service discovery failure",
+                sessionIsConnecting: false,
+                hasReceivedRecognitionResult: true
+            ),
+            .reportFailure
+        )
+    }
+
+    func testServiceDiscoveryFailureAllowsSingleReconnectEvenWhenAlreadyOnFallbackKey() {
+        var coordinator = AndroidASRAppKeyFallbackCoordinator()
+        coordinator.reset(primaryAppKey: AndroidASRAppKeyFallbackCoordinator.fallbackAppKey)
+
+        XCTAssertEqual(
+            coordinator.receiveServerError(
+                statusCode: AndroidASRErrorClassifier.serviceDiscoveryFailureStatusCode,
+                message: "read backend response: rpc error: code = 2 desc = service discovery failure",
+                sessionIsConnecting: false,
+                hasReceivedRecognitionResult: false
+            ),
+            .closeThenRetry
+        )
+        XCTAssertEqual(
+            coordinator.transportDidRelease(closeAcknowledged: true),
+            AndroidASRAppKeyFallbackCoordinator.fallbackAppKey
+        )
+        XCTAssertEqual(
+            coordinator.receiveServerError(
+                statusCode: AndroidASRErrorClassifier.serviceDiscoveryFailureStatusCode,
+                message: "read backend response: rpc error: code = 2 desc = service discovery failure",
+                sessionIsConnecting: false,
+                hasReceivedRecognitionResult: false
+            ),
+            .reportFailure
+        )
+    }
+
+    func testPostOpenServiceDiscoveryFallbackPreservesSentAndInFlightAudioInOrder() async throws {
+        let gate = AndroidASRSessionGate()
+        let sharedSession = SharedWebSocketSession(configuration: .ephemeral)
+        defer { sharedSession.invalidateForTesting() }
+
+        let socket = sharedSession.urlSession.webSocketTask(
+            with: URL(string: "wss://example.invalid/ws")!
+        )
+        let lease = try await gate.acquire()
+        let credentials = DoubaoAndroidCredentials(
+            deviceId: "1234567890123456",
+            installId: "1234567890123456",
+            cdid: "00000000-0000-0000-0000-000000000001",
+            openudid: "1234567890abcdef",
+            clientudid: "00000000-0000-0000-0000-000000000002",
+            token: "RTIHIRzbwS"
+        )
+
+        let client = DoubaoAndroidASRClient(
+            sessionGate: gate,
+            webSocketSession: sharedSession
+        )
+        var reportedErrors: [Error?] = []
+        var openCount = 0
+        client.onError = { reportedErrors.append($0) }
+        client.onOpen = { openCount += 1 }
+        client.installActiveSessionForTesting(
+            lease: lease,
+            socket: socket,
+            open: true,
+            credentials: credentials
+        )
+
+        let frame1 = Data([0x01, 0x02])
+        let frame2 = Data([0x03, 0x04])
+        let frame3 = Data([0x05, 0x06])
+        client.sendAudio(frame1)
+        client.sendAudio(frame2)
+
+        client.handleResponseForTesting(
+            AndroidASRResponse(
+                type: .error(
+                    "read backend response: rpc error: code = 2 desc = service discovery failure",
+                    AndroidASRErrorClassifier.serviceDiscoveryFailureStatusCode,
+                    ["android_response_message_type": "SessionFailed"]
+                )
+            )
+        )
+
+        // Frame arriving while the failed primary socket is closing must append after replayed frames.
+        client.sendAudio(frame3)
+
+        XCTAssertTrue(reportedErrors.isEmpty)
+        XCTAssertEqual(client.pendingAudioForTesting, [frame1, frame2, frame3])
+
+        // Clean up and release gate lease without hitting the network.
+        client.disconnect()
+        sharedSession.urlSession(
+            sharedSession.urlSession,
+            webSocketTask: socket,
+            didCloseWith: .normalClosure,
+            reason: nil
+        )
+        await client.waitUntilDisconnected()
+        XCTAssertEqual(openCount, 0)
+        let nextLease = try await gate.acquire()
+        gate.release(nextLease)
+    }
+
     func testCancelDuringPreConnectBufferingPreventsZombieConnectionAndLeavesGateFree() async throws {
         let gate = AndroidASRSessionGate()
         let sharedSession = SharedWebSocketSession(configuration: .ephemeral)

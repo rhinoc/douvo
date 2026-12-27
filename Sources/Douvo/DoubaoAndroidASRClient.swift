@@ -17,6 +17,15 @@ struct AndroidASRResponse {
 enum AndroidASRErrorClassifier {
     static let concurrencyQuotaStatusCode = 40_200_011
     static let sessionAuthMissingIdentityStatusCode = 40_200_001
+    static let serviceDiscoveryFailureStatusCode = 50_700_000
+    /// Server error codes declared retryable by Doubao IME `asr_config.retry_server_code`.
+    static let retryableServerStatusCodes: Set<Int> = [
+        40_100_000,
+        40_100_004,
+        50_000_000,
+        50_000_104,
+        50_700_000
+    ]
 
     static func isConcurrencyQuotaExceeded(_ message: String) -> Bool {
         isConcurrencyQuotaExceeded(statusCode: 0, message: message)
@@ -29,11 +38,22 @@ enum AndroidASRErrorClassifier {
             || normalized.contains("exceedconcurrentquota")
     }
 
+    static func isServiceDiscoveryFailure(statusCode: Int, message: String) -> Bool {
+        if statusCode == serviceDiscoveryFailureStatusCode { return true }
+        return message.lowercased().contains("service discovery failure")
+    }
+
+    static func isRetryableServerError(statusCode: Int, message: String) -> Bool {
+        retryableServerStatusCodes.contains(statusCode)
+            || isServiceDiscoveryFailure(statusCode: statusCode, message: message)
+    }
+
     static func isAppKeyRotationCandidate(statusCode: Int, message: String) -> Bool {
         if isConcurrencyQuotaExceeded(statusCode: statusCode, message: message) {
             return true
         }
         return statusCode == sessionAuthMissingIdentityStatusCode
+            || isRetryableServerError(statusCode: statusCode, message: message)
     }
 }
 
@@ -179,6 +199,10 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     private static let forcedTransportShutdownTimeout: Duration = .seconds(1)
     private static let gracefulShutdownTimeout: Duration = .seconds(12)
     private static let unexpectedCloseErrorCode = 7
+    /// Cap pre-recognition audio replay buffer to 10s of 20ms Opus frames (~15 KB)
+    /// so post-SessionStarted backend failures (e.g. 50700000 service discovery)
+    /// can reconnect without dropping the start of speech while bounding memory.
+    private static let maxReplayAudioFrames = 500
 
     private let sessionGate: AndroidASRSessionGate
     private let webSocketSession: SharedWebSocketSession
@@ -207,6 +231,9 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     private var pendingAudio: [Data] = []
     private var queuedAudio: [Data] = []
     private var queuedAudioHead = 0
+    private var replayAudioBuffer: [Data] = []
+    private var replayAudioOverflowed = false
+    private var hasNotifiedOpen = false
     private var latestAudioFrame: Data?
     private var isSendingAudio = false
     private var finishRequested = false
@@ -264,6 +291,9 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
             pendingAudio.removeAll(keepingCapacity: true)
             queuedAudio.removeAll(keepingCapacity: true)
             queuedAudioHead = 0
+            replayAudioBuffer.removeAll(keepingCapacity: true)
+            replayAudioOverflowed = false
+            hasNotifiedOpen = false
             latestAudioFrame = nil
             finishRequested = false
             pendingAudioCount = 0
@@ -337,6 +367,9 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
         }
         queuedAudio.removeAll(keepingCapacity: true)
         queuedAudioHead = 0
+        replayAudioBuffer.removeAll(keepingCapacity: true)
+        replayAudioOverflowed = false
+        hasNotifiedOpen = false
         resetAttemptStateLocked()
         lock.unlock()
 
@@ -415,6 +448,13 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
         state = .connecting
     }
 
+    private var isBufferingForConnectOrFallbackLocked: Bool {
+        preConnectBuffering
+            || state == .connecting
+            || appKeyFallbackCoordinator.isRetryPending
+            || (state == .disconnected && appKeyFallbackCoordinator.canStartFallback)
+    }
+
     func sendAudio(_ data: Data) {
         lock.lock()
         if finishFramesSent {
@@ -434,7 +474,7 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
             if shouldStartSending {
                 sendNextAudio()
             }
-        } else if preConnectBuffering || state == .connecting || appKeyFallbackCoordinator.isRetryPending {
+        } else if isBufferingForConnectOrFallbackLocked {
             latestAudioFrame = data
             pendingAudio.append(data)
             pendingAudioCount += 1
@@ -450,7 +490,7 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     func finishSending() {
         lock.lock()
         finishRequested = true
-        if preConnectBuffering || state == .connecting || appKeyFallbackCoordinator.isRetryPending {
+        if isBufferingForConnectOrFallbackLocked {
             let pendingCount = pendingAudio.count
             lock.unlock()
             AppLog.info("Android ASR finish deferred until session opens pendingAudio=\(pendingCount)")
@@ -515,9 +555,24 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
             pendingAudio.removeAll()
             queuedAudio.removeAll()
             queuedAudioHead = 0
+            replayAudioBuffer.removeAll()
+            replayAudioOverflowed = false
             latestAudioFrame = nil
             finishRequested = false
         } else {
+            let remainingQueued = queuedAudioHead < queuedAudio.count
+                ? Array(queuedAudio[queuedAudioHead...])
+                : []
+            if !replayAudioBuffer.isEmpty || !remainingQueued.isEmpty {
+                var restored: [Data] = []
+                restored.reserveCapacity(replayAudioBuffer.count + remainingQueued.count + pendingAudio.count)
+                restored.append(contentsOf: replayAudioBuffer)
+                restored.append(contentsOf: remainingQueued)
+                restored.append(contentsOf: pendingAudio)
+                pendingAudio = restored
+            }
+            replayAudioBuffer.removeAll(keepingCapacity: false)
+            replayAudioOverflowed = false
             queuedAudio.removeAll(keepingCapacity: true)
             queuedAudioHead = 0
         }
@@ -570,18 +625,41 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     func installActiveSessionForTesting(
         lease: AndroidASRSessionGate.Lease,
         socket: URLSessionWebSocketTask,
-        open: Bool = true
+        open: Bool = true,
+        credentials: DoubaoAndroidCredentials? = nil
     ) {
         webSocketSession.register(delegate: self, for: socket)
         lock.lock()
         task = socket
         sessionLease = lease
         activeLifecycleSelf = self
+        if let credentials {
+            self.credentials = credentials
+            activeAppKey = credentials.token
+            appKeyFallbackCoordinator.reset(primaryAppKey: credentials.token)
+        }
         disconnectSignal.reset()
         socketCloseCoordinator = AndroidASRSocketCloseCoordinator()
         shutdownCoordinator = AndroidASRShutdownCoordinator()
+        hasNotifiedOpen = open
         state = open ? .open : .connecting
         lock.unlock()
+    }
+
+    func handleResponseForTesting(_ response: AndroidASRResponse) {
+        lock.lock()
+        receivedMessageCount += 1
+        let count = receivedMessageCount
+        lock.unlock()
+        handleResponse(response, count: count)
+    }
+
+    var pendingAudioForTesting: [Data] {
+        lock.withLock { pendingAudio }
+    }
+
+    var activeAppKeyForTesting: String {
+        lock.withLock { activeAppKey }
     }
 
     private func performSocketCloseAction(
@@ -913,11 +991,15 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
         }
         let flushedCount = movePendingAudioToQueueLocked()
         let finishWasRequested = finishRequested
+        let shouldNotifyOpen = !hasNotifiedOpen
+        hasNotifiedOpen = true
         let shouldStartSending = !isSendingAudio && (state == .open || state == .finishing)
         lock.unlock()
 
         AppLog.info("Android ASR session opened flushedAudio=\(flushedCount) finishRequested=\(finishWasRequested)")
-        onOpen?()
+        if shouldNotifyOpen {
+            onOpen?()
+        }
         if shouldStartSending {
             sendNextAudio()
         }
@@ -955,9 +1037,20 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
 
             var messages: [(Data, Int64)] = []
             messages.reserveCapacity(pendingCount)
+            let shouldRecordReplay = appKeyFallbackCoordinator.attempt == .primary
+                && recognitionMessageCount == 0
+                && !replayAudioOverflowed
             while queuedAudioHead < queuedAudio.count {
                 let audio = queuedAudio[queuedAudioHead]
                 queuedAudioHead += 1
+                if shouldRecordReplay {
+                    if replayAudioBuffer.count < Self.maxReplayAudioFrames {
+                        replayAudioBuffer.append(audio)
+                    } else {
+                        replayAudioOverflowed = true
+                        replayAudioBuffer.removeAll(keepingCapacity: false)
+                    }
+                }
                 let isFirst = frameIndex == 0
                 let timestamp = startedAtMillis + frameIndex * Self.frameDurationMillis
                 frameIndex += 1
@@ -1104,7 +1197,7 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
     }
 
     private func isCurrentActiveTask(_ socket: URLSessionTask) -> Bool {
-        lock.withLock { task === socket && state != .disconnected }
+        lock.withLock { task === socket && state != .disconnected && state != .failed }
     }
 
     private func handleResponse(_ response: AndroidASRResponse, count: Int) {
@@ -1124,6 +1217,9 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
             let assembledResult = transcriptAssembler.update(with: result)
             lock.lock()
             recognitionMessageCount += 1
+            if !replayAudioBuffer.isEmpty {
+                replayAudioBuffer.removeAll(keepingCapacity: false)
+            }
             let recognitionCount = recognitionMessageCount
             finishCoordinator.receive(assembledResult)
             if Self.shouldSampleProgress(recognitionCount) {
@@ -1147,20 +1243,30 @@ final class DoubaoAndroidASRClient: SharedWebSocketTaskDelegate, @unchecked Send
                 stage: "server_error",
                 responseMetadata: responseMetadata
             )
-            let fallbackAction = lock.withLock {
-                appKeyFallbackCoordinator.receiveServerError(
-                    statusCode: statusCode,
-                    message: message,
-                    sessionIsConnecting: state == .connecting
-                )
-            }
-            markFailed(nil, notify: false, disconnectImmediately: false)
-            logSummary(reason: "server_error")
-            if fallbackAction == .closeThenRetry {
-                lock.withLock {
+            let (fallbackAction, replayFramesCount): (AndroidASRAppKeyFallbackAction, Int) = lock.withLock {
+                let action: AndroidASRAppKeyFallbackAction
+                if shutdownCoordinator.isAwaitingSessionFinish || replayAudioOverflowed {
+                    action = .reportFailure
+                } else {
+                    action = appKeyFallbackCoordinator.receiveServerError(
+                        statusCode: statusCode,
+                        message: message,
+                        sessionIsConnecting: state == .connecting,
+                        hasReceivedRecognitionResult: recognitionMessageCount > 0
+                    )
+                }
+                state = .failed
+                isSendingAudio = false
+                if action == .closeThenRetry {
                     deferredFallbackFailure = reportedServerError
                 }
-                AppLog.info("Android ASR app key rotation candidate; closing before one fallback attempt")
+                return (action, replayAudioBuffer.count + queuedAudioCountLocked + pendingAudio.count)
+            }
+            logSummary(reason: "server_error")
+            if fallbackAction == .closeThenRetry {
+                AppLog.info(
+                    "Android ASR fallback candidate code=\(statusCode) bufferedReplayFrames=\(replayFramesCount); closing before one fallback attempt"
+                )
                 disconnectForFallback()
                 return
             }
