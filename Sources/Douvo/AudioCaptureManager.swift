@@ -414,10 +414,12 @@ final class AudioCaptureManager: @unchecked Sendable {
         static let webPCM = CaptureMode(rawValue: 1 << 0)
         static let bageshuoPCM = CaptureMode(rawValue: 1 << 1)
         static let androidOpus = CaptureMode(rawValue: 1 << 2)
+        static let localFloat = CaptureMode(rawValue: 1 << 3)
 
         var usesWebPCM: Bool { contains(.webPCM) }
         var usesBageshuoPCM: Bool { contains(.bageshuoPCM) }
         var usesAndroidOpus: Bool { contains(.androidOpus) }
+        var usesLocalFloat: Bool { contains(.localFloat) }
     }
 
     private enum CaptureState {
@@ -477,8 +479,48 @@ final class AudioCaptureManager: @unchecked Sendable {
     var onWebPCMData: ((Data) -> Void)?
     var onBageshuoPCMData: ((Data) -> Void)?
     var onAndroidOpusData: ((Data) -> Void)?
+    var onLocalFloatSamples: (([Float]) -> Void)?
     var onLevel: ((Float) -> Void)?
     var onAudioMeter: ((Float, AudioBandLevels, Float) -> Void)?
+
+    /// Pre-initializes `AVAudioEngine` and its CoreAudio `inputNode` graph in the background
+    /// without calling `start()`, avoiding the 2s+ cold-start stall on the first recording
+    /// (especially with USB microphones) while keeping the macOS microphone indicator off.
+    func prewarmEngineIfAuthorized() {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            return
+        }
+        let shouldPrewarm = withStateLock { () -> Bool in
+            guard case .idle = captureState, audioEngine == nil else {
+                return false
+            }
+            return true
+        }
+        guard shouldPrewarm else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let engine = AVAudioEngine()
+            let inputNode = engine.inputNode
+            let inputFormat = inputNode.inputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+                return
+            }
+
+            let installed = self.withStateLock { () -> Bool in
+                guard case .idle = self.captureState, self.audioEngine == nil else {
+                    return false
+                }
+                self.audioEngine = engine
+                return true
+            }
+            if installed {
+                let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1_000)
+                AppLog.info("Audio engine prewarmed ms=\(elapsedMs) sampleRate=\(inputFormat.sampleRate) channels=\(inputFormat.channelCount)")
+            }
+        }
+    }
 
     func startCapture(mode: CaptureMode = .webPCM) throws {
         let captureID = UUID()
@@ -486,16 +528,17 @@ final class AudioCaptureManager: @unchecked Sendable {
 
         let t0 = CFAbsoluteTimeGetCurrent()
         // Reuse the engine across recordings to avoid repeated hardware initialization.
-        // Virtual audio devices (Feishu, Zoom) can take 3+ seconds on each new AVAudioEngine().
+        // Virtual audio devices (Feishu, Zoom) and USB mics can take 2-3+ seconds on a cold AVAudioEngine().
         var engine: AVAudioEngine
         var reusedEngine = false
-        if let existing = audioEngine {
+        let existingEngine = withStateLock { audioEngine }
+        if let existing = existingEngine {
             engine = existing
             reusedEngine = true
             AppLog.info("Audio reusing existing engine")
         } else {
             engine = AVAudioEngine()
-            audioEngine = engine
+            withStateLock { audioEngine = engine }
             AppLog.info("Audio created new engine")
         }
         let t1 = CFAbsoluteTimeGetCurrent()
@@ -651,7 +694,9 @@ final class AudioCaptureManager: @unchecked Sendable {
     }
 
     private func discardEngine() {
-        audioEngine = nil
+        withStateLock {
+            audioEngine = nil
+        }
         appliedInputDeviceID = nil
         appliedDeviceGeneration = 0
         converter = nil
@@ -955,6 +1000,10 @@ final class AudioCaptureManager: @unchecked Sendable {
             onAudioMeter?(level, bands, decibels)
         }
 
+        if captureMode.usesLocalFloat, count > 0 {
+            onLocalFloatSamples?(Array(samples))
+        }
+
         let needsPCM16 = captureMode.usesWebPCM || captureMode.usesBageshuoPCM || debugAudioRecorder != nil
         if needsPCM16 {
             let pcm = pcm16Data(from: samples)
@@ -1162,7 +1211,7 @@ final class AudioCaptureManager: @unchecked Sendable {
     }
 
     private var hasAudioConsumer: Bool {
-        onAudioData != nil || onWebPCMData != nil || onBageshuoPCMData != nil || onAndroidOpusData != nil
+        onAudioData != nil || onWebPCMData != nil || onBageshuoPCMData != nil || onAndroidOpusData != nil || onLocalFloatSamples != nil
     }
 }
 
@@ -1170,6 +1219,7 @@ struct DemoASRAudioPackets: Sendable {
     let webPCM: [Data]
     let bageshuoPCM: [Data]
     let androidOpus: [Data]
+    let localFloatSamples: [Float]
     let sampleCount: Int
 }
 
@@ -1200,6 +1250,7 @@ enum DemoASRAudioPipeline {
             webPCM: webPackets,
             bageshuoPCM: bageshuoPackets,
             androidOpus: androidPackets,
+            localFloatSamples: selection.usesLocalASR ? samples : [],
             sampleCount: samples.count
         )
     }

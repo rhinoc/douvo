@@ -286,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return BageshuoASRParamsStore.load() != nil ? .loggedIn : .notLoggedIn
         case .chatterfly:
             return ChatterflyAuthTokenStore.hasUsableCredentials ? .loggedIn : .notLoggedIn
+        case .local:
+            return LocalASRSettingsStore.model.isDownloaded ? .loggedIn : .notLoggedIn
         }
     }
 
@@ -372,11 +374,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .notDetermined:
             AppLog.info("Microphone permission not determined; requesting")
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 AppLog.info("Microphone permission request result granted=\(granted)")
+                if granted {
+                    DispatchQueue.main.async {
+                        self?.transcriptionManager?.prewarmAudioEngine()
+                    }
+                }
             }
         case .authorized:
             AppLog.info("Microphone permission authorized")
+            transcriptionManager?.prewarmAudioEngine()
         case .denied:
             AppLog.error("Microphone permission denied")
         case .restricted:
@@ -584,6 +592,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         case .chatterfly:
             showChatterflyLogin()
+        case .local:
+            break
         }
     }
 
@@ -609,6 +619,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .android:
                 didSave = false
             case .chatterfly:
+                didSave = false
+            case .local:
                 didSave = false
             }
             if !didSave {
@@ -843,6 +855,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         case .chatterfly:
             chatterflyAuthWebViewManager.logOut()
+        case .local:
+            break
         }
     }
 
@@ -857,6 +871,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 BageshuoASRParamsStore.loginDebugInfo()
             case .chatterfly:
                 ChatterflyAuthTokenStore.debugInfo()
+            case .local:
+                "local_asr_model=\(LocalASRSettingsStore.model.repositoryID) downloaded=\(LocalASRSettingsStore.model.isDownloaded)"
             }
         }.joined(separator: "\n\n")
         guard !debugInfo.isEmpty else { return }

@@ -138,6 +138,10 @@ final class TranscriptionManager {
     var onAuthExpired: (() -> Void)?
     var onStateChanged: (() -> Void)?
 
+    func prewarmAudioEngine() {
+        audioCapture.prewarmEngineIfAuthorized()
+    }
+
     init(
         appState: AppState,
         webViewManager: WebViewManager,
@@ -725,6 +729,20 @@ final class TranscriptionManager {
             return
         }
 
+        if selection.usesLocalASR, !LocalASRSettingsStore.model.isDownloaded {
+            let localModel = LocalASRSettingsStore.model
+            AppLog.error("Start blocked: Local ASR model not downloaded model=\(localModel.repositoryID)")
+            appState.errorMessage = L10n.text(
+                en: "Download \(localModel.displayName) in Settings first",
+                zh: "请先在设置中下载 \(localModel.displayName)"
+            )
+            setRecordingState(.idle)
+            overlayPanel.show()
+            finishCurrentTrace(outcome: "blocked", metadata: ["reason": "local_asr_model_missing"])
+            resetToIdle(after: 2.0)
+            return
+        }
+
         if !selection.usesWebASR && !selection.usesBageshuoASR {
             transcriptionTrace?.event("asr.connect_requested", metadata: [
                 "asr_providers": selection.storageValue,
@@ -859,11 +877,37 @@ final class TranscriptionManager {
                     "asr.android.personal_lexicon_words",
                     androidVocabularyCount
                 )
+                let localVocabulary = selection.usesLocalASR
+                    ? LocalLLMSettingsStore.effectiveVocabulary
+                    : ""
+                let localContextText = selection.usesLocalASR
+                    ? [
+                        contextSnapshot.environmentContext,
+                        self.selectionEditTarget ?? "",
+                        contextSnapshot.recentDictationContext
+                    ]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                    : ""
+                if selection.usesLocalASR {
+                    let localHotwordCount = VocabularyLexicon.rankedASRHotwords(
+                        from: localVocabulary,
+                        activeAppBundleID: contextSnapshot.activeAppBundleID,
+                        contextText: localContextText,
+                        limit: 80
+                    ).count
+                    self.transcriptionTrace?.set("asr.local.model", LocalASRSettingsStore.model.repositoryID)
+                    self.transcriptionTrace?.set("asr.local.hotwords", localHotwordCount)
+                }
                 try await session.start(
                     webParams: webParams,
                     bageshuoParams: bageshuoParams,
                     androidContext: androidContext,
-                    androidVocabulary: androidVocabulary
+                    androidVocabulary: androidVocabulary,
+                    localVocabulary: localVocabulary,
+                    activeAppBundleID: contextSnapshot.activeAppBundleID,
+                    localContextText: localContextText
                 )
                 let isMultiRoute = selection.requiresAICorrection
                 let selectedTarget = self.selectionEditTarget
@@ -942,7 +986,7 @@ final class TranscriptionManager {
             .subtracting(finishedProviders)
             .subtracting(failedProviders)
         guard !pendingProviders.isEmpty else { return nil }
-        if pendingProviders.contains("android") || pendingProviders.contains("chatterfly") {
+        if pendingProviders.contains("android") || pendingProviders.contains("chatterfly") || pendingProviders.contains("local") {
             return nil
         }
         if pendingProviders.contains("bageshuo") {
@@ -1123,7 +1167,11 @@ final class TranscriptionManager {
                 } catch {
                     self.transcriptionTrace?.event("correction.failed", metadata: ["error": error.localizedDescription])
                     AppLog.error("Local LLM postprocess failed; using raw text error=\(error.localizedDescription)")
-                    finalText = correctionRequest.fallbackText
+                    finalText = LocalLLMPostProcessor.applyOutputFormatting(
+                        to: correctionRequest.fallbackText,
+                        punctuationStyle: LocalLLMSettingsStore.punctuationStyle,
+                        cjkLatinSpacing: LocalLLMSettingsStore.cjkLatinSpacing
+                    )
                 }
 
                 guard !Task.isCancelled, self.isCompletingTranscription else { return }
@@ -1333,7 +1381,32 @@ final class TranscriptionManager {
     }
 
     private func finishTranscription(with text: String) {
-        let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vocabulary = LocalLLMSettingsStore.effectiveVocabulary
+        let activeAppBundleID = activeContextSnapshot.activeAppBundleID
+        let finalText: String
+        if !vocabulary.isEmpty {
+            let aliasResult = VocabularyLexicon.applyExplicitAliases(
+                to: trimmed,
+                vocabulary: vocabulary,
+                activeAppBundleID: activeAppBundleID
+            )
+            if aliasResult.text != trimmed && LocalLLMSettingsStore.cjkLatinSpacing {
+                finalText = TextSpacingFormatter.applyCJKLatinSpacing(to: aliasResult.text)
+            } else {
+                finalText = aliasResult.text
+            }
+            let matchedTargets = aliasResult.matchedTargets + VocabularyLexicon.matchedTargetWords(
+                in: finalText,
+                vocabulary: vocabulary,
+                activeAppBundleID: activeAppBundleID
+            )
+            if !matchedTargets.isEmpty {
+                VocabularyUsageStore.shared.recordHits(matchedTargets)
+            }
+        } else {
+            finalText = trimmed
+        }
         AppLog.info("Finish transcription chars=\(finalText.count)")
         isCompletingTranscription = false
         selectionEditTarget = nil
@@ -1804,6 +1877,7 @@ final class TranscriptionManager {
             userPromptTemplate: current.userPromptTemplate,
             vocabulary: current.vocabulary,
             punctuationStyle: current.punctuationStyle,
+            cjkLatinSpacing: current.cjkLatinSpacing,
             removeFillerWords: current.removeFillerWords,
             softenEmotionalLanguage: current.softenEmotionalLanguage,
             outputStyle: current.outputStyle,

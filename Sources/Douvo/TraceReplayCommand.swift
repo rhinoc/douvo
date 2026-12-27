@@ -71,6 +71,7 @@ enum TraceReplayCommand {
             "model": LocalLLMSettingsStore.selectedModel.rawValue,
             "runs": 1,
             "punctuationStyle": promptConfiguration.punctuationStyle.rawValue,
+            "cjkLatinSpacing": promptConfiguration.cjkLatinSpacing,
             "removeFillerWords": promptConfiguration.removeFillerWords,
             "softenEmotionalLanguage": promptConfiguration.softenEmotionalLanguage,
             "outputStyle": promptConfiguration.outputStyle.rawValue,

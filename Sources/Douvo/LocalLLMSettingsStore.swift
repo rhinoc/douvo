@@ -191,6 +191,7 @@ enum LocalLLMSettingsStore {
         static let customModels = "localLLM.customModels"
         static let vocabulary = "localLLM.vocabulary"
         static let punctuationStyle = "localLLM.punctuationStyle"
+        static let cjkLatinSpacing = "localLLM.cjkLatinSpacing"
         static let removeFillerWords = "localLLM.removeFillerWords"
         static let softenEmotionalLanguage = "localLLM.softenEmotionalLanguage"
         static let outputStyle = "localLLM.outputStyle"
@@ -394,6 +395,15 @@ enum LocalLLMSettingsStore {
         }
         set {
             defaults.set(newValue.rawValue, forKey: Key.punctuationStyle)
+        }
+    }
+
+    static var cjkLatinSpacing: Bool {
+        get {
+            defaults.object(forKey: Key.cjkLatinSpacing) as? Bool ?? true
+        }
+        set {
+            defaults.set(newValue, forKey: Key.cjkLatinSpacing)
         }
     }
 

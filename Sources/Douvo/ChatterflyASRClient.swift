@@ -86,7 +86,7 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
             )
             return
         }
-        let vocabularyWords = DoubaoAndroidPersonalLexicon.words(
+        let vocabularyWords = VocabularyLexicon.rankedASRHotwords(
             from: LocalLLMSettingsStore.effectiveVocabulary
         )
         let configuration = Self.nativeConfiguration(speechTerms: vocabularyWords)

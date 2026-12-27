@@ -288,6 +288,7 @@ struct LocalLLMPromptConfiguration: Sendable {
     let userPromptTemplate: String
     let vocabulary: String
     let punctuationStyle: PunctuationStyle
+    let cjkLatinSpacing: Bool
     let removeFillerWords: Bool
     let softenEmotionalLanguage: Bool
     let outputStyle: LocalLLMOutputStyle
@@ -312,6 +313,7 @@ struct LocalLLMPromptConfiguration: Sendable {
         userPromptTemplate: String,
         vocabulary: String,
         punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool = true,
         removeFillerWords: Bool,
         softenEmotionalLanguage: Bool,
         outputStyle: LocalLLMOutputStyle,
@@ -328,6 +330,7 @@ struct LocalLLMPromptConfiguration: Sendable {
         self.userPromptTemplate = userPromptTemplate
         self.vocabulary = vocabulary
         self.punctuationStyle = punctuationStyle
+        self.cjkLatinSpacing = cjkLatinSpacing
         self.removeFillerWords = removeFillerWords
         self.softenEmotionalLanguage = softenEmotionalLanguage
         self.outputStyle = outputStyle
@@ -347,6 +350,7 @@ struct LocalLLMPromptConfiguration: Sendable {
             userPromptTemplate: userPromptTemplate,
             vocabulary: vocabulary,
             punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing,
             removeFillerWords: removeFillerWords,
             softenEmotionalLanguage: softenEmotionalLanguage,
             outputStyle: outputStyle,
@@ -393,6 +397,7 @@ struct LocalLLMPromptConfiguration: Sendable {
             userPromptTemplate: userPromptTemplate,
             vocabulary: LocalLLMSettingsStore.effectiveVocabulary,
             punctuationStyle: LocalLLMSettingsStore.punctuationStyle,
+            cjkLatinSpacing: LocalLLMSettingsStore.cjkLatinSpacing,
             removeFillerWords: LocalLLMSettingsStore.removeFillerWords,
             softenEmotionalLanguage: LocalLLMSettingsStore.softenEmotionalLanguage,
             outputStyle: LocalLLMSettingsStore.outputStyle,
@@ -610,10 +615,13 @@ actor LocalLLMPostProcessor {
     )
     private var inFlightPrefixBuilds: [LocalLLMPrefixCacheKey: InFlightPrefixBuild] = [:]
     private var idleReclaimTask: Task<Void, Never>?
+    private var pressureUnloadTask: Task<Void, Never>?
+    private var activeInferenceCount = 0
+    private var lastIdleAt: TimeInterval?
     private var runtimeUnavailableReason: String?
 
     private init() {
-        Memory.cacheLimit = min(Memory.cacheLimit, Self.mlxCacheLimitBytes)
+        MLXMemoryCoordinator.shared.configureCacheLimitIfNeeded(reason: "local_llm")
         Self.logMLXMemory(reason: "configured")
     }
 
@@ -663,6 +671,7 @@ actor LocalLLMPostProcessor {
         let settingsEnabled = Self.isEnabled
         let shouldRun = !requiresEnabled || settingsEnabled
         let punctuationStyle = promptConfiguration.punctuationStyle
+        let cjkLatinSpacing = promptConfiguration.cjkLatinSpacing
         traceMetadata["enabled"] = String(settingsEnabled)
         traceMetadata["requires_enabled"] = String(requiresEnabled)
         traceMetadata["input_chars"] = String(input.count)
@@ -670,6 +679,7 @@ actor LocalLLMPostProcessor {
         traceMetadata["model_display_name"] = model.displayName
         traceMetadata["model_state_before"] = modelStateDescription(for: model)
         traceMetadata["punctuation_style"] = punctuationStyle.rawValue
+        traceMetadata["cjk_latin_spacing"] = String(cjkLatinSpacing)
         traceMetadata["remove_filler_words"] = String(promptConfiguration.removeFillerWords)
         traceMetadata["soften_emotional_language"] = String(promptConfiguration.softenEmotionalLanguage)
         traceMetadata["output_style"] = promptConfiguration.outputStyle.rawValue
@@ -696,7 +706,13 @@ actor LocalLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = Self.applyPunctuationStyle(to: fallbackRawText, style: punctuationStyle)
+            let finalText = Self.applyDisabledOutputFormatting(
+                to: fallbackRawText,
+                vocabulary: promptConfiguration.vocabulary,
+                activeAppBundleID: promptConfiguration.activeAppBundleID,
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
+            )
             timings.append(TraceTiming(
                 name: "correction.prepare",
                 milliseconds: Self.milliseconds(since: prepareStart),
@@ -719,7 +735,8 @@ actor LocalLLMPostProcessor {
             let finalText = Self.fallbackText(
                 for: fallbackRawText,
                 vocabulary: promptConfiguration.vocabulary,
-                punctuationStyle: punctuationStyle
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
             )
             AppLog.error("Local LLM postprocess skipped; runtime unavailable reason=\(runtimeUnavailableReason)")
             timings.append(TraceTiming(
@@ -753,7 +770,8 @@ actor LocalLLMPostProcessor {
             let finalText = Self.fallbackText(
                 for: fallbackRawText,
                 vocabulary: promptConfiguration.vocabulary,
-                punctuationStyle: punctuationStyle
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
             )
             AppLog.error("Local LLM postprocess skipped; model not downloaded model=\(model.repositoryID)")
             timings.append(TraceTiming(name: "correction.total", milliseconds: Self.milliseconds(since: totalStart)))
@@ -874,12 +892,18 @@ actor LocalLLMPostProcessor {
                 let finalText: String
                 if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
                     let normalized = Self.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
-                    finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
+                    finalText = Self.applyOutputFormatting(
+                        to: normalized,
+                        punctuationStyle: punctuationStyle,
+                        cjkLatinSpacing: cjkLatinSpacing
+                    )
                 } else {
                     finalText = Self.fallbackText(
                         for: fallbackRawText,
                         vocabulary: promptConfiguration.vocabulary,
-                        punctuationStyle: punctuationStyle
+                        punctuationStyle: punctuationStyle,
+                        cjkLatinSpacing: cjkLatinSpacing,
+                        activeAppBundleID: promptConfiguration.activeAppBundleID
                     )
                 }
                 timings.append(TraceTiming(
@@ -909,10 +933,15 @@ actor LocalLLMPostProcessor {
             } else {
                 vocabularyNormalized = Self.applyVocabularyNormalizations(
                     to: cleaned,
-                    vocabulary: promptConfiguration.vocabulary
+                    vocabulary: promptConfiguration.vocabulary,
+                    activeAppBundleID: promptConfiguration.activeAppBundleID
                 )
             }
-            let finalText = Self.applyPunctuationStyle(to: vocabularyNormalized, style: punctuationStyle)
+            let finalText = Self.applyOutputFormatting(
+                to: vocabularyNormalized,
+                punctuationStyle: punctuationStyle,
+                cjkLatinSpacing: cjkLatinSpacing
+            )
 
             timings.append(TraceTiming(
                 name: "correction.clean_validate",
@@ -938,12 +967,17 @@ actor LocalLLMPostProcessor {
             let finalText: String
             if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
                 let normalized = Self.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
-                finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
+                finalText = Self.applyOutputFormatting(
+                    to: normalized,
+                    punctuationStyle: punctuationStyle,
+                    cjkLatinSpacing: cjkLatinSpacing
+                )
             } else {
                 finalText = Self.fallbackText(
                     for: fallbackRawText,
                     vocabulary: promptConfiguration.vocabulary,
-                    punctuationStyle: punctuationStyle
+                    punctuationStyle: punctuationStyle,
+                    cjkLatinSpacing: cjkLatinSpacing
                 )
             }
             markRuntimeUnavailableIfNeeded(error)
@@ -1132,7 +1166,9 @@ actor LocalLLMPostProcessor {
 
     func releaseAll(reason: String) {
         cancelIdleMLXCacheReclaim()
+        cancelPressureUnload()
         invalidateSystemPrefixCache(reason: reason)
+        lastIdleAt = nil
         let staleModels = Array(states.keys)
         guard !staleModels.isEmpty else { return }
 
@@ -1202,6 +1238,9 @@ actor LocalLLMPostProcessor {
                     throw CancellationError()
                 }
                 states[model] = .loaded(container)
+                if activeInferenceCount == 0 {
+                    lastIdleAt = ProcessInfo.processInfo.systemUptime
+                }
                 return container
             } catch {
                 if case .loading(let currentLoadID, _) = states[model],
@@ -1393,9 +1432,71 @@ actor LocalLLMPostProcessor {
         idleReclaimTask = nil
     }
 
+    private func cancelPressureUnload() {
+        pressureUnloadTask?.cancel()
+        pressureUnloadTask = nil
+    }
+
+    func handleMemoryPressure(
+        level: MLXMemoryPressureLevel,
+        idleThresholdSeconds: TimeInterval = MLXMemoryPressurePolicy.defaultIdleThresholdSeconds
+    ) {
+        invalidateSystemPrefixCache(reason: "memory_pressure_\(level.rawValue)")
+        let hasLoadedOrLoading = states.values.contains { state in
+            switch state {
+            case .idle:
+                return false
+            case .loading, .loaded:
+                return true
+            }
+        }
+        let isLoading = states.values.contains { state in
+            if case .loading = state { return true }
+            return false
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let idleSeconds = lastIdleAt.map { max(0, now - $0) }
+        let decision = MLXMemoryPressurePolicy.action(
+            isLoaded: hasLoadedOrLoading,
+            isBusy: activeInferenceCount > 0 || isLoading,
+            idleSeconds: idleSeconds,
+            thresholdSeconds: idleThresholdSeconds
+        )
+        switch decision {
+        case .ignore:
+            return
+        case .unloadNow:
+            AppLog.info(
+                "Local LLM unloading under memory pressure level=\(level.rawValue) idleSeconds=\(Int(idleSeconds ?? 0))"
+            )
+            releaseAll(reason: "memory_pressure_\(level.rawValue)")
+        case .scheduleUnload(let afterSeconds):
+            AppLog.info(
+                "Local LLM scheduling unload under memory pressure level=\(level.rawValue) afterSeconds=\(Int(afterSeconds.rounded()))"
+            )
+            cancelPressureUnload()
+            pressureUnloadTask = Task(priority: .utility) { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(max(1, Int(afterSeconds.rounded()))) * 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await self?.performScheduledPressureUnload(level: level)
+            }
+        }
+    }
+
+    private func performScheduledPressureUnload(level: MLXMemoryPressureLevel) {
+        pressureUnloadTask = nil
+        guard activeInferenceCount == 0 else { return }
+        releaseAll(reason: "memory_pressure_\(level.rawValue)")
+    }
+
     private func scheduleIdleMLXCacheReclaim(
         delayNanoseconds: UInt64 = LocalLLMPostProcessor.defaultIdleCacheReclaimDelayNanoseconds
     ) {
+        lastIdleAt = ProcessInfo.processInfo.systemUptime
         idleReclaimTask?.cancel()
         idleReclaimTask = Task(priority: .utility) { [weak self] in
             do {
@@ -1422,6 +1523,14 @@ actor LocalLLMPostProcessor {
         userPrompt: String,
         generationProfile: LocalLLMGenerationProfile
     ) async throws -> GenerationOutput {
+        cancelPressureUnload()
+        activeInferenceCount += 1
+        defer {
+            activeInferenceCount = max(0, activeInferenceCount - 1)
+            if activeInferenceCount == 0 {
+                lastIdleAt = ProcessInfo.processInfo.systemUptime
+            }
+        }
         let parameters = GenerateParameters(
             maxTokens: generationProfile.maxTokens,
             temperature: 0
@@ -1702,7 +1811,11 @@ actor LocalLLMPostProcessor {
         model: LocalLLMModel? = nil
     ) -> CorrectionPromptBundle {
         if model?.isS1Mini == true {
-            let safeCandidates = safeVocabularyCandidates(in: text, vocabulary: configuration.vocabulary)
+            let safeCandidates = safeVocabularyCandidates(
+                in: text,
+                vocabulary: configuration.vocabulary,
+                activeAppBundleID: configuration.activeAppBundleID
+            )
             let transcript = applyVocabularyCandidates(safeCandidates, to: text)
             let userPrompt = s1MiniPrompt(fromNormalizedTranscript: transcript, configuration: configuration)
             return CorrectionPromptBundle(
@@ -1727,7 +1840,12 @@ actor LocalLLMPostProcessor {
         let formattedVocabulary: String
         if let index, systemNeedsCandidates || userNeedsCandidates {
             let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
-            safeCandidates = safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+            safeCandidates = safeVocabularyCandidates(
+                in: text,
+                index: index,
+                analysis: analysis,
+                activeAppBundleID: configuration.activeAppBundleID
+            )
             let hints = hintVocabularyCandidates(
                 in: text,
                 index: index,
@@ -1735,14 +1853,34 @@ actor LocalLLMPostProcessor {
                 safeCandidates: safeCandidates
             )
             let allCandidates = mergeCandidates(safeCandidates + hints)
-            formattedVocabulary = formatVocabularyCandidates(allCandidates)
+            var formattedCandidateBlock = formatVocabularyCandidates(allCandidates)
+            // When >80 vocabulary entries omit static `vocabulary_reference`, dynamically inject
+            // full-vocabulary phonetically recalled cold-tail targets into the user-prompt candidate block
+            // so short English and mixed CJK-digit-Latin terms are never starved.
+            if !index.allowsFullReference {
+                let alreadyTargeted = allCandidates.map(\.target)
+                let coldTailTargets = VocabularyLexicon.retrieveColdTailHotwords(
+                    from: text,
+                    vocabulary: configuration.vocabulary,
+                    activeAppBundleID: configuration.activeAppBundleID,
+                    alreadySentHotwords: alreadyTargeted,
+                    limit: 8
+                )
+                if !coldTailTargets.isEmpty {
+                    let extraLines = coldTailTargets.map { "- 词库参考术语: \($0)" }.joined(separator: "\n")
+                    formattedCandidateBlock = formattedCandidateBlock.isEmpty
+                        ? extraLines
+                        : (formattedCandidateBlock + "\n" + extraLines)
+                }
+            }
+            formattedVocabulary = formattedCandidateBlock
         } else {
             safeCandidates = []
             formattedVocabulary = ""
         }
 
         let formattedReference = (systemNeedsReference || userNeedsReference)
-            ? (index?.formattedFullReference ?? "")
+            ? (index?.formattedReference(forActiveAppBundleID: configuration.activeAppBundleID) ?? "")
             : ""
 
         let instructions = renderPromptTemplate(
@@ -1815,23 +1953,41 @@ actor LocalLLMPostProcessor {
     static func fallbackCorrectionText(
         for rawText: String,
         vocabulary: String,
-        punctuationStyle: PunctuationStyle
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool = true,
+        activeAppBundleID: String = ""
     ) -> String {
-        fallbackText(for: rawText, vocabulary: vocabulary, punctuationStyle: punctuationStyle)
+        fallbackText(
+            for: rawText,
+            vocabulary: vocabulary,
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing,
+            activeAppBundleID: activeAppBundleID
+        )
     }
 
     static func applyCorrectionVocabularyNormalizations(
         to text: String,
-        vocabulary: String
+        vocabulary: String,
+        activeAppBundleID: String = ""
     ) -> String {
-        applyVocabularyNormalizations(to: text, vocabulary: vocabulary)
+        applyVocabularyNormalizations(
+            to: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        )
     }
 
     static func correctionVocabularyCandidates(
         for text: String,
-        vocabulary: String
+        vocabulary: String,
+        activeAppBundleID: String = ""
     ) -> [(source: String, target: String)] {
-        correctionCandidates(in: text, vocabulary: vocabulary).map { candidate in
+        correctionCandidates(
+            in: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        ).map { candidate in
             (source: candidate.source, target: candidate.target)
         }
     }
@@ -1841,6 +1997,18 @@ actor LocalLLMPostProcessor {
         style: PunctuationStyle
     ) -> String {
         applyPunctuationStyle(to: text, style: style)
+    }
+
+    static func applyCorrectionOutputFormatting(
+        to text: String,
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool
+    ) -> String {
+        applyOutputFormatting(
+            to: text,
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing
+        )
     }
 
     static func cleanCorrectionResponse(_ response: String) -> String {
@@ -2029,27 +2197,56 @@ actor LocalLLMPostProcessor {
     private static func fallbackText(
         for rawText: String,
         vocabulary: String,
-        punctuationStyle: PunctuationStyle
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool = true,
+        activeAppBundleID: String = ""
     ) -> String {
-        let normalized = applyVocabularyNormalizations(to: rawText, vocabulary: vocabulary)
-        return applyPunctuationStyle(to: normalized, style: punctuationStyle)
+        let normalized = applyVocabularyNormalizations(
+            to: rawText,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        )
+        return applyOutputFormatting(
+            to: normalized,
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing
+        )
     }
 
     private static func applyVocabularyNormalizations(
         to text: String,
-        vocabulary: String
+        vocabulary: String,
+        activeAppBundleID: String = ""
     ) -> String {
-        applyVocabularyCandidates(
-            safeVocabularyCandidates(in: text, vocabulary: vocabulary),
-            to: text
+        let aliasApplied = VocabularyLexicon.applyExplicitAliases(
+            to: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        )
+        return applyVocabularyCandidates(
+            safeVocabularyCandidates(
+                in: aliasApplied.text,
+                vocabulary: vocabulary,
+                activeAppBundleID: activeAppBundleID
+            ),
+            to: aliasApplied.text
         )
     }
 
-    private static func correctionCandidates(in text: String, vocabulary: String) -> [VocabularyCandidate] {
+    private static func correctionCandidates(
+        in text: String,
+        vocabulary: String,
+        activeAppBundleID: String = ""
+    ) -> [VocabularyCandidate] {
         let index = CompiledVocabularyIndex.cached(for: vocabulary)
-        guard !index.phrases.isEmpty else { return [] }
+        guard !index.phrases.isEmpty || !index.compiledAliasRules.isEmpty else { return [] }
         let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
-        let safe = safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+        let safe = safeVocabularyCandidates(
+            in: text,
+            index: index,
+            analysis: analysis,
+            activeAppBundleID: activeAppBundleID
+        )
         let hints = hintVocabularyCandidates(
             in: text,
             index: index,
@@ -2111,8 +2308,16 @@ actor LocalLLMPostProcessor {
             let transliterationDistanceLimit: Int
         }
 
+        struct CompiledAliasEntry {
+            let rule: VocabularyAliasRule
+            let regex: NSRegularExpression
+        }
+
         let phrases: [String]
+        let entries: [VocabularyLexiconEntry]
+        let compiledAliasRules: [CompiledAliasEntry]
         let formattedFullReference: String
+        let allowsFullReference: Bool
         let safeEntries: [SafeEntry]
         let hintEntries: [HintEntry]
         let hasCodeEntries: Bool
@@ -2120,6 +2325,46 @@ actor LocalLLMPostProcessor {
         let hasChineseEntries: Bool
         let hasNearSoundEntries: Bool
         let hasTransliterationEntries: Bool
+
+        func formattedReference(forActiveAppBundleID activeAppBundleID: String) -> String {
+            guard allowsFullReference else { return "" }
+            guard entries.contains(where: { $0.appScope != nil }) else {
+                return formattedFullReference
+            }
+            return Self.buildFormattedReference(from: entries, activeAppBundleID: activeAppBundleID)
+        }
+
+        private static func buildFormattedReference(
+            from entries: [VocabularyLexiconEntry],
+            activeAppBundleID: String
+        ) -> String {
+            var order: [String] = []
+            var targetsByKey: [String: String] = [:]
+            var aliasesByKey: [String: [String]] = [:]
+
+            for entry in entries where VocabularyLexicon.scopeMatches(entry.appScope, activeAppBundleID: activeAppBundleID) {
+                let key = entry.target.lowercased()
+                if targetsByKey[key] == nil {
+                    targetsByKey[key] = entry.target
+                    order.append(key)
+                }
+                if !entry.aliases.isEmpty {
+                    var existing = aliasesByKey[key] ?? []
+                    for alias in entry.aliases where !existing.contains(where: { $0.caseInsensitiveCompare(alias) == .orderedSame }) {
+                        existing.append(alias)
+                    }
+                    aliasesByKey[key] = existing
+                }
+            }
+
+            return order.compactMap { key -> String? in
+                guard let target = targetsByKey[key] else { return nil }
+                if let aliases = aliasesByKey[key], !aliases.isEmpty {
+                    return "- \(target) (常见误听: \(aliases.joined(separator: ", ")))"
+                }
+                return "- \(target)"
+            }.joined(separator: "\n")
+        }
 
         private final class IndexCache: @unchecked Sendable {
             private let lock = NSLock()
@@ -2175,10 +2420,39 @@ actor LocalLLMPostProcessor {
         }
 
         private init(vocabulary: String) {
+            let entries = VocabularyLexicon.parseEntries(from: vocabulary)
             let phrases = LocalLLMPostProcessor.vocabularyPhrases(from: vocabulary)
+            self.entries = entries
             self.phrases = phrases
-            if !phrases.isEmpty, phrases.count <= 80, vocabulary.count <= 4000 {
-                self.formattedFullReference = phrases.map { "- \($0)" }.joined(separator: "\n")
+
+            var compiledAliases: [CompiledAliasEntry] = []
+            for entry in entries where !entry.aliases.isEmpty {
+                for alias in entry.aliases {
+                    if let regex = VocabularyLexicon.makeAliasRegex(for: alias) {
+                        compiledAliases.append(CompiledAliasEntry(
+                            rule: VocabularyAliasRule(alias: alias, target: entry.target, appScope: entry.appScope),
+                            regex: regex
+                        ))
+                    }
+                }
+            }
+            compiledAliases.sort { lhs, rhs in
+                let lhsScoped = lhs.rule.appScope != nil
+                let rhsScoped = rhs.rule.appScope != nil
+                if lhsScoped != rhsScoped {
+                    return lhsScoped && !rhsScoped
+                }
+                if lhs.rule.alias.count != rhs.rule.alias.count {
+                    return lhs.rule.alias.count > rhs.rule.alias.count
+                }
+                return lhs.rule.alias < rhs.rule.alias
+            }
+            self.compiledAliasRules = compiledAliases
+
+            let allowsReference = !phrases.isEmpty && phrases.count <= 80 && vocabulary.count <= 4000
+            self.allowsFullReference = allowsReference
+            if allowsReference {
+                self.formattedFullReference = Self.buildFormattedReference(from: entries, activeAppBundleID: "")
             } else {
                 self.formattedFullReference = ""
             }
@@ -2451,21 +2725,50 @@ actor LocalLLMPostProcessor {
         pinyinCache.clear()
     }
 
-    private static func safeVocabularyCandidates(in text: String, vocabulary: String) -> [VocabularyCandidate] {
+    private static func safeVocabularyCandidates(
+        in text: String,
+        vocabulary: String,
+        activeAppBundleID: String = ""
+    ) -> [VocabularyCandidate] {
         let index = CompiledVocabularyIndex.cached(for: vocabulary)
-        guard !index.safeEntries.isEmpty else { return [] }
+        guard !index.safeEntries.isEmpty || !index.compiledAliasRules.isEmpty else { return [] }
         let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
-        return safeVocabularyCandidates(in: text, index: index, analysis: analysis)
+        return safeVocabularyCandidates(
+            in: text,
+            index: index,
+            analysis: analysis,
+            activeAppBundleID: activeAppBundleID
+        )
     }
 
     private static func safeVocabularyCandidates(
         in text: String,
         index: CompiledVocabularyIndex,
-        analysis: UtteranceVocabularyAnalysis
+        analysis: UtteranceVocabularyAnalysis,
+        activeAppBundleID: String = ""
     ) -> [VocabularyCandidate] {
-        guard !index.safeEntries.isEmpty else { return [] }
+        guard !index.safeEntries.isEmpty || !index.compiledAliasRules.isEmpty else { return [] }
         var candidates: [VocabularyCandidate] = []
         var seen = Set<VocabularyCandidateKey>()
+
+        // Explicit `alias => target` rules run first with highest precision.
+        for aliasEntry in index.compiledAliasRules {
+            guard VocabularyLexicon.scopeMatches(aliasEntry.rule.appScope, activeAppBundleID: activeAppBundleID) else {
+                continue
+            }
+            let matches = aliasEntry.regex.matches(in: text, options: [], range: analysis.fullNSRange)
+            for match in matches {
+                guard let swiftRange = Range(match.range, in: text) else { continue }
+                let matchedText = String(text[swiftRange])
+                guard matchedText != aliasEntry.rule.target,
+                      !isInsideExactVocabularyPhrase(matchedText, phrase: aliasEntry.rule.target, text: text) else {
+                    continue
+                }
+                let key = VocabularyCandidateKey(source: matchedText, target: aliasEntry.rule.target)
+                guard seen.insert(key).inserted else { continue }
+                candidates.append(VocabularyCandidate(source: matchedText, target: aliasEntry.rule.target))
+            }
+        }
 
         for entry in index.safeEntries {
             let phrase = entry.phrase
@@ -2548,17 +2851,7 @@ actor LocalLLMPostProcessor {
     }
 
     private static func vocabularyPhrases(from vocabulary: String) -> [String] {
-        var seen = Set<String>()
-        return vocabulary
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .filter { phrase in
-                let key = phrase.lowercased()
-                guard !seen.contains(key) else { return false }
-                seen.insert(key)
-                return true
-            }
+        VocabularyLexicon.targetWords(from: vocabulary)
     }
 
     private static func isLatinVocabularyPhrase(_ phrase: String) -> Bool {
@@ -3121,6 +3414,35 @@ actor LocalLLMPostProcessor {
         }
     }
 
+    static func applyDisabledOutputFormatting(
+        to text: String,
+        vocabulary: String,
+        activeAppBundleID: String = "",
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool
+    ) -> String {
+        let aliasApplied = VocabularyLexicon.applyExplicitAliases(
+            to: text,
+            vocabulary: vocabulary,
+            activeAppBundleID: activeAppBundleID
+        ).text
+        return applyOutputFormatting(
+            to: aliasApplied,
+            punctuationStyle: punctuationStyle,
+            cjkLatinSpacing: cjkLatinSpacing
+        )
+    }
+
+    static func applyOutputFormatting(
+        to text: String,
+        punctuationStyle: PunctuationStyle,
+        cjkLatinSpacing: Bool
+    ) -> String {
+        let punctuated = applyPunctuationStyle(to: text, style: punctuationStyle)
+        guard cjkLatinSpacing else { return punctuated }
+        return TextSpacingFormatter.applyCJKLatinSpacing(to: punctuated)
+    }
+
     static func applyPunctuationStyle(
         to text: String,
         style: PunctuationStyle
@@ -3356,7 +3678,7 @@ actor LocalLLMPostProcessor {
             return true
         }
 
-        let hasMultipleProviderLabels = ["web", "android", "bage shuo", "叭哥说", "chatterfly"]
+        let hasMultipleProviderLabels = ["web", "android", "bage shuo", "叭哥说", "chatterfly", "local", "本地"]
             .filter { lowercasedOutput.contains($0) }
             .count >= 2
         if lowercasedOutput.contains("识别结果") && hasMultipleProviderLabels {

@@ -11,20 +11,7 @@ enum DoubaoAndroidPersonalLexicon {
     private static let cacheWordDigestsKey = "androidASR.personalLexicon.wordDigests"
 
     static func words(from rawValue: String) -> [String] {
-        let separators = CharacterSet.newlines.union(
-            CharacterSet(charactersIn: ",，、;；")
-        )
-        var seen = Set<String>()
-        return rawValue
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .filter { word in
-                let key = word.lowercased()
-                guard !seen.contains(key) else { return false }
-                seen.insert(key)
-                return true
-            }
+        VocabularyLexicon.targetWords(from: rawValue)
     }
 
     static func digest(word: String) -> String {
