@@ -257,7 +257,7 @@ enum AndroidASRAppKeyFallbackAction: Equatable {
 }
 
 struct AndroidASRAppKeyFallbackCoordinator {
-    static let fallbackAppKey = "OrnqKvSSrs"
+    static let fallbackAppKey = DoubaoAndroidClientIdentity.defaultASRAppKey
 
     private(set) var attempt: AndroidASRAppKeyAttempt = .primary
     private(set) var fallbackUsed = false
@@ -278,15 +278,34 @@ struct AndroidASRAppKeyFallbackCoordinator {
     mutating func receiveServerError(
         statusCode: Int,
         message: String,
-        sessionIsConnecting: Bool
+        sessionIsConnecting: Bool,
+        hasReceivedRecognitionResult: Bool = false
     ) -> AndroidASRAppKeyFallbackAction {
-        guard sessionIsConnecting,
-              attempt == .primary,
-              primaryAppKey != Self.fallbackAppKey,
-              AndroidASRErrorClassifier.isAppKeyRotationCandidate(
-                  statusCode: statusCode,
-                  message: message
-              ) else {
+        guard attempt == .primary else {
+            return .reportFailure
+        }
+
+        let isRetryableServerError = AndroidASRErrorClassifier.isRetryableServerError(
+            statusCode: statusCode,
+            message: message
+        )
+        let shouldRetry: Bool
+        if isRetryableServerError {
+            // Gateway/backend discovery errors such as 50700000 ("service discovery failure")
+            // arrive as SessionFailed right after SessionStarted once audio hits the backend,
+            // before any recognition result is produced. Reconnecting on the fallback app key
+            // (or a fresh socket if already using it) avoids the broken backend route.
+            shouldRetry = !hasReceivedRecognitionResult
+        } else {
+            shouldRetry = sessionIsConnecting
+                && primaryAppKey != Self.fallbackAppKey
+                && AndroidASRErrorClassifier.isAppKeyRotationCandidate(
+                    statusCode: statusCode,
+                    message: message
+                )
+        }
+
+        guard shouldRetry else {
             return .reportFailure
         }
 

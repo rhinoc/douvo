@@ -137,6 +137,36 @@ final class TranscriptionSessionErrorTests: XCTestCase {
         )
     }
 
+    func testAndroidServiceDiscoveryAndRetryableServerCodesAreRecognized() {
+        XCTAssertTrue(
+            AndroidASRErrorClassifier.isServiceDiscoveryFailure(
+                statusCode: AndroidASRErrorClassifier.serviceDiscoveryFailureStatusCode,
+                message: "read backend response: rpc error: code = 2 desc = service discovery failure"
+            )
+        )
+        XCTAssertTrue(
+            AndroidASRErrorClassifier.isServiceDiscoveryFailure(
+                statusCode: 0,
+                message: "service discovery failure"
+            )
+        )
+        for code in [40_100_000, 40_100_004, 50_000_000, 50_000_104, 50_700_000] {
+            XCTAssertTrue(
+                AndroidASRErrorClassifier.isRetryableServerError(
+                    statusCode: code,
+                    message: ""
+                ),
+                "Expected status code \(code) to be retryable"
+            )
+        }
+        XCTAssertFalse(
+            AndroidASRErrorClassifier.isRetryableServerError(
+                statusCode: 40_000_000,
+                message: "no access right"
+            )
+        )
+    }
+
     func testAndroidCredentialRequestsDoNotReuseCookies() {
         let configuration = DoubaoAndroidCredentialStore.makeURLSessionConfiguration()
 
