@@ -11,10 +11,18 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
 
     private static let endpoint = URL(string: "wss://srss.chatterfly.tencent.com/srss/v1/speech/streaming_recognize")!
     private static let callbackQueue = DispatchQueue.main
+    private static let maxReplayPackets = 200
     private let webSocketSession: SharedWebSocketSession
+    private let tokenProvider: @Sendable () -> String?
+    private let tokenRefresher: @Sendable (_ rejectedToken: String?) async -> String?
     private let queue = DispatchQueue(label: "Douvo.ChatterflyASR")
     private var webSocket: URLSessionWebSocketTask?
     private var pendingPackets = [Data]()
+    private var replayPackets = [Data]()
+    private var activeAccessToken: String?
+    private var hasReceivedRecognitionResult = false
+    private var didAttemptTokenRefresh = false
+    private var tokenRefreshTask: Task<Void, Never>?
     private var didOpen = false
     private var didFinish = false
     private var didReportError = false
@@ -22,8 +30,19 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
     private var stableResultText = ""
     private var temporaryResultText = ""
 
-    init(webSocketSession: SharedWebSocketSession = .shared) {
+    init(
+        webSocketSession: SharedWebSocketSession = .shared,
+        tokenProvider: @escaping @Sendable () -> String? = { ChatterflyAuthTokenStore.accessToken },
+        tokenRefresher: @escaping @Sendable (_ rejectedToken: String?) async -> String? = { rejectedToken in
+            await ChatterflySessionRefresher.refreshToken(
+                rejectedToken: rejectedToken,
+                forceRefresh: rejectedToken != nil
+            )
+        }
+    ) {
         self.webSocketSession = webSocketSession
+        self.tokenProvider = tokenProvider
+        self.tokenRefresher = tokenRefresher
     }
 
     func connect() {
@@ -37,6 +56,9 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
         queue.async { [weak self] in
             guard let self, !self.didFinish else { return }
             let framedPacket = Self.frame(opusPacket)
+            if !self.hasReceivedRecognitionResult && self.replayPackets.count < Self.maxReplayPackets {
+                self.replayPackets.append(framedPacket)
+            }
             guard self.didOpen, let webSocket = self.webSocket else {
                 self.pendingPackets.append(framedPacket)
                 return
@@ -76,16 +98,42 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
         didReportError = false
         didOpen = false
         isStopping = false
+        hasReceivedRecognitionResult = false
+        didAttemptTokenRefresh = false
+        replayPackets.removeAll(keepingCapacity: true)
         stableResultText = ""
         temporaryResultText = ""
 
-        guard let token = ChatterflyAuthTokenStore.accessToken, !token.isEmpty else {
-            report(
-                Self.makeError("Chatterfly 登录凭据不存在，请先登录 Chatterfly"),
-                authenticationFailure: true
-            )
+        if let token = tokenProvider(), !token.isEmpty {
+            openWebSocket(with: token)
             return
         }
+
+        didAttemptTokenRefresh = true
+        AppLog.info("Chatterfly ASR token missing or expired; attempting lazy refresh")
+        tokenRefreshTask?.cancel()
+        tokenRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            let refreshed = await self.tokenRefresher(nil)
+            self.queue.async { [weak self] in
+                guard let self, !self.didFinish else { return }
+                self.tokenRefreshTask = nil
+                if let refreshed, !refreshed.isEmpty {
+                    AppLog.info("Chatterfly ASR lazy token refresh succeeded")
+                    self.openWebSocket(with: refreshed)
+                } else {
+                    self.report(
+                        Self.makeError("Chatterfly 登录凭据不存在，请先登录 Chatterfly"),
+                        authenticationFailure: true
+                    )
+                }
+            }
+        }
+    }
+
+    private func openWebSocket(with token: String) {
+        guard !didFinish else { return }
+        activeAccessToken = token
         let vocabularyWords = DoubaoAndroidPersonalLexicon.words(
             from: LocalLLMSettingsStore.effectiveVocabulary
         )
@@ -105,13 +153,46 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
             AppLog.info("Chatterfly ASR connect tokenSet=true vocabularyWords=\(vocabularyWords.count) configBytes=\(json.count) cipherBytes=\(material.encryptedConfiguration.count)")
             socket.resume()
             receiveNext()
-            queue.asyncAfter(deadline: .now() + 6) { [weak self] in
-                guard let self, !self.didOpen, !self.didReportError else { return }
+            queue.asyncAfter(deadline: .now() + 6) { [weak self, weak socket] in
+                guard let self, let socket, self.webSocket === socket, !self.didOpen, !self.didReportError else { return }
                 self.report(Self.makeError("Chatterfly 原生 ASR WebSocket 未打开"))
             }
         } catch {
             report(error)
         }
+    }
+
+    private func attemptAuthRefreshAndReconnect(after error: Error) -> Bool {
+        guard !didAttemptTokenRefresh, !hasReceivedRecognitionResult, !didFinish else {
+            return false
+        }
+        didAttemptTokenRefresh = true
+        let rejectedToken = activeAccessToken
+        if let socket = webSocket {
+            webSocketSession.unregister(task: socket)
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        webSocket = nil
+        didOpen = false
+        pendingPackets = replayPackets
+        AppLog.info("Chatterfly ASR pre-recognition auth failure; attempting lazy token refresh")
+
+        tokenRefreshTask?.cancel()
+        tokenRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            let refreshed = await self.tokenRefresher(rejectedToken)
+            self.queue.async { [weak self] in
+                guard let self, !self.didFinish else { return }
+                self.tokenRefreshTask = nil
+                if let refreshed, !refreshed.isEmpty, refreshed != rejectedToken {
+                    AppLog.info("Chatterfly ASR lazy token refresh succeeded; reconnecting with bufferedPackets=\(self.pendingPackets.count)")
+                    self.openWebSocket(with: refreshed)
+                } else {
+                    self.reportFinal(error, authenticationFailure: true)
+                }
+            }
+        }
+        return true
     }
 
     private var pendingConfiguration = ""
@@ -197,6 +278,14 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
 
     private func report(_ error: Error, authenticationFailure: Bool = false) {
         guard !didReportError, !didFinish else { return }
+        if authenticationFailure, attemptAuthRefreshAndReconnect(after: error) {
+            return
+        }
+        reportFinal(error, authenticationFailure: authenticationFailure)
+    }
+
+    private func reportFinal(_ error: Error, authenticationFailure: Bool) {
+        guard !didReportError, !didFinish else { return }
         didReportError = true
         let callback = errorCallback(for: error, authenticationFailure: authenticationFailure)
         Self.callbackQueue.async(execute: callback)
@@ -208,10 +297,11 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
     }
 
     private func receiveNext() {
-        guard let webSocket, !didFinish else { return }
-        webSocket.receive { [weak self] result in
-            guard let self else { return }
+        guard let socket = webSocket, !didFinish else { return }
+        socket.receive { [weak self, weak socket] result in
+            guard let self, let socket else { return }
             self.queue.async {
+                guard self.webSocket === socket, !self.didFinish else { return }
                 switch result {
                 case let .success(message):
                     self.handle(message: message)
@@ -219,6 +309,15 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
                 case let .failure(error):
                     if self.isStopping {
                         self.finish()
+                    } else if let response = socket.response as? HTTPURLResponse,
+                              response.statusCode == 401 || response.statusCode == 403 {
+                        self.report(
+                            Self.makeError(
+                                "Chatterfly 原生 ASR 登录已失效 (HTTP \(response.statusCode))",
+                                code: response.statusCode
+                            ),
+                            authenticationFailure: true
+                        )
                     } else {
                         self.report(error)
                     }
@@ -268,6 +367,8 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
         let text = stableResultText + temporaryResultText
         let stablePrefix = stableResultText.isEmpty ? nil : stableResultText
         if !text.isEmpty {
+            hasReceivedRecognitionResult = true
+            replayPackets.removeAll(keepingCapacity: false)
             fputs("Chatterfly ASR result chars=\(text.count) final=\(update.isFinal)\n", stderr)
             callback { [weak self] in
                 self?.onResult?(Self.makeResult(text: text, stablePrefix: stablePrefix, isFinal: update.isFinal))
@@ -297,12 +398,15 @@ final class ChatterflyASRClient: SharedWebSocketTaskDelegate, @unchecked Sendabl
 
     private func disconnectOnQueue() {
         didFinish = true
+        tokenRefreshTask?.cancel()
+        tokenRefreshTask = nil
         if let socket = webSocket {
             webSocketSession.unregister(task: socket)
             socket.cancel(with: .goingAway, reason: nil)
         }
         webSocket = nil
         pendingPackets.removeAll()
+        replayPackets.removeAll()
     }
 
     private func sendBinary(_ data: Data, over webSocket: URLSessionWebSocketTask) {

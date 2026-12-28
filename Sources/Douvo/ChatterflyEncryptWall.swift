@@ -32,6 +32,7 @@ enum ChatterflyEncryptWallError: LocalizedError {
 struct ChatterflyEncryptWallPacket {
     static let endpoint = URL(string: "https://sec.chatterfly.tencent.com/q")!
     static let userInfoURL = "https://passport.ime.yb.local/api/v1/user/userinfo"
+    static let refreshTokenURL = "https://passport.ime.yb.local/api/v1/auth/refresh"
 
     // Extracted from DataEncryptor.getRsaPublicKey in the installed Chatterfly build.
     static let rsaPublicKeyBase64 =
@@ -271,6 +272,70 @@ final class ChatterflyEncryptWallClient: @unchecked Sendable {
         )
         let (userID, payload) = try Self.parseUserInfoResponse(response)
         return (userID, payload)
+    }
+
+    func validateAccessToken(_ accessToken: String) async -> Bool {
+        guard !accessToken.isEmpty else { return false }
+        do {
+            _ = try await fetchUserInfo(accessToken: accessToken)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func refreshAccessToken(
+        refreshToken: String,
+        existingUserID: String? = nil
+    ) async throws -> ChatterflyAuthToken {
+        let trimmed = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ChatterflyEncryptWallError.invalidPayload
+        }
+        let body = try JSONSerialization.data(
+            withJSONObject: ["refresh_token": trimmed],
+            options: []
+        )
+        let response = try await request(
+            urlString: ChatterflyEncryptWallPacket.refreshTokenURL,
+            method: "POST",
+            body: body,
+            headers: ["Content-Type": "application/json"]
+        )
+        var token = try Self.parseRefreshTokenResponse(
+            response,
+            fallbackRefreshToken: trimmed,
+            existingUserID: existingUserID
+        )
+        if token.userID == nil,
+           let userInfo = try? await fetchUserInfo(accessToken: token.accessToken) {
+            token = token.withUserID(userInfo.userID)
+        }
+        return token
+    }
+
+    static func parseRefreshTokenResponse(
+        _ response: Data,
+        fallbackRefreshToken: String,
+        existingUserID: String? = nil
+    ) throws -> ChatterflyAuthToken {
+        guard let envelope = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
+            throw ChatterflyEncryptWallError.invalidResponse
+        }
+        if let code = envelope["code"] as? NSNumber, code.intValue != 0 {
+            throw ChatterflyEncryptWallError.invalidResponse
+        }
+        guard let parsed = ChatterflyAuthToken.from(payload: envelope),
+              !parsed.accessToken.isEmpty else {
+            throw ChatterflyEncryptWallError.invalidResponse
+        }
+        return ChatterflyAuthToken(
+            accessToken: parsed.accessToken,
+            refreshToken: parsed.refreshToken?.isEmpty == false ? parsed.refreshToken : fallbackRefreshToken,
+            tokenType: parsed.tokenType,
+            userID: parsed.userID?.isEmpty == false ? parsed.userID : existingUserID,
+            expiresAt: parsed.expiresAt
+        )
     }
 
     static func nativeSpeechHeaders(userID: String?) -> [String: String] {

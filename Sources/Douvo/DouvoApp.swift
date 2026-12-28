@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var webViewManager: WebViewManager!
     private var bageshuoWebViewManager: BageshuoWebViewManager!
     private var chatterflyAuthWebViewManager: ChatterflyAuthWebViewManager!
+    private var sessionRenewalManager: ASRSessionRenewalManager!
     private var hotkeyManager: HotkeyManager!
     private var overlayPanel: OverlayPanel!
     private var transcriptionManager: TranscriptionManager!
@@ -93,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupHotkey()
         observeLoginStatus()
         setupTranscription()
+        sessionRenewalManager.start()
         requestMicrophonePermission()
         rebuildMenu()
         scheduleUpdaterStart()
@@ -101,6 +103,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if ASRProviderStore.selected.usesBageshuoASR {
             synchronizeBageshuoVocabularyIfSelected(reason: "launch")
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        sessionRenewalManager?.stop()
     }
 
     private func scheduleUpdaterStart() {
@@ -232,6 +238,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         webViewManager = WebViewManager(appState: appState)
         bageshuoWebViewManager = BageshuoWebViewManager(appState: appState)
         chatterflyAuthWebViewManager = ChatterflyAuthWebViewManager()
+        sessionRenewalManager = ASRSessionRenewalManager(
+            webViewManager: webViewManager,
+            bageshuoWebViewManager: bageshuoWebViewManager
+        )
+        sessionRenewalManager.onLoginStateChanged = { [weak self] in
+            self?.refreshSelectedProviderLoginStatus()
+            self?.rebuildMenu()
+        }
         refreshSelectedProviderLoginStatus(refreshUnselectedInBackground: true)
     }
 
@@ -364,6 +378,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         transcriptionManager.onAuthExpired = { [weak self] in
             self?.handleAuthExpired()
+        }
+        transcriptionManager.onRecoverAuthExpired = { [weak self] provider in
+            guard let self else { return false }
+            return await self.sessionRenewalManager.recoverFromAuthFailure(provider: provider)
         }
         transcriptionManager.start()
     }
@@ -603,13 +621,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let didSave: Bool
             switch provider {
             case .bageshuo:
-                didSave = await bageshuoWebViewManager.extractAndSaveASRParams()
+                if await bageshuoWebViewManager.extractAndSaveASRParams() {
+                    didSave = true
+                } else {
+                    didSave = await sessionRenewalManager.recoverFromAuthFailure(provider: .bageshuo)
+                }
             case .web:
-                didSave = await webViewManager.extractAndSaveASRParams()
+                if await webViewManager.extractAndSaveASRParams() {
+                    didSave = true
+                } else {
+                    didSave = await sessionRenewalManager.recoverFromAuthFailure(provider: .web)
+                }
             case .android:
                 didSave = false
             case .chatterfly:
-                didSave = false
+                didSave = await sessionRenewalManager.recoverFromAuthFailure(provider: .chatterfly)
             }
             if !didSave {
                 openLogin(for: provider)
@@ -706,6 +732,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.refreshSelectedProviderLoginStatus()
                 self?.synchronizeBageshuoVocabularyIfSelected(reason: "provider-selection")
                 self?.rebuildMenu()
+                Task { @MainActor [weak self] in
+                    await self?.sessionRenewalManager.renewSelectedProvidersProactively(
+                        reason: "provider-selection"
+                    )
+                }
             },
             onSelectLanguage: { [weak self] language in
                 AppLanguageStore.selected = language
