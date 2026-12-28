@@ -7,6 +7,22 @@
     <language>en</language>
 
     <item>
+      <title>Version 0.1.45</title>
+      <sparkle:version>0.1.45</sparkle:version>
+      <pubDate>Mon, 28 Dec 2026 14:54:23 +0000</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="markdown">
+## Added
+
+- Add proactive keepalive and silent session auto-renewal for Doubao Web, Bage Shuo, and Chatterfly recognition routes, including `Set-Cookie` persistence, offscreen `WKWebView` refresh, WebView `DICT-PC` rehydration, and Chatterfly `refresh_token` / native fallback recovery before prompting for re-login.
+      </description>
+      <enclosure
+        url="https://github.com/rhinoc/douvo/releases/download/v0.1.45/douvo-0.1.45-macos.dmg"
+        sparkle:edSignature="2fWAvx11wTHXz2zMVF42THV+UM7ZGEM0U94ImFItl7wDd45WaR/9zulFG3fwKnnVUNt33tca1kulp+AYLHbdAQ==" length="19236473"
+        type="application/octet-stream"/>
+    </item>
+
+    <item>
       <title>Version 0.1.44</title>
       <sparkle:version>0.1.44</sparkle:version>
       <pubDate>Sun, 27 Dec 2026 15:14:37 +0000</pubDate>
