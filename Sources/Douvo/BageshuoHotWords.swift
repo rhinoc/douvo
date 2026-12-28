@@ -423,11 +423,10 @@ actor BageshuoVocabularySynchronizer {
             effectiveParams = params
         } else {
             let storedParams = BageshuoASRParamsStore.load()
-            if BageshuoASRParamsStore.credentialSource == .installedApp {
-                effectiveParams = await BageshuoASRParamsStore.rehydrateInstalledApp()
-                    ?? storedParams
-            } else {
+            if let storedParams {
                 effectiveParams = storedParams
+            } else {
+                effectiveParams = await BageshuoASRParamsStore.rehydrateStoredSession()
             }
         }
         guard let effectiveParams else {

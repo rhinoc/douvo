@@ -215,14 +215,15 @@ final class BageshuoASRClient: SharedWebSocketTaskDelegate, @unchecked Sendable 
         }
     }
 
-    /// Skips the installed-app rehydrate RTT when cookies are already valid,
-    /// falling back to rehydrate only when cookies are missing/expired or the
-    /// ticket endpoint returns an authentication/401 failure.
+    /// Skips the session rehydrate RTT when cookies are already valid,
+    /// falling back to rehydrate (both installed-app and WebView `DICT-PC`
+    /// sessions) only when cookies are missing/expired or the ticket endpoint
+    /// returns an authentication/401 failure.
     private func requestTicketWithLazyRehydrate(params: BageshuoASRParams) async throws -> BageshuoTicketInfo {
-        let isInstalledAppSource = BageshuoASRParamsStore.credentialSource == .installedApp
-        if !params.hasRequiredAuthCookies && isInstalledAppSource {
-            if let refreshed = await BageshuoASRParamsStore.rehydrateInstalledApp() {
-                BageshuoASRParamsStore.updateRehydratedInstalledParams(refreshed)
+        let canRehydrate = BageshuoASRParamsStore.credentialSource == .installedApp
+            || params.rehydrationToken != nil
+        if !params.hasRequiredAuthCookies && canRehydrate {
+            if let refreshed = await BageshuoASRParamsStore.rehydrateStoredSession() {
                 AppLog.info("Bage Shuo ASR session-rehydrate used=true reason=missing_or_expired")
                 return try await requestTicket(params: refreshed)
             }
@@ -230,13 +231,12 @@ final class BageshuoASRClient: SharedWebSocketTaskDelegate, @unchecked Sendable 
 
         do {
             return try await requestTicket(params: params)
-        } catch let error as NSError where isInstalledAppSource && Self.isAuthLikeError(code: error.code, message: error.localizedDescription) {
+        } catch let error as NSError where canRehydrate && Self.isAuthLikeError(code: error.code, message: error.localizedDescription) {
             try Task.checkCancellation()
             AppLog.info("Bage Shuo ASR ticket auth rejected; attempting lazy session-rehydrate")
-            guard let refreshed = await BageshuoASRParamsStore.rehydrateInstalledApp() else {
+            guard let refreshed = await BageshuoASRParamsStore.rehydrateStoredSession() else {
                 throw error
             }
-            BageshuoASRParamsStore.updateRehydratedInstalledParams(refreshed)
             AppLog.info("Bage Shuo ASR session-rehydrate used=true reason=auth_retry")
             return try await requestTicket(params: refreshed)
         }
@@ -368,6 +368,10 @@ final class BageshuoASRClient: SharedWebSocketTaskDelegate, @unchecked Sendable 
         }
         guard let ticketInfo = Self.ticketInfo(from: data) else {
             throw Self.makeError(code: 3, message: "Bage Shuo ticket response did not contain a valid ticket")
+        }
+        let responseCookies = BageshuoInstalledAppCredentialImporter.cookies(from: httpResponse, url: url)
+        if !responseCookies.isEmpty {
+            BageshuoASRParamsStore.mergeCookies(responseCookies)
         }
         return ticketInfo
     }

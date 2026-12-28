@@ -66,6 +66,20 @@ final class TranscriptionManager {
         )
     }
 
+    private static var renewingSessionMessage: String {
+        L10n.text(
+            en: "Renewing session...",
+            zh: "正在自动续期登录态..."
+        )
+    }
+
+    private static var sessionRenewedMessage: String {
+        L10n.text(
+            en: "Session renewed. Please try again.",
+            zh: "登录态已自动续期，请重试"
+        )
+    }
+
     private static var recognitionFailedMessage: String {
         L10n.text(en: "Recognition failed.", zh: "识别失败")
     }
@@ -136,7 +150,9 @@ final class TranscriptionManager {
     private let startTimeout: TimeInterval = 8
 
     var onAuthExpired: (() -> Void)?
+    var onRecoverAuthExpired: ((ASRProvider) async -> Bool)?
     var onStateChanged: (() -> Void)?
+    private var authRecoveryTasks: [ASRProvider: Task<Void, Never>] = [:]
 
     init(
         appState: AppState,
@@ -443,10 +459,17 @@ final class TranscriptionManager {
         let willContinue = canContinueAfterASRProviderFailure(provider: provider)
         writeASRErrorDiagnostic(provider: provider, error: authError, reason: "asr_auth_error", willContinue: willContinue)
         if shouldContinueAfterASRProviderFailure(provider: provider, error: authError) {
-            clearASRAuthState(provider: provider)
-            if provider == "web" || provider == "bageshuo" || provider == "chatterfly" {
-                AppLog.info("ASR auth expired; opening login while continuing with remaining provider provider=\(provider)")
-                onAuthExpired?()
+            if let asrProvider = ASRProvider(rawValue: provider),
+               asrProvider.requiresLogin,
+               let onRecoverAuthExpired {
+                AppLog.info("ASR auth expired in multi-route; attempting background renewal before prompting login provider=\(provider)")
+                startBackgroundAuthRecovery(provider: asrProvider, rawProvider: provider, recover: onRecoverAuthExpired)
+            } else {
+                clearASRAuthState(provider: provider)
+                if provider == "web" || provider == "bageshuo" || provider == "chatterfly" {
+                    AppLog.info("ASR auth expired; opening login while continuing with remaining provider provider=\(provider)")
+                    onAuthExpired?()
+                }
             }
             return
         }
@@ -667,6 +690,14 @@ final class TranscriptionManager {
                 AppLog.info("Recording startup stage=asr_load_params result=missing ms=\(Self.milliseconds(since: loadParamsStartedAt)) total_ms=\(Self.milliseconds(since: startupStartedAt))")
                 transcriptionTrace?.finishSpan("asr.load_params", metadata: ["result": "missing"])
                 AppLog.error("Start blocked: ASR params missing")
+                if ASRParamsStore.loadSnapshot(allowExpired: true) != nil,
+                   let onRecoverAuthExpired {
+                    setRecordingState(.idle)
+                    overlayPanel.show()
+                    finishCurrentTrace(outcome: "blocked", metadata: ["reason": "asr_params_expired_recovering"])
+                    startForegroundAuthRecovery(provider: .web, rawProvider: "web", recover: onRecoverAuthExpired)
+                    return
+                }
                 appState.errorMessage = Self.authExpiredMessage
                 appState.loginStatus = .notLoggedIn
                 setRecordingState(.idle)
@@ -695,6 +726,14 @@ final class TranscriptionManager {
             guard let params = BageshuoASRParamsStore.load() else {
                 AppLog.info("Recording startup stage=asr_load_params result=missing ms=\(Self.milliseconds(since: loadParamsStartedAt)) total_ms=\(Self.milliseconds(since: startupStartedAt))")
                 transcriptionTrace?.finishSpan("asr.load_params", metadata: ["result": "missing"])
+                if BageshuoASRParamsStore.loadStoredSnapshot(allowExpired: true) != nil,
+                   let onRecoverAuthExpired {
+                    setRecordingState(.idle)
+                    overlayPanel.show()
+                    finishCurrentTrace(outcome: "blocked", metadata: ["reason": "bageshuo_params_expired_recovering"])
+                    startForegroundAuthRecovery(provider: .bageshuo, rawProvider: "bageshuo", recover: onRecoverAuthExpired)
+                    return
+                }
                 appState.errorMessage = Self.bageshuoAuthExpiredMessage
                 appState.loginStatus = .notLoggedIn
                 setRecordingState(.idle)
@@ -715,6 +754,15 @@ final class TranscriptionManager {
 
         if selection.usesChatterflyASR, !ChatterflyAuthTokenStore.hasUsableCredentials {
             AppLog.error("Start blocked: Chatterfly credentials are missing")
+            if let stored = ChatterflyAuthTokenStore.load(),
+               stored.refreshToken?.isEmpty == false,
+               let onRecoverAuthExpired {
+                setRecordingState(.idle)
+                overlayPanel.show()
+                finishCurrentTrace(outcome: "blocked", metadata: ["reason": "chatterfly_auth_expired_recovering"])
+                startForegroundAuthRecovery(provider: .chatterfly, rawProvider: "chatterfly", recover: onRecoverAuthExpired)
+                return
+            }
             appState.errorMessage = Self.chatterflyAuthExpiredMessage
             appState.loginStatus = .notLoggedIn
             setRecordingState(.idle)
@@ -1371,26 +1419,82 @@ final class TranscriptionManager {
     }
 
     private func handleAuthFailure(provider failedProvider: String) {
-        AppLog.error("Handling auth failure; clearing ASR params provider=\(failedProvider)")
+        AppLog.error("Handling auth failure provider=\(failedProvider)")
         transcriptionTrace?.event("asr.auth_failure", metadata: ["asr_provider": failedProvider])
-        clearASRAuthState(provider: failedProvider)
         usingCachedParams = false
         cancelActiveSession()
         appState.transcript = ""
-        switch failedProvider {
-        case "web":
-            appState.errorMessage = Self.authExpiredMessage
-        case "bageshuo":
-            appState.errorMessage = Self.bageshuoAuthExpiredMessage
-        case "chatterfly":
-            appState.errorMessage = Self.chatterflyAuthExpiredMessage
-        default:
-            appState.errorMessage = Self.androidAuthExpiredMessage
-        }
         logASRResultSummary(reason: "auth_failure")
         finishCurrentTrace(outcome: "failed", metadata: ["reason": "auth_expired"])
+
+        if let asrProvider = ASRProvider(rawValue: failedProvider),
+           asrProvider.requiresLogin,
+           let onRecoverAuthExpired {
+            startForegroundAuthRecovery(
+                provider: asrProvider,
+                rawProvider: failedProvider,
+                recover: onRecoverAuthExpired
+            )
+            return
+        }
+
+        clearASRAuthState(provider: failedProvider)
+        appState.errorMessage = Self.authExpiredMessage(for: failedProvider)
         resetToIdle(after: 1.5)
         onAuthExpired?()
+    }
+
+    private func startForegroundAuthRecovery(
+        provider: ASRProvider,
+        rawProvider: String,
+        recover: @escaping (ASRProvider) async -> Bool
+    ) {
+        guard authRecoveryTasks[provider] == nil else { return }
+        appState.errorMessage = Self.renewingSessionMessage
+        authRecoveryTasks[provider] = Task { @MainActor [weak self] in
+            let recovered = await recover(provider)
+            guard let self else { return }
+            self.authRecoveryTasks[provider] = nil
+            if recovered {
+                self.appState.errorMessage = Self.sessionRenewedMessage
+                self.resetToIdle(after: 1.5)
+            } else {
+                self.clearASRAuthState(provider: rawProvider)
+                self.appState.errorMessage = Self.authExpiredMessage(for: rawProvider)
+                self.resetToIdle(after: 1.5)
+                self.onAuthExpired?()
+            }
+        }
+    }
+
+    private func startBackgroundAuthRecovery(
+        provider: ASRProvider,
+        rawProvider: String,
+        recover: @escaping (ASRProvider) async -> Bool
+    ) {
+        guard authRecoveryTasks[provider] == nil else { return }
+        authRecoveryTasks[provider] = Task { @MainActor [weak self] in
+            let recovered = await recover(provider)
+            guard let self else { return }
+            self.authRecoveryTasks[provider] = nil
+            if !recovered {
+                self.clearASRAuthState(provider: rawProvider)
+                self.onAuthExpired?()
+            }
+        }
+    }
+
+    private static func authExpiredMessage(for provider: String) -> String {
+        switch provider {
+        case "web":
+            return Self.authExpiredMessage
+        case "bageshuo":
+            return Self.bageshuoAuthExpiredMessage
+        case "chatterfly":
+            return Self.chatterflyAuthExpiredMessage
+        default:
+            return Self.androidAuthExpiredMessage
+        }
     }
 
     private func completeWithoutRecognizedText() {
@@ -1665,8 +1769,8 @@ final class TranscriptionManager {
         case "android":
             DoubaoAndroidCredentialStore.clear()
         case "chatterfly":
-            ChatterflyAuthTokenStore.clear()
-            appState.loginStatus = .notLoggedIn
+            ChatterflyAuthTokenStore.clearStoredTokenOnly()
+            appState.loginStatus = ChatterflyAuthTokenStore.hasUsableCredentials ? .loggedIn : .notLoggedIn
         default:
             break
         }

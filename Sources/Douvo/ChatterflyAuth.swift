@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct ChatterflyAuthToken: Codable, Equatable, Sendable {
@@ -8,7 +9,34 @@ struct ChatterflyAuthToken: Codable, Equatable, Sendable {
     let expiresAt: Date?
 
     var isUsable: Bool {
-        !accessToken.isEmpty && (expiresAt == nil || expiresAt! > Date())
+        isUsable(at: Date())
+    }
+
+    func isUsable(at date: Date) -> Bool {
+        !accessToken.isEmpty && (expiresAt == nil || expiresAt! > date)
+    }
+
+    func needsProactiveRenewal(
+        at date: Date = Date(),
+        leadTime: TimeInterval = 10 * 60
+    ) -> Bool {
+        guard !accessToken.isEmpty else { return true }
+        guard let expiresAt else { return false }
+        return expiresAt <= date.addingTimeInterval(leadTime)
+    }
+
+    func mergedWithRefreshed(_ refreshed: ChatterflyAuthToken) -> ChatterflyAuthToken {
+        ChatterflyAuthToken(
+            accessToken: refreshed.accessToken,
+            refreshToken: refreshed.refreshToken?.isEmpty == false ? refreshed.refreshToken : refreshToken,
+            tokenType: refreshed.tokenType?.isEmpty == false ? refreshed.tokenType : tokenType,
+            userID: refreshed.userID?.isEmpty == false ? refreshed.userID : userID,
+            expiresAt: refreshed.expiresAt
+        )
+    }
+
+    func tokenSignature() -> String {
+        SHA256.hash(data: Data(accessToken.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     func withUserID(_ userID: String) -> ChatterflyAuthToken {
@@ -178,13 +206,25 @@ enum ChatterflyAuthTokenStore {
         return directory.appendingPathComponent("chatterfly_auth.json")
     }
 
+    static var isNativeIdentityEnabled: Bool {
+        !UserDefaults.standard.bool(forKey: nativeIdentityDisabledKey)
+    }
+
     static var accessToken: String? {
         if let token = load(), token.isUsable {
             return token.accessToken
         }
-        guard !UserDefaults.standard.bool(forKey: nativeIdentityDisabledKey) else {
+        guard isNativeIdentityEnabled else {
             return nil
         }
+        return ChatterflyNativeIdentityCache.currentAccessToken()
+    }
+
+    static func reloadNativeAccessToken() -> String? {
+        guard isNativeIdentityEnabled else {
+            return nil
+        }
+        ChatterflyNativeIdentityCache.invalidate()
         return ChatterflyNativeIdentityCache.currentAccessToken()
     }
 
@@ -227,6 +267,14 @@ enum ChatterflyAuthTokenStore {
 
     static func clear() {
         UserDefaults.standard.set(true, forKey: nativeIdentityDisabledKey)
+        try? FileManager.default.removeItem(at: fileURL)
+        invalidateCaches()
+    }
+
+    /// Removes only Douvo's stored token file after an authentication rejection
+    /// without permanently suppressing the installed Chatterfly input method's
+    /// `accs.dat` credentials.
+    static func clearStoredTokenOnly() {
         try? FileManager.default.removeItem(at: fileURL)
         invalidateCaches()
     }

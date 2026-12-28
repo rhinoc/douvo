@@ -35,6 +35,96 @@ struct BageshuoASRParams: Codable, Sendable {
         }
     }
 
+    var rehydrationToken: String? {
+        guard let token = cookies["DICT-PC"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    func earliestAuthCookieExpiration(at date: Date = Date()) -> Date? {
+        let expirations = Self.authenticationCookieNames.compactMap { name -> Date? in
+            guard let value = cookies[name],
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let expiresAt = cookieExpiresAt[name],
+                  expiresAt > date else {
+                return nil
+            }
+            return expiresAt
+        }
+        return expirations.min()
+    }
+
+    func needsProactiveRenewal(
+        at date: Date = Date(),
+        leadTime: TimeInterval = 24 * 3600
+    ) -> Bool {
+        guard hasRequiredAuthCookies(at: date) else { return true }
+        guard let earliest = earliestAuthCookieExpiration(at: date) else { return false }
+        return earliest <= date.addingTimeInterval(leadTime)
+    }
+
+    func authCookieSignature() -> String {
+        let canonical = Self.authenticationCookieNames.sorted().compactMap { name -> String? in
+            guard let value = cookies[name],
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return "\(name)=\(value)"
+        }.joined(separator: ";")
+        return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func merging(
+        httpCookies: [HTTPCookie],
+        at date: Date = Date()
+    ) -> (params: BageshuoASRParams, didChange: Bool) {
+        var updatedCookies = cookies
+        var updatedExpirations = cookieExpiresAt
+        var didChange = false
+
+        for cookie in httpCookies {
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !domain.isEmpty && domain != "youdao.com" && !domain.hasSuffix(".youdao.com") {
+                continue
+            }
+            let trimmedValue = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isExplicitlyExpired = cookie.expiresDate.map { $0 <= date } ?? false
+            if trimmedValue.isEmpty || isExplicitlyExpired {
+                if updatedCookies.removeValue(forKey: cookie.name) != nil {
+                    didChange = true
+                }
+                if updatedExpirations.removeValue(forKey: cookie.name) != nil {
+                    didChange = true
+                }
+                continue
+            }
+
+            if updatedCookies[cookie.name] != cookie.value {
+                updatedCookies[cookie.name] = cookie.value
+                didChange = true
+            }
+            if let expiresDate = cookie.expiresDate {
+                if updatedExpirations[cookie.name] != expiresDate {
+                    updatedExpirations[cookie.name] = expiresDate
+                    didChange = true
+                }
+            } else if updatedExpirations.removeValue(forKey: cookie.name) != nil {
+                didChange = true
+            }
+        }
+
+        let resolvedUser = typelessUser ?? updatedCookies["DICT_UT"]
+        let merged = BageshuoASRParams(
+            cookies: updatedCookies,
+            cookieExpiresAt: updatedExpirations,
+            typelessUser: resolvedUser,
+            deviceID: deviceID
+        )
+        return (merged, didChange)
+    }
+
     var cookieHeader: String {
         cookies.keys.sorted().compactMap { name in
             guard let value = cookies[name] else { return nil }
@@ -136,9 +226,35 @@ enum BageshuoInstalledAppCredentialImporter {
               login.loggedIn == true,
               let typelessUser = nonEmpty(login.userId) ?? nonEmpty(login.account),
               let accountSessionToken = nonEmpty(store.accountSessionToken),
-              let deviceID = nonEmpty(store.deviceId),
-              let body = sessionRehydrateForm(accountSessionToken: accountSessionToken) else {
+              let deviceID = nonEmpty(store.deviceId) else {
             AppLog.info("Bage Shuo session-rehydrate skipped reason=missing-installed-session")
+            return nil
+        }
+
+        let installedParams: BageshuoASRParams?
+        if let cookieData = try? Data(contentsOf: binaryCookiesURL) {
+            installedParams = params(from: data, cookieData: cookieData)
+        } else {
+            installedParams = nil
+        }
+
+        return await rehydrate(
+            accountSessionToken: accountSessionToken,
+            typelessUser: typelessUser,
+            deviceID: deviceID,
+            existingParams: installedParams
+        )
+    }
+
+    static func rehydrate(
+        accountSessionToken: String,
+        typelessUser: String,
+        deviceID: String?,
+        existingParams: BageshuoASRParams? = nil,
+        urlSession: URLSession? = nil
+    ) async -> BageshuoASRParams? {
+        guard let body = sessionRehydrateForm(accountSessionToken: accountSessionToken) else {
+            AppLog.info("Bage Shuo session-rehydrate skipped reason=invalid-form")
             return nil
         }
 
@@ -150,14 +266,14 @@ enum BageshuoInstalledAppCredentialImporter {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(typelessUser, forHTTPHeaderField: "X-Typeless-User")
         request.setValue(DoubaoClient.userAgent, forHTTPHeaderField: "User-Agent")
-        if let cookieData = try? Data(contentsOf: binaryCookiesURL),
-           let installedParams = params(from: data, cookieData: cookieData) {
-            request.setValue(installedParams.cookieHeader, forHTTPHeaderField: "Cookie")
+        if let existingParams, !existingParams.cookies.isEmpty {
+            request.setValue(existingParams.cookieHeader, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = body
 
+        let session = urlSession ?? rehydrateSession
         do {
-            let (responseData, response) = try await rehydrateSession.data(for: request)
+            let (responseData, response) = try await session.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse,
                   (200..<300).contains(httpResponse.statusCode) else {
                 let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -170,11 +286,22 @@ enum BageshuoInstalledAppCredentialImporter {
             }
 
             let responseCookies = cookies(from: httpResponse, url: accountPollURL)
-            let refreshedParams = BageshuoASRParams(
-                httpCookies: responseCookies,
-                typelessUser: typelessUser,
-                deviceID: deviceID
-            )
+            let refreshedParams: BageshuoASRParams
+            if let existingParams, !responseCookies.isEmpty {
+                let (merged, _) = existingParams.merging(httpCookies: responseCookies)
+                refreshedParams = BageshuoASRParams(
+                    cookies: merged.cookies,
+                    cookieExpiresAt: merged.cookieExpiresAt,
+                    typelessUser: typelessUser,
+                    deviceID: deviceID ?? merged.deviceID
+                )
+            } else {
+                refreshedParams = BageshuoASRParams(
+                    httpCookies: responseCookies,
+                    typelessUser: typelessUser,
+                    deviceID: deviceID
+                )
+            }
             guard refreshedParams.hasRequiredAuthCookies else {
                 AppLog.info("Bage Shuo session-rehydrate result=rejected reason=response-cookies-incomplete")
                 return nil
@@ -217,7 +344,7 @@ enum BageshuoInstalledAppCredentialImporter {
         return nil
     }
 
-    private static func cookies(from response: HTTPURLResponse, url: URL) -> [HTTPCookie] {
+    static func cookies(from response: HTTPURLResponse, url: URL) -> [HTTPCookie] {
         var result: [HTTPCookie] = []
         for (headerName, headerValue) in response.allHeaderFields {
             guard String(describing: headerName).caseInsensitiveCompare("Set-Cookie") == .orderedSame else {
@@ -613,9 +740,47 @@ enum BageshuoASRParamsStore {
         await BageshuoInstalledAppCredentialImporter.rehydrate()
     }
 
+    static func rehydrateStoredSession(urlSession: URLSession? = nil) async -> BageshuoASRParams? {
+        if credentialSource == .installedApp {
+            if let refreshed = await rehydrateInstalledApp() {
+                updateRehydratedInstalledParams(refreshed)
+                return refreshed
+            }
+            return nil
+        }
+
+        guard let stored = loadStoredSnapshot(allowExpired: true),
+              let token = stored.rehydrationToken,
+              let typelessUser = stored.typelessUser else {
+            return nil
+        }
+        guard let refreshed = await BageshuoInstalledAppCredentialImporter.rehydrate(
+            accountSessionToken: token,
+            typelessUser: typelessUser,
+            deviceID: stored.deviceID,
+            existingParams: stored,
+            urlSession: urlSession
+        ) else {
+            return nil
+        }
+        updateRehydratedWebViewParams(refreshed)
+        return refreshed
+    }
+
     static var credentialSource: BageshuoASRParamsSource? {
         UserDefaults.standard.string(forKey: credentialSourceKey)
             .flatMap(BageshuoASRParamsSource.init(rawValue:))
+    }
+
+    static func loadStoredSnapshot(allowExpired: Bool = false) -> BageshuoASRParams? {
+        guard let data = try? Data(contentsOf: fileURL),
+              let params = try? JSONDecoder().decode(BageshuoASRParams.self, from: data) else {
+            return nil
+        }
+        if allowExpired || params.hasRequiredAuthCookies {
+            return params
+        }
+        return nil
     }
 
     private static func loadStoredParams() -> BageshuoASRParams? {
@@ -624,8 +789,7 @@ enum BageshuoASRParamsStore {
         }
         guard let params = try? JSONDecoder().decode(BageshuoASRParams.self, from: data),
               params.hasRequiredAuthCookies else {
-            AppLog.error("Bage Shuo params invalid; clearing stored params path=\(fileURL.path)")
-            try? FileManager.default.removeItem(at: fileURL)
+            AppLog.error("Bage Shuo params expired or invalid path=\(fileURL.path)")
             return nil
         }
         AppLog.info("Bage Shuo params loaded cookieCount=\(params.cookies.count) cookieNames=\(params.cookieNamesForLog)")
@@ -644,6 +808,35 @@ enum BageshuoASRParamsStore {
         guard credentialSource == .installedApp else { return }
         persist(params)
         memoryCache.invalidate()
+    }
+
+    static func updateRehydratedWebViewParams(_ params: BageshuoASRParams) {
+        guard credentialSource != .installedApp else { return }
+        persist(params)
+        UserDefaults.standard.set(BageshuoASRParamsSource.douvoWebView.rawValue, forKey: credentialSourceKey)
+        UserDefaults.standard.set(true, forKey: installedAppImportCompleteKey)
+        memoryCache.invalidate()
+    }
+
+    @discardableResult
+    static func mergeCookies(
+        _ httpCookies: [HTTPCookie],
+        at date: Date = Date()
+    ) -> BageshuoASRParams? {
+        guard !httpCookies.isEmpty,
+              let existing = loadStoredSnapshot(allowExpired: true) else {
+            return nil
+        }
+        let (merged, didChange) = existing.merging(httpCookies: httpCookies, at: date)
+        guard merged.hasRequiredAuthCookies(at: date) else {
+            return nil
+        }
+        if didChange {
+            persist(merged)
+            memoryCache.invalidate()
+            AppLog.info("Bage Shuo params updated from Set-Cookie cookieCount=\(merged.cookies.count)")
+        }
+        return merged
     }
 
     private static func saveImported(_ params: BageshuoASRParams, fingerprint: String) {

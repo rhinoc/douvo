@@ -13,7 +13,7 @@ The Bage Shuo provider follows the Youdao desktop client's realtime dictation pa
 1. Douvo checks its own snapshot at `~/Library/Application Support/Douvo/bageshuo_asr_params.json` and the installed Bage Shuo app's account store at `~/Library/Application Support/com.bageshuo/bageshuo-store.json` plus native cookie store at `~/Library/HTTPStorages/com.bageshuo.binarycookies`.
 2. When Douvo has no usable login, it imports the complete native cookie set, the logged-in Youdao user, and the installed app's `deviceId`. Douvo records that the snapshot came from the installed app and can update it when the installed app's credentials change.
 3. Cookies obtained from the official page are saved locally as Douvo's active credentials. They take precedence over later changes in the installed app's cookie store, so a successful Douvo login is not overwritten by the native-cookie importer.
-4. Immediately before requesting a realtime ticket, Douvo attempts the same session rehydration used by the installed client only when the active credentials came from the installed app: `POST https://dict.youdao.com/login/acc/poll` with the stored `accountSessionToken`. If no usable credentials are available, Douvo opens the official Bage Shuo login page in an embedded `WKWebView`. Account/password, phone/SMS verification, and any other methods are handled by the page as Youdao currently exposes them; Douvo does not implement or store a separate login form.
+4. Immediately before requesting a realtime ticket (or lazily on a 401/expired-cookie error), Douvo attempts Youdao session rehydration (`POST https://dict.youdao.com/login/acc/poll`) for installed-app credentials (using `accountSessionToken`) and for Douvo WebView sessions when `DICT-PC` is present, and merges any `Set-Cookie` headers returned by ticket/keepalive responses back into `bageshuo_asr_params.json`. On launch, system wake, periodic intervals, or auth rejection, Douvo also attempts a silent offscreen `WKWebView` refresh for Douvo WebView logins before falling back to opening the interactive login window. Account/password, phone/SMS verification, and any other methods are handled by the page as Youdao currently exposes them; Douvo does not implement or store a separate login form.
 5. The active cookies are sent as both `X-Typeless-User` and `Cookie` headers when requesting a realtime ticket.
 
 ### Bage Shuo Vocabulary
@@ -77,7 +77,7 @@ Douvo first uses a usable Chatterfly token captured by its embedded login page a
 ~/Library/Application Support/Chatterfly/InputMethod/ChatterflyPY.users/accs.dat
 ```
 
-When neither credential is available, the Account settings login action opens Chatterfly's login page in an embedded `WKWebView`. The native account file is encrypted by Chatterfly; Douvo reads its token for authorization and does not rewrite the input method's account data. Logging out in Douvo clears its local token file and suppresses use of the installed input method token until the next successful Douvo login.
+When neither credential is available, the Account settings login action opens Chatterfly's login page in an embedded `WKWebView`. The native account file is encrypted by Chatterfly; Douvo reads its token for authorization and does not rewrite the input method's account data. When a stored Douvo token approaches expiration or is rejected by the ASR server, Douvo attempts to refresh it via EncryptWall (`refresh_token`) and checks for updated installed input method credentials (`accs.dat`) before prompting for re-login. Logging out in Douvo clears its local token file and suppresses use of the installed input method token until the next successful Douvo login; transient authentication failures only clear Douvo's stale token file without permanently disabling `accs.dat`.
 
 ### Manual Vocabulary
 
@@ -113,6 +113,8 @@ The Web provider uses Doubao's web product login and ASR flow.
 ```text
 ~/Library/Application Support/Douvo/asr_params.json
 ```
+
+5. On launch, system wake, and periodic intervals (or before prompting re-login on an auth error), Douvo sends a lightweight keepalive probe (`POST https://www.doubao.com/samantha/user/preference/get`) to merge refreshed `Set-Cookie` headers into `asr_params.json` and, when cookies approach expiry or are rejected, loads `https://www.doubao.com/chat` in a temporary invisible offscreen `WKWebView` using the shared `WKWebsiteDataStore` to silently re-extract fresh cookies. The interactive login window is shown only if silent renewal fails.
 
 ### WebSocket and Protocol
 
