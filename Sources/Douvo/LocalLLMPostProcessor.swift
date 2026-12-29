@@ -383,7 +383,9 @@ struct LocalLLMPromptConfiguration: Sendable {
         let userPromptTemplate = isMultiRoute
             ? LocalLLMSettingsStore.dynamicContextUserPromptPrefix + """
             多路 ASR 输入：
+            <transcript>
             {{original}}
+            </transcript>
 
             只输出合并后的最终正文：
             """
@@ -869,7 +871,11 @@ actor LocalLLMPostProcessor {
             guard Self.isUsableCorrection(
                 cleaned,
                 original: Self.validationOriginal(input: input, fallbackRawText: fallbackRawText),
-                allowEmpty: model.isS1Mini && Self.isS1MiniEmptyOutputCandidate(input)
+                allowEmpty: model.isS1Mini && Self.isS1MiniEmptyOutputCandidate(input),
+                recentDictationContext: promptConfiguration.recentDictationContext,
+                environmentContext: promptConfiguration.environmentContext,
+                selectedText: promptConfiguration.selectedText,
+                translationLanguage: promptConfiguration.translationLanguage
             ) else {
                 let finalText: String
                 if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
@@ -3204,6 +3210,7 @@ actor LocalLLMPostProcessor {
         }
         text = stripCodeFence(text)
         text = stripFinalAnswerLabel(text)
+        text = stripTranscriptTagWrapper(text)
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -3273,10 +3280,33 @@ actor LocalLLMPostProcessor {
         return text
     }
 
+    private static func stripTranscriptTagWrapper(_ response: String) -> String {
+        let text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowercased = text.lowercased()
+        let openTag = "<transcript>"
+        let closeTag = "</transcript>"
+        guard lowercased.hasPrefix(openTag), lowercased.hasSuffix(closeTag) else {
+            return text
+        }
+        let innerStart = text.index(text.startIndex, offsetBy: openTag.count)
+        let innerEnd = text.index(text.endIndex, offsetBy: -closeTag.count)
+        guard innerStart <= innerEnd else { return text }
+        let inner = String(text[innerStart..<innerEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowercasedInner = inner.lowercased()
+        guard !lowercasedInner.contains(openTag), !lowercasedInner.contains(closeTag) else {
+            return text
+        }
+        return inner
+    }
+
     static func isUsableCorrection(
         _ corrected: String,
         original: String,
-        allowEmpty: Bool = false
+        allowEmpty: Bool = false,
+        recentDictationContext: String = "",
+        environmentContext: String = "",
+        selectedText: String = "",
+        translationLanguage: String = ""
     ) -> Bool {
         let output = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         if output.isEmpty {
@@ -3288,7 +3318,271 @@ actor LocalLLMPostProcessor {
         guard !blockedResponsePrefixes.contains(where: { lowercasedOutput.hasPrefix($0) }) else { return false }
         guard !blockedResponseFragments.contains(where: { lowercasedOutput.contains($0) }) else { return false }
         guard !looksLikeMultiRoutePromptLeak(lowercasedOutput) else { return false }
+        guard !containsEnvironmentContextLeak(
+            output: output,
+            original: original,
+            environmentContext: environmentContext
+        ) else {
+            return false
+        }
+        guard !containsRecentDictationContextLeak(
+            output: output,
+            original: original,
+            recentDictationContext: recentDictationContext,
+            selectedText: selectedText,
+            translationLanguage: translationLanguage
+        ) else {
+            return false
+        }
         return true
+    }
+
+    static func containsEnvironmentContextLeak(
+        output: String,
+        original: String,
+        environmentContext: String
+    ) -> Bool {
+        let lowercasedOutput = output.lowercased()
+        let lowercasedOriginal = original.lowercased()
+        let promptSectionMarkers = [
+            "# 当前环境",
+            "# 最近口述上下文",
+            "# 可能的 asr 误识别映射"
+        ]
+        if promptSectionMarkers.contains(where: { lowercasedOutput.contains($0) && !lowercasedOriginal.contains($0) }) {
+            return true
+        }
+
+        let trimmedEnv = environmentContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEnv.isEmpty else { return false }
+
+        let lowercasedEnv = trimmedEnv.lowercased()
+        let fieldMarkers = [
+            "current_time:",
+            "frontmost_app:",
+            "window_title:",
+            "weekday:",
+            "timezone:"
+        ]
+        return fieldMarkers.contains { marker in
+            lowercasedEnv.contains(marker)
+                && lowercasedOutput.contains(marker)
+                && !lowercasedOriginal.contains(marker)
+        }
+    }
+
+    static func containsRecentDictationContextLeak(
+        output: String,
+        original: String,
+        recentDictationContext: String,
+        selectedText: String = "",
+        translationLanguage: String = ""
+    ) -> Bool {
+        let trimmedHistory = recentDictationContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHistory.isEmpty else { return false }
+
+        let outputChars = normalizedSpokenCharacters(output)
+        guard !outputChars.isEmpty else { return false }
+
+        let allowedSourceText = selectedText.isEmpty ? original : "\(original)\n\(selectedText)"
+        let allowedSourceChars = normalizedSpokenCharacters(allowedSourceText)
+        let novelOutputChars = subtractCharacters(outputChars, removing: allowedSourceChars)
+        let historyEntries = splitRecentDictationEntries(trimmedHistory)
+        let isStandardDictation = selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && translationLanguage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        for entry in historyEntries {
+            let entryChars = normalizedSpokenCharacters(entry)
+            guard entryChars.count >= 4 else { continue }
+
+            let match = longestCommonSubstring(outputChars, entryChars)
+            if match.count >= 4 {
+                let sourceOverlap = longestCommonSubstring(match, allowedSourceChars).count
+                let isNovelMatch = sourceOverlap * 2 < match.count
+
+                let cjkCount = match.reduce(0) { count, character in
+                    character.unicodeScalars.contains(where: isCJKScalar) ? count + 1 : count
+                }
+                let isMultiWordLatinMatch = cjkCount == 0
+                    && containsMultiWordMatch(in: entry, normalizedMatch: match)
+
+                if isNovelMatch {
+                    if cjkCount >= 6 {
+                        return true
+                    }
+
+                    let isFullEntry = match.count == entryChars.count
+                    let entryWordCount = entry
+                        .split(whereSeparator: { $0.isWhitespace || $0.isPunctuation })
+                        .count
+                    if isFullEntry, match.count >= 6, cjkCount >= 4 || entryWordCount >= 2 {
+                        return true
+                    }
+
+                    if cjkCount == 0,
+                       match.count >= 12,
+                       isMultiWordLatinMatch {
+                        return true
+                    }
+                }
+
+                if isStandardDictation,
+                   allowedSourceChars.count >= 4,
+                   cjkCount >= 4 || isMultiWordLatinMatch,
+                   match.count * 5 >= outputChars.count * 4,
+                   sourceOverlap * 4 < outputChars.count,
+                   sharedCharacterRatio(outputChars, allowedSourceChars) < 0.25 {
+                    return true
+                }
+            }
+
+            if isStandardDictation,
+               novelOutputChars.count >= 6,
+               sharedCharacterRatio(novelOutputChars, entryChars) >= 0.60 {
+                let novelMatch = longestCommonSubstring(novelOutputChars, entryChars)
+                let novelCJKCount = novelMatch.reduce(0) { count, character in
+                    character.unicodeScalars.contains(where: isCJKScalar) ? count + 1 : count
+                }
+                if novelCJKCount >= 3 {
+                    return true
+                }
+                if novelCJKCount == 0,
+                   novelOutputChars.count >= 14,
+                   outputChars.count >= allowedSourceChars.count + 10,
+                   containsMultiWordMatch(in: entry, normalizedMatch: novelMatch) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private static func subtractCharacters(_ lhs: [Character], removing rhs: [Character]) -> [Character] {
+        guard !rhs.isEmpty else { return lhs }
+        var counts: [Character: Int] = [:]
+        counts.reserveCapacity(rhs.count)
+        for ch in rhs {
+            counts[ch, default: 0] += 1
+        }
+        var remaining: [Character] = []
+        remaining.reserveCapacity(lhs.count)
+        for ch in lhs {
+            if let count = counts[ch], count > 0 {
+                counts[ch] = count - 1
+            } else {
+                remaining.append(ch)
+            }
+        }
+        return remaining
+    }
+
+    private static func splitRecentDictationEntries(_ history: String) -> [String] {
+        history
+            .replacingOccurrences(of: "\n---\n", with: "\n")
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "---" }
+    }
+
+    private static func normalizedSpokenCharacters(_ text: String) -> [Character] {
+        var result: [Character] = []
+        result.reserveCapacity(text.count)
+        for ch in text {
+            guard ch.isLetter || ch.isNumber else { continue }
+            for lowered in String(ch).lowercased() {
+                result.append(lowered)
+            }
+        }
+        return result
+    }
+
+    private static func longestCommonSubstring(_ lhs: [Character], _ rhs: [Character]) -> [Character] {
+        guard !lhs.isEmpty, !rhs.isEmpty else { return [] }
+        var previous = Array(repeating: 0, count: rhs.count + 1)
+        var current = Array(repeating: 0, count: rhs.count + 1)
+        var bestLength = 0
+        var bestEndIndex = 0
+
+        for i in 0..<lhs.count {
+            let leftChar = lhs[i]
+            for j in 0..<rhs.count {
+                if leftChar == rhs[j] {
+                    let length = previous[j] + 1
+                    current[j + 1] = length
+                    if length > bestLength {
+                        bestLength = length
+                        bestEndIndex = i + 1
+                    }
+                } else {
+                    current[j + 1] = 0
+                }
+            }
+            swap(&previous, &current)
+            for j in 0...rhs.count {
+                current[j] = 0
+            }
+        }
+
+        guard bestLength > 0 else { return [] }
+        return Array(lhs[(bestEndIndex - bestLength)..<bestEndIndex])
+    }
+
+    private static func containsMultiWordMatch(in rawEntry: String, normalizedMatch: [Character]) -> Bool {
+        guard !normalizedMatch.isEmpty else { return false }
+        var normalizedChars: [Character] = []
+        var rawIndices: [String.Index] = []
+        normalizedChars.reserveCapacity(rawEntry.count)
+        rawIndices.reserveCapacity(rawEntry.count)
+
+        var index = rawEntry.startIndex
+        while index < rawEntry.endIndex {
+            let ch = rawEntry[index]
+            if ch.isLetter || ch.isNumber {
+                for lowered in String(ch).lowercased() {
+                    normalizedChars.append(lowered)
+                    rawIndices.append(index)
+                }
+            }
+            index = rawEntry.index(after: index)
+        }
+
+        guard normalizedChars.count >= normalizedMatch.count else { return false }
+        let limit = normalizedChars.count - normalizedMatch.count
+        for start in 0...limit {
+            var matched = true
+            for offset in 0..<normalizedMatch.count {
+                if normalizedChars[start + offset] != normalizedMatch[offset] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                let rawStart = rawIndices[start]
+                let rawEnd = rawEntry.index(after: rawIndices[start + normalizedMatch.count - 1])
+                let slice = rawEntry[rawStart..<rawEnd]
+                let wordCount = slice.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).count
+                return wordCount >= 2
+            }
+        }
+        return false
+    }
+
+    private static func sharedCharacterRatio(_ lhs: [Character], _ rhs: [Character]) -> Double {
+        guard !lhs.isEmpty else { return 1 }
+        var counts: [Character: Int] = [:]
+        counts.reserveCapacity(rhs.count)
+        for ch in rhs {
+            counts[ch, default: 0] += 1
+        }
+        var shared = 0
+        for ch in lhs {
+            if let remaining = counts[ch], remaining > 0 {
+                shared += 1
+                counts[ch] = remaining - 1
+            }
+        }
+        return Double(shared) / Double(lhs.count)
     }
 
     private static func isS1MiniEmptyOutputCandidate(_ text: String) -> Bool {
@@ -3333,6 +3627,10 @@ actor LocalLLMPostProcessor {
     private static let blockedResponseFragments = [
         "<think>",
         "</think>",
+        "<recent_context>",
+        "</recent_context>",
+        "<transcript>",
+        "</transcript>",
         "thinking process:",
         "only output final body text",
         "analyze the request",

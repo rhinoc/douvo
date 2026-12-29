@@ -4,7 +4,12 @@ import Foundation
 
 @MainActor
 enum PasteHelper {
-    private static var pendingRestoreID: UUID?
+    private static var pendingTransaction: ClipboardTransaction?
+    private static var restoreSuspensionDepth = 0
+    private static var deferredRestoreWork: (() -> Void)?
+    private static var pendingRestoreID: UUID? {
+        pendingTransaction?.id
+    }
     static let pasteKeyDelay: TimeInterval = 0.01
     static let earlyRestoreCheckDelay: TimeInterval = 0.20
     static let restoreDelay: TimeInterval = 0.55
@@ -69,6 +74,7 @@ enum PasteHelper {
             return .copiedOnly(reason: "clipboard_write_failed")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + pasteKeyDelay) {
+            guard pendingRestoreID == restorePlan.id else { return }
             postCommandV()
             scheduleAdaptiveRestore(
                 restorePlan,
@@ -82,6 +88,8 @@ enum PasteHelper {
     static func copyOnly(_ text: String) {
         guard !text.isEmpty else { return }
         AppLog.info("PasteHelper copyOnly chars=\(text.count)")
+        pendingTransaction = nil
+        deferredRestoreWork = nil
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
@@ -182,19 +190,65 @@ enum PasteHelper {
         return true
     }
 
-    private static func copyForPaste(_ text: String) -> ClipboardTransaction? {
-        let pasteboard = NSPasteboard.general
-        let transaction = ClipboardTransaction.begin(text: text, in: pasteboard)
+    static func copyForPaste(
+        _ text: String,
+        in pasteboard: NSPasteboard = .general
+    ) -> ClipboardTransaction? {
+        // If a previous Douvo paste transaction is still on the pasteboard awaiting
+        // delayed restore, carry forward its original snapshot rather than capturing
+        // the previous dictation as the user's clipboard.
+        let preservedOriginal: ClipboardPasteboardSnapshot?
+        if let existing = pendingTransaction, existing.matchesCurrentPasteboard(pasteboard) {
+            preservedOriginal = existing.originalSnapshot
+        } else {
+            preservedOriginal = nil
+        }
+
+        let transaction = ClipboardTransaction.begin(
+            text: text,
+            in: pasteboard,
+            preservingOriginal: preservedOriginal
+        )
         guard let transaction else {
             AppLog.error("PasteHelper clipboard transaction start failed")
             return nil
         }
-        pendingRestoreID = transaction.id
+        pendingTransaction = transaction
+        deferredRestoreWork = nil
         AppLog.info(
-            "PasteHelper clipboard transaction started id=\(transaction.id.uuidString) previousChangeCount=\(transaction.originalChangeCount) insertedChangeCount=\(transaction.insertedChangeCount) snapshotBytes=\(transaction.originalTotalBytes) truncated=\(transaction.originalWasTruncated)"
+            "PasteHelper clipboard transaction started id=\(transaction.id.uuidString) previousChangeCount=\(transaction.originalChangeCount) insertedChangeCount=\(transaction.insertedChangeCount) snapshotBytes=\(transaction.originalTotalBytes) truncated=\(transaction.originalWasTruncated) reusedOriginal=\(preservedOriginal != nil)"
         )
 
         return transaction
+    }
+
+    static func suspendPendingRestore(
+        in pasteboard: NSPasteboard = .general
+    ) -> ClipboardPasteboardSnapshot? {
+        restoreSuspensionDepth += 1
+        guard let existing = pendingTransaction,
+              existing.matchesCurrentPasteboard(pasteboard) else {
+            return nil
+        }
+        return existing.originalSnapshot
+    }
+
+    static func resumePendingRestore(didReplaceClipboard: Bool = false) {
+        restoreSuspensionDepth = max(0, restoreSuspensionDepth - 1)
+        if didReplaceClipboard {
+            pendingTransaction = nil
+            deferredRestoreWork = nil
+            return
+        }
+        guard restoreSuspensionDepth == 0, let work = deferredRestoreWork else { return }
+        deferredRestoreWork = nil
+        work()
+    }
+
+    static func resetPendingTransactionForTesting() {
+        pendingTransaction = nil
+        restoreSuspensionDepth = 0
+        deferredRestoreWork = nil
     }
 
     private static func scheduleAdaptiveRestore(
@@ -207,6 +261,17 @@ enum PasteHelper {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + earlyDelay) {
             guard pendingRestoreID == transaction.id else { return }
+
+            if restoreSuspensionDepth > 0 {
+                deferredRestoreWork = {
+                    finishDelayedRestore(
+                        transaction,
+                        insertionCheck: insertionCheck,
+                        keepOnFailure: keepOnFailure
+                    )
+                }
+                return
+            }
 
             if insertionCheck.checkStatus() == .changed {
                 AppLog.info("PasteHelper early restore verified at \(Int(earlyDelay * 1000))ms")
@@ -225,6 +290,16 @@ enum PasteHelper {
 
             DispatchQueue.main.asyncAfter(deadline: .now() + remainingDelay) {
                 guard pendingRestoreID == transaction.id else { return }
+                if restoreSuspensionDepth > 0 {
+                    deferredRestoreWork = {
+                        finishDelayedRestore(
+                            transaction,
+                            insertionCheck: insertionCheck,
+                            keepOnFailure: keepOnFailure
+                        )
+                    }
+                    return
+                }
                 finishDelayedRestore(
                     transaction,
                     insertionCheck: insertionCheck,
@@ -239,25 +314,40 @@ enum PasteHelper {
         insertionCheck: TextInsertionFailureCheck,
         keepOnFailure: Bool
     ) {
+        guard pendingRestoreID == transaction.id else { return }
         if keepOnFailure, insertionCheck.didInsertionFail() {
-            pendingRestoreID = nil
+            pendingTransaction = nil
+            deferredRestoreWork = nil
             AppLog.info("PasteHelper detected insertion failure; keeping inserted text on clipboard")
             return
         }
         restoreClipboardIfUnchanged(transaction)
     }
 
-    private static func restoreClipboardIfUnchanged(_ transaction: ClipboardTransaction) {
-        guard pendingRestoreID == transaction.id else { return }
-
-        guard transaction.restoreIfUnchanged() else {
-            AppLog.info("PasteHelper skip clipboard restore: clipboard changed")
-            pendingRestoreID = nil
-            return
+    @discardableResult
+    static func restoreClipboardIfUnchanged(
+        _ transaction: ClipboardTransaction,
+        in pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        guard pendingRestoreID == transaction.id else { return false }
+        if restoreSuspensionDepth > 0 {
+            deferredRestoreWork = {
+                _ = restoreClipboardIfUnchanged(transaction, in: pasteboard)
+            }
+            return false
         }
 
-        pendingRestoreID = nil
+        guard transaction.restoreIfUnchanged(in: pasteboard) else {
+            AppLog.info("PasteHelper skip clipboard restore: clipboard changed")
+            pendingTransaction = nil
+            deferredRestoreWork = nil
+            return false
+        }
+
+        pendingTransaction = nil
+        deferredRestoreWork = nil
         AppLog.info("PasteHelper clipboard restored previousChangeCount=\(transaction.originalChangeCount)")
+        return true
     }
 
     private static func postCommandV() {

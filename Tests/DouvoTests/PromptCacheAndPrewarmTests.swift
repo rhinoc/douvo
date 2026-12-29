@@ -75,7 +75,7 @@ final class PromptCacheAndPrewarmTests: XCTestCase {
         XCTAssertTrue(populatedPrompt.contains("frontmost_app: Cursor"))
         XCTAssertTrue(populatedPrompt.contains("# 最近口述上下文"))
         XCTAssertTrue(populatedPrompt.contains("刚刚讨论了音频采集模块"))
-        XCTAssertTrue(populatedPrompt.contains("原始转写：\ntext area 里面有问题"))
+        XCTAssertTrue(populatedPrompt.contains("原始转写：\n<transcript>\ntext area 里面有问题\n</transcript>"))
 
         let emptyDynamicConfig = makeConfiguration(
             vocabulary: "",
@@ -89,7 +89,7 @@ final class PromptCacheAndPrewarmTests: XCTestCase {
         XCTAssertTrue(
             emptyDynamicPrompt
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-                .hasPrefix("原始转写：\n你好世界")
+                .hasPrefix("原始转写：\n<transcript>\n你好世界\n</transcript>")
         )
         XCTAssertFalse(emptyDynamicPrompt.contains("# 可能的 ASR 误识别映射"))
         XCTAssertFalse(emptyDynamicPrompt.contains("# 当前环境"))

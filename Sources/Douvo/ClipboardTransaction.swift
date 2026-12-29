@@ -216,6 +216,10 @@ struct ClipboardTransaction {
     let insertedChangeCount: Int
     private let original: ClipboardPasteboardSnapshot
 
+    var originalSnapshot: ClipboardPasteboardSnapshot {
+        original
+    }
+
     var originalChangeCount: Int {
         original.changeCount
     }
@@ -231,9 +235,10 @@ struct ClipboardTransaction {
     static func begin(
         text: String,
         in pasteboard: NSPasteboard = .general,
-        source: String = Bundle.main.bundleIdentifier ?? "local.douvo.voice"
+        source: String = Bundle.main.bundleIdentifier ?? "local.douvo.voice",
+        preservingOriginal: ClipboardPasteboardSnapshot? = nil
     ) -> ClipboardTransaction? {
-        let original = ClipboardPasteboardSnapshot(from: pasteboard)
+        let original = preservingOriginal ?? ClipboardPasteboardSnapshot(from: pasteboard)
         let id = UUID()
 
         _ = pasteboard.clearContents()
@@ -257,14 +262,19 @@ struct ClipboardTransaction {
         )
     }
 
-    @discardableResult
-    func restoreIfUnchanged(in pasteboard: NSPasteboard = .general) -> Bool {
+    func matchesCurrentPasteboard(_ pasteboard: NSPasteboard = .general) -> Bool {
         guard pasteboard.changeCount == insertedChangeCount else { return false }
         guard pasteboard.string(forType: .string) == insertedText else { return false }
         guard pasteboard.pasteboardItems?.count == 1,
               pasteboard.pasteboardItems?.first?.string(forType: Self.markerType) == id.uuidString else {
             return false
         }
+        return true
+    }
+
+    @discardableResult
+    func restoreIfUnchanged(in pasteboard: NSPasteboard = .general) -> Bool {
+        guard matchesCurrentPasteboard(pasteboard) else { return false }
         return original.restore(to: pasteboard)
     }
 }

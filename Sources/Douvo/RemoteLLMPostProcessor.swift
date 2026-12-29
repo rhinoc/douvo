@@ -934,7 +934,14 @@ actor RemoteLLMPostProcessor {
                 rawResponse: response,
                 cleanedResponse: cleaned
             )
-            guard LocalLLMPostProcessor.isUsableCorrection(cleaned, original: validationOriginal) else {
+            guard LocalLLMPostProcessor.isUsableCorrection(
+                cleaned,
+                original: validationOriginal,
+                recentDictationContext: promptConfiguration.recentDictationContext,
+                environmentContext: promptConfiguration.environmentContext,
+                selectedText: promptConfiguration.selectedText,
+                translationLanguage: promptConfiguration.translationLanguage
+            ) else {
                 let finalText: String
                 if fallbackRawText == input, let cachedSafe = precomputedSafeCandidates {
                     let normalized = LocalLLMPostProcessor.applyVocabularyCandidates(cachedSafe, to: fallbackRawText)
