@@ -106,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        CorrectionObserver.shared.cancelActiveObservation(commitIfPossible: true)
         sessionRenewalManager?.stop()
     }
 

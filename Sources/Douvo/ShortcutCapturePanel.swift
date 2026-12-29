@@ -353,6 +353,7 @@ final class ShortcutCapturePanel: NSObject, NSWindowDelegate {
         if model.canCheckForUpdates != canCheckForUpdates { model.canCheckForUpdates = canCheckForUpdates }
         if model.launchAtLoginEnabled != nextLaunchAtLogin { model.launchAtLoginEnabled = nextLaunchAtLogin }
         model.refreshLocalModelStatus()
+        model.refreshVocabularyAndAutoLearning()
         let title = L10n.text(en: "Settings", zh: "设置")
         if panel?.title != title {
             panel?.title = title
@@ -501,7 +502,13 @@ private final class SettingsPanelModel: ObservableObject {
     @Published var selectedRemoteLLMProfile = RemoteLLMSettingsStore.selectedProfile
     @Published var remoteLLMAPIKey = ""
     @Published var localVocabulary = LocalLLMSettingsStore.vocabulary
+    @Published var vocabularyEntries = VocabularyStore.entries()
     @Published var bageshuoVocabularyWordCount = BageshuoVocabularyStore.importedWordCount
+    @Published var autoVocabularyEnabled = AutoVocabularySettingsStore.enabled
+    @Published var autoVocabularyAutoExtractEnabled = AutoVocabularySettingsStore.autoExtractEnabled
+    @Published var autoVocabularyBatchThreshold = AutoVocabularySettingsStore.batchThreshold
+    @Published var autoVocabularySnapshot = CorrectionPendingQueue.shared.snapshot()
+    @Published var isExtractingVocabulary = false
     @Published var localPunctuationStyle = LocalLLMSettingsStore.punctuationStyle
     @Published var localRemoveFillerWords = LocalLLMSettingsStore.removeFillerWords
     @Published var localSoftenEmotionalLanguage = LocalLLMSettingsStore.softenEmotionalLanguage
@@ -636,6 +643,22 @@ private final class SettingsPanelModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func refreshVocabularyAndAutoLearning() {
+        let nextEntries = VocabularyStore.entries()
+        let nextVocabulary = LocalLLMSettingsStore.vocabulary
+        let nextEnabled = AutoVocabularySettingsStore.enabled
+        let nextAutoExtract = AutoVocabularySettingsStore.autoExtractEnabled
+        let nextThreshold = AutoVocabularySettingsStore.batchThreshold
+        let nextSnapshot = CorrectionPendingQueue.shared.snapshot()
+
+        if vocabularyEntries != nextEntries { vocabularyEntries = nextEntries }
+        if localVocabulary != nextVocabulary { localVocabulary = nextVocabulary }
+        if autoVocabularyEnabled != nextEnabled { autoVocabularyEnabled = nextEnabled }
+        if autoVocabularyAutoExtractEnabled != nextAutoExtract { autoVocabularyAutoExtractEnabled = nextAutoExtract }
+        if autoVocabularyBatchThreshold != nextThreshold { autoVocabularyBatchThreshold = nextThreshold }
+        if autoVocabularySnapshot != nextSnapshot { autoVocabularySnapshot = nextSnapshot }
     }
 
     func refreshMLXRuntimeDiagnostic() {
@@ -909,6 +932,15 @@ private struct SettingsPanelView: View {
     @State private var settingsToast: SettingsToast?
     @State private var validatingRemoteModelIDs: Set<String> = []
     @State private var vocabularyDraft = ""
+    @State private var editingVocabularyEntry: VocabularyEntry?
+    @State private var editingVocabularyTermDraft = ""
+    @State private var editingVocabularyAliasesDraft = ""
+    @State private var manualCorrectionOriginal = ""
+    @State private var manualCorrectionCorrected = ""
+    @State private var isManualCorrectionExpanded = false
+    @State private var editingSuggestion: VocabularySuggestion?
+    @State private var editingSuggestionTermDraft = ""
+    @State private var editingSuggestionAliasesDraft = ""
     @State private var customOutputStyleEditorHeight: CGFloat = 82
     @State private var userIdentityEditorHeight: CGFloat = 92
     @State private var incrementalSystemPromptEditorHeight: CGFloat = 118
@@ -941,6 +973,12 @@ private struct SettingsPanelView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .frame(width: Self.panelWidth, height: Self.panelHeight)
+        .onReceive(NotificationCenter.default.publisher(for: .douvoVocabularyDidChange)) { _ in
+            model.refreshVocabularyAndAutoLearning()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .douvoAutoVocabularyQueueDidChange)) { _ in
+            model.refreshVocabularyAndAutoLearning()
+        }
         .overlay(alignment: .bottom) {
             if let settingsToast {
                 SettingsToastView(toast: settingsToast)
@@ -1645,8 +1683,8 @@ private struct SettingsPanelView: View {
                     correctionListRow(
                         L10n.text(en: "Vocabulary", zh: "词库"),
                         help: L10n.text(
-                            en: "Add words, names, or phrases Douvo should recognize and preserve more reliably.",
-                            zh: "添加人名、术语或常用短语，帮助 Douvo 更稳定地识别和保留这些词。"
+                            en: "Add words, names, or phrases Douvo should recognize and preserve. Click a term to edit misrecognition aliases, or enter 'Term <= alias1, alias2'.",
+                            zh: "添加人名、术语或常用短语，帮助 Douvo 更稳定地识别和保留。点击词条可编辑常见误识别，或直接输入「词条 <= 误识别1, 误识别2」。"
                         ),
                         height: nil
                     ) {
@@ -2803,9 +2841,32 @@ private struct SettingsPanelView: View {
     private var vocabularyChipEditor: some View {
         VStack(alignment: .leading, spacing: 8) {
             FlowLayout(spacing: 6, rowSpacing: 6) {
-                ForEach(vocabularyPhrases, id: \.self) { phrase in
-                    VocabularyChip(title: phrase) {
-                        removeVocabularyPhrase(phrase)
+                ForEach(model.vocabularyEntries) { entry in
+                    VocabularyChip(
+                        title: entry.term,
+                        aliases: entry.aliases,
+                        isAutoLearned: entry.source == .autoLearned,
+                        onEdit: {
+                            editingVocabularyTermDraft = entry.term
+                            editingVocabularyAliasesDraft = entry.aliases.joined(separator: ", ")
+                            editingVocabularyEntry = entry
+                        },
+                        onRemove: {
+                            removeVocabularyEntry(entry)
+                        }
+                    )
+                    .popover(
+                        isPresented: Binding(
+                            get: { editingVocabularyEntry?.id == entry.id },
+                            set: { isPresented in
+                                if !isPresented, editingVocabularyEntry?.id == entry.id {
+                                    editingVocabularyEntry = nil
+                                }
+                            }
+                        ),
+                        arrowEdge: .bottom
+                    ) {
+                        vocabularyEntryEditorPopover(for: entry)
                     }
                 }
 
@@ -2813,7 +2874,7 @@ private struct SettingsPanelView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundColor(.primary)
-                    .frame(width: 96, height: 24)
+                    .frame(width: 112, height: 24)
                     .padding(.horizontal, 8)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
@@ -2846,67 +2907,123 @@ private struct SettingsPanelView: View {
             .font(.system(size: 11))
             .foregroundColor(.secondary)
             .frame(width: Self.correctionContentWidth, alignment: .leading)
+
+            if !model.autoVocabularySnapshot.suggestions.isEmpty {
+                Button {
+                    selectedTab = .diagnose
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(
+                            L10n.text(
+                                en: "\(model.autoVocabularySnapshot.suggestions.count) learned term suggestions ready — Review in Diagnose",
+                                zh: "发现 \(model.autoVocabularySnapshot.suggestions.count) 个待确认词条 — 前往诊断页审核"
+                            )
+                        )
+                        .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(.accentColor)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+            }
         }
     }
 
+    private func vocabularyEntryEditorPopover(for entry: VocabularyEntry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.text(en: "Edit Vocabulary Term", zh: "编辑词条"))
+                .font(.system(size: 12, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.text(en: "Term", zh: "标准词条"))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                TextField(L10n.text(en: "Term", zh: "标准词条"), text: $editingVocabularyTermDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.text(en: "Common Misrecognitions (comma-separated)", zh: "常见误识别（逗号分隔）"))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                TextField(
+                    L10n.text(en: "e.g. cloud code, 克劳德", zh: "例如：cloud code, 克劳德"),
+                    text: $editingVocabularyAliasesDraft
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12))
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button(L10n.text(en: "Cancel", zh: "取消")) {
+                    editingVocabularyEntry = nil
+                }
+                .focusable(false)
+
+                Button(L10n.text(en: "Save", zh: "保存")) {
+                    let parsedAliases = Self.parseAliasDraft(editingVocabularyAliasesDraft)
+                    let updated = VocabularyStore.update(
+                        originalTerm: entry.term,
+                        term: editingVocabularyTermDraft,
+                        aliases: parsedAliases
+                    )
+                    applyUpdatedVocabularyEntries(updated)
+                    editingVocabularyEntry = nil
+                }
+                .keyboardShortcut(.defaultAction)
+                .focusable(false)
+                .disabled(editingVocabularyTermDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(12)
+        .frame(width: 260)
+    }
+
     private var vocabularyPhrases: [String] {
-        Self.normalizedVocabularyPhrases(from: model.localVocabulary)
+        model.vocabularyEntries.map(\.term)
     }
 
     private func commitVocabularyDraft() {
-        let newPhrases = Self.normalizedVocabularyPhrases(from: vocabularyDraft)
-        guard !newPhrases.isEmpty else {
+        let parsed = VocabularyStore.parseEntries(from: vocabularyDraft, defaultSource: .manual)
+        guard !parsed.isEmpty else {
             vocabularyDraft = ""
             return
         }
 
-        var phrases = vocabularyPhrases
-        var seen = Set(phrases.map { $0.lowercased() })
-        for phrase in newPhrases {
-            let key = phrase.lowercased()
-            guard !seen.contains(key) else { continue }
-            seen.insert(key)
-            phrases.append(phrase)
+        var updated = model.vocabularyEntries
+        for entry in parsed {
+            updated = VocabularyStore.upsert(
+                term: entry.term,
+                aliases: entry.aliases,
+                source: .manual
+            )
         }
 
-        setVocabularyPhrases(phrases)
+        applyUpdatedVocabularyEntries(updated)
         vocabularyDraft = ""
     }
 
-    private func removeVocabularyPhrase(_ phrase: String) {
-        let keyToRemove = phrase.lowercased()
-        setVocabularyPhrases(vocabularyPhrases.filter { $0.lowercased() != keyToRemove })
+    private func removeVocabularyEntry(_ entry: VocabularyEntry) {
+        let updated = VocabularyStore.remove(term: entry.term)
+        applyUpdatedVocabularyEntries(updated)
     }
 
-    private func setVocabularyPhrases(_ phrases: [String]) {
-        let value = phrases.joined(separator: "\n")
-        model.localVocabulary = value
-        LocalLLMSettingsStore.vocabulary = value
+    private func applyUpdatedVocabularyEntries(_ entries: [VocabularyEntry]) {
+        model.vocabularyEntries = entries
+        model.localVocabulary = LocalLLMSettingsStore.vocabulary
         onBageshuoVocabularyChanged()
     }
 
-    private static func normalizedVocabularyPhrases(from rawValue: String) -> [String] {
+    private static func parseAliasDraft(_ raw: String) -> [String] {
         let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: ",，、;；"))
-        var seen = Set<String>()
-        return rawValue
+        return raw
             .components(separatedBy: separators)
-            .map(normalizedVocabularyPhrase)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .filter { phrase in
-                let key = phrase.lowercased()
-                guard !seen.contains(key) else { return false }
-                seen.insert(key)
-                return true
-            }
-    }
-
-    private static func normalizedVocabularyPhrase(_ rawValue: String) -> String {
-        var phrase = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if phrase.hasPrefix("-") {
-            phrase.removeFirst()
-            phrase = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return phrase
     }
 
     private var localSystemPromptBinding: Binding<String> {
@@ -3527,11 +3644,606 @@ private struct SettingsPanelView: View {
                         .padding(.horizontal, 14)
                 }
 
+                autoVocabularySection
+
                 correctionDebugSection
             }
         }
         .onAppear {
             model.refreshMLXRuntimeDiagnostic()
+            model.refreshVocabularyAndAutoLearning()
+            Task {
+                let extracting = await VocabularyExtractionCoordinator.shared.currentIsExtracting()
+                await MainActor.run {
+                    model.isExtractingVocabulary = extracting
+                }
+            }
+        }
+    }
+
+    private var autoVocabularyEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { model.autoVocabularyEnabled },
+            set: { newValue in
+                model.autoVocabularyEnabled = newValue
+                AutoVocabularySettingsStore.enabled = newValue
+            }
+        )
+    }
+
+    private var autoVocabularyAutoExtractBinding: Binding<Bool> {
+        Binding(
+            get: { model.autoVocabularyAutoExtractEnabled },
+            set: { newValue in
+                model.autoVocabularyAutoExtractEnabled = newValue
+                AutoVocabularySettingsStore.autoExtractEnabled = newValue
+            }
+        )
+    }
+
+    private var autoVocabularyBatchThresholdBinding: Binding<Int> {
+        Binding(
+            get: { model.autoVocabularyBatchThreshold },
+            set: { newValue in
+                model.autoVocabularyBatchThreshold = newValue
+                AutoVocabularySettingsStore.batchThreshold = newValue
+            }
+        )
+    }
+
+    private var autoVocabularySection: some View {
+        let snapshot = model.autoVocabularySnapshot
+        let pendingEdits = snapshot.pendingEdits
+        let suggestions = snapshot.suggestions
+
+        return VStack(alignment: .leading, spacing: Self.settingsGroupSpacing) {
+            HStack(spacing: 8) {
+                settingsTitle(L10n.text(en: "Auto Vocabulary Learning", zh: "自动词库学习"))
+
+                Spacer(minLength: 8)
+
+                if model.isExtractingVocabulary {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 16, height: 16)
+                }
+            }
+
+            settingsSection {
+                settingsListRow(
+                    L10n.text(en: "Capture Edits", zh: "记录输入修改"),
+                    help: L10n.text(
+                        en: "Automatically observes corrections you make right after dictation in editable text fields. Skips password fields and terminals.",
+                        zh: "在语音插入文本后自动观测你在输入框中的手动修改；自动跳过密码框和终端。"
+                    ),
+                    height: 44
+                ) {
+                    Toggle("", isOn: autoVocabularyEnabledBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                settingsDivider()
+
+                settingsListRow(
+                    L10n.text(en: "Auto Batch Extract", zh: "累计自动提取"),
+                    help: L10n.text(
+                        en: "When captured edits reach the batch threshold and Douvo is idle, automatically run AI extraction to suggest new terms.",
+                        zh: "当累计修改条数达到阈值且系统空闲时，自动调用 AI 批量提取候选词条。"
+                    ),
+                    height: 44
+                ) {
+                    HStack(spacing: 10) {
+                        Picker("", selection: autoVocabularyBatchThresholdBinding) {
+                            ForEach([3, 5, 8, 10], id: \.self) { count in
+                                Text(L10n.text(en: "\(count) edits", zh: "\(count) 条")).tag(count)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 84)
+                        .disabled(!model.autoVocabularyAutoExtractEnabled)
+
+                        Toggle("", isOn: autoVocabularyAutoExtractBinding)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+
+                settingsDivider()
+
+                settingsListRow(
+                    L10n.text(en: "Extraction Queue", zh: "提取队列"),
+                    help: L10n.text(
+                        en: "Trigger AI vocabulary extraction immediately from all pending captured edits.",
+                        zh: "立即将当前待提取的修改记录交给 AI 批量提取词库建议。"
+                    ),
+                    height: nil
+                ) {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(
+                                L10n.text(
+                                    en: "Pending: \(pendingEdits.count) · Suggestions: \(suggestions.count)",
+                                    zh: "待提取：\(pendingEdits.count) 条 · 待确认：\(suggestions.count) 条"
+                                )
+                            )
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.secondary)
+
+                            Button(
+                                model.isExtractingVocabulary
+                                    ? L10n.text(en: "Extracting...", zh: "提取中...")
+                                    : L10n.text(en: "Extract Now", zh: "立即提取词库")
+                            ) {
+                                runManualVocabularyExtraction()
+                            }
+                            .focusable(false)
+                            .disabled(model.isExtractingVocabulary || pendingEdits.isEmpty)
+
+                            if !pendingEdits.isEmpty {
+                                Button(L10n.text(en: "Clear", zh: "清空")) {
+                                    CorrectionPendingQueue.shared.clearPendingEdits()
+                                    model.refreshVocabularyAndAutoLearning()
+                                }
+                                .focusable(false)
+                                .disabled(model.isExtractingVocabulary)
+                            }
+                        }
+
+                        if let summary = snapshot.lastExtractionSummary, !summary.isEmpty {
+                            Text(summary)
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+
+                        if let error = snapshot.lastExtractionError, !error.isEmpty {
+                            Text(error)
+                                .font(.system(size: 11))
+                                .foregroundColor(.red)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+
+                if !pendingEdits.isEmpty {
+                    settingsDivider()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.text(en: "Pending Captured Edits", zh: "待提取的修改记录"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
+
+                        ForEach(Array(pendingEdits.suffix(6).reversed())) { edit in
+                            HStack(spacing: 8) {
+                                Text("\(edit.changedBefore) → \(edit.changedAfter)")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+
+                                Spacer(minLength: 4)
+
+                                if !edit.appName.isEmpty {
+                                    Text(edit.appName)
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                }
+
+                                Button {
+                                    CorrectionPendingQueue.shared.deleteEdit(id: edit.id)
+                                    model.refreshVocabularyAndAutoLearning()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                                .help(L10n.text(en: "Delete edit", zh: "删除此记录"))
+                            }
+                            .padding(.vertical, 2)
+                        }
+
+                        if pendingEdits.count > 6 {
+                            Text(
+                                L10n.text(
+                                    en: "Showing latest 6 of \(pendingEdits.count) pending edits.",
+                                    zh: "显示最近 6 条（共 \(pendingEdits.count) 条待提取）。"
+                                )
+                            )
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+
+                settingsDivider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    DisclosureGroup(isExpanded: $isManualCorrectionExpanded) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            let recentHistory = Array(TranscriptHistoryStore.load().suffix(8).reversed())
+                            if !recentHistory.isEmpty {
+                                HStack(spacing: 6) {
+                                    Menu(L10n.text(en: "Fill from Recent History", zh: "从最近转写填充")) {
+                                        ForEach(recentHistory, id: \.self) { item in
+                                            Button(String(item.prefix(48))) {
+                                                manualCorrectionOriginal = item
+                                                manualCorrectionCorrected = item
+                                            }
+                                        }
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .fixedSize()
+                                    .font(.system(size: 11))
+
+                                    Spacer(minLength: 0)
+                                }
+                            }
+
+                            TextField(
+                                L10n.text(en: "Original recognized text", zh: "原识别文本（例如：打开 cloud code）"),
+                                text: $manualCorrectionOriginal
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+
+                            HStack(spacing: 8) {
+                                TextField(
+                                    L10n.text(en: "Corrected text", zh: "修改后文本（例如：打开 Claude Code）"),
+                                    text: $manualCorrectionCorrected
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+
+                                Button(L10n.text(en: "Record", zh: "记录修改")) {
+                                    recordManualCorrectionEdit()
+                                }
+                                .focusable(false)
+                                .disabled(
+                                    manualCorrectionOriginal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        || manualCorrectionCorrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                )
+                            }
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        Text(L10n.text(en: "Record Correction Manually (for Terminal / Electron)", zh: "手动记录纠错（适用于终端 / 无法读取的输入框）"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.primary)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                if !suggestions.isEmpty {
+                    settingsDivider()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text(
+                                L10n.text(
+                                    en: "Pending Suggestions (\(suggestions.count))",
+                                    zh: "待确认词条建议（\(suggestions.count)）"
+                                )
+                            )
+                            .font(.system(size: 12, weight: .semibold))
+
+                            Spacer(minLength: 0)
+
+                            if suggestions.count > 1 {
+                                Button(L10n.text(en: "Add All", zh: "全部加入")) {
+                                    acceptAllSuggestions()
+                                }
+                                .focusable(false)
+                                .controlSize(.small)
+                            }
+
+                            Button(L10n.text(en: "Clear", zh: "清空")) {
+                                CorrectionPendingQueue.shared.clearSuggestions()
+                                model.refreshVocabularyAndAutoLearning()
+                            }
+                            .focusable(false)
+                            .controlSize(.small)
+                        }
+
+                        ForEach(suggestions) { suggestion in
+                            suggestionRow(suggestion)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+
+                if !snapshot.ignoredTerms.isEmpty {
+                    settingsDivider()
+
+                    settingsListRow(
+                        L10n.text(en: "Ignored Terms", zh: "已忽略词条"),
+                        height: 38
+                    ) {
+                        HStack(spacing: 8) {
+                            Text(
+                                L10n.text(
+                                    en: "\(snapshot.ignoredTerms.count) ignored",
+                                    zh: "已忽略 \(snapshot.ignoredTerms.count) 个"
+                                )
+                            )
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+
+                            Button(L10n.text(en: "Reset", zh: "重置")) {
+                                CorrectionPendingQueue.shared.clearIgnoredTerms()
+                                model.refreshVocabularyAndAutoLearning()
+                            }
+                            .focusable(false)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func suggestionRow(_ suggestion: VocabularySuggestion) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(suggestion.term)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary)
+
+                if !suggestion.reason.isEmpty {
+                    Text(suggestion.reason)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                Button(L10n.text(en: "Add", zh: "加入词库")) {
+                    acceptSuggestion(suggestion)
+                }
+                .focusable(false)
+                .controlSize(.small)
+
+                Button(L10n.text(en: "Edit", zh: "编辑")) {
+                    editingSuggestionTermDraft = suggestion.term
+                    editingSuggestionAliasesDraft = suggestion.aliases.joined(separator: ", ")
+                    editingSuggestion = suggestion
+                }
+                .focusable(false)
+                .controlSize(.small)
+                .popover(
+                    isPresented: Binding(
+                        get: { editingSuggestion?.id == suggestion.id },
+                        set: { isPresented in
+                            if !isPresented, editingSuggestion?.id == suggestion.id {
+                                editingSuggestion = nil
+                            }
+                        }
+                    ),
+                    arrowEdge: .bottom
+                ) {
+                    suggestionEditorPopover(for: suggestion)
+                }
+
+                Button(L10n.text(en: "Ignore", zh: "忽略")) {
+                    CorrectionPendingQueue.shared.ignoreSuggestion(id: suggestion.id)
+                    model.refreshVocabularyAndAutoLearning()
+                }
+                .focusable(false)
+                .controlSize(.small)
+            }
+
+            if !suggestion.aliases.isEmpty {
+                Text(
+                    L10n.text(
+                        en: "Aliases: \(suggestion.aliases.joined(separator: ", "))",
+                        zh: "常见误识别：\(suggestion.aliases.joined(separator: "、"))"
+                    )
+                )
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+            }
+
+            if !suggestion.evidenceBefore.isEmpty || !suggestion.evidenceAfter.isEmpty {
+                Text("\(suggestion.evidenceBefore) → \(suggestion.evidenceAfter)")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func suggestionEditorPopover(for suggestion: VocabularySuggestion) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.text(en: "Review & Add Term", zh: "编辑并加入词库"))
+                .font(.system(size: 12, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.text(en: "Term", zh: "标准词条"))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                TextField(L10n.text(en: "Term", zh: "标准词条"), text: $editingSuggestionTermDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.text(en: "Common Misrecognitions (comma-separated)", zh: "常见误识别（逗号分隔）"))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                TextField(
+                    L10n.text(en: "e.g. cloud code, 克劳德", zh: "例如：cloud code, 克劳德"),
+                    text: $editingSuggestionAliasesDraft
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12))
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button(L10n.text(en: "Cancel", zh: "取消")) {
+                    editingSuggestion = nil
+                }
+                .focusable(false)
+
+                Button(L10n.text(en: "Add to Vocabulary", zh: "加入词库")) {
+                    let aliases = Self.parseAliasDraft(editingSuggestionAliasesDraft)
+                    if let accepted = CorrectionPendingQueue.shared.acceptSuggestion(
+                        id: suggestion.id,
+                        editedTerm: editingSuggestionTermDraft,
+                        editedAliases: aliases
+                    ) {
+                        let updated = VocabularyStore.upsert(
+                            term: accepted.term,
+                            aliases: accepted.aliases,
+                            source: .autoLearned
+                        )
+                        applyUpdatedVocabularyEntries(updated)
+                        presentSettingsToast(
+                            L10n.text(en: "Added \"\(accepted.term)\" to vocabulary.", zh: "已将「\(accepted.term)」加入词库。"),
+                            kind: .success
+                        )
+                    }
+                    editingSuggestion = nil
+                    model.refreshVocabularyAndAutoLearning()
+                }
+                .keyboardShortcut(.defaultAction)
+                .focusable(false)
+                .disabled(editingSuggestionTermDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(12)
+        .frame(width: 260)
+    }
+
+    private func runManualVocabularyExtraction() {
+        guard !model.isExtractingVocabulary else { return }
+        dismissSettingsToast()
+        model.isExtractingVocabulary = true
+
+        Task {
+            let outcome = await VocabularyExtractionCoordinator.shared.extractNow(trigger: .manual)
+            await MainActor.run {
+                model.isExtractingVocabulary = false
+                model.refreshVocabularyAndAutoLearning()
+
+                if let error = outcome.errorDescription {
+                    presentSettingsToast(error, kind: .error)
+                } else if outcome.skippedReason == "no_pending_edits" {
+                    presentSettingsToast(
+                        L10n.text(en: "No pending edits to extract.", zh: "当前没有待提取的修改记录。"),
+                        kind: .error
+                    )
+                } else if outcome.addedSuggestionCount > 0 {
+                    presentSettingsToast(
+                        L10n.text(
+                            en: "Extracted \(outcome.addedSuggestionCount) term suggestion(s) from \(outcome.processedEditCount) edit(s).",
+                            zh: "已从 \(outcome.processedEditCount) 条修改中提取 \(outcome.addedSuggestionCount) 个候选词条。"
+                        ),
+                        kind: .success
+                    )
+                } else {
+                    presentSettingsToast(
+                        L10n.text(
+                            en: "Reviewed \(outcome.processedEditCount) edit(s); no new reusable terms found.",
+                            zh: "已分析 \(outcome.processedEditCount) 条修改，未发现新的可复用专名。"
+                        ),
+                        kind: .success
+                    )
+                }
+            }
+        }
+    }
+
+    private func recordManualCorrectionEdit() {
+        let evaluation = CorrectionDiffFilter.evaluateManualEdit(
+            originalText: manualCorrectionOriginal,
+            correctedText: manualCorrectionCorrected,
+            appName: L10n.text(en: "Manual", zh: "手动")
+        )
+        switch evaluation {
+        case .captured(let edit):
+            _ = CorrectionPendingQueue.shared.enqueue(edit)
+            manualCorrectionOriginal = ""
+            manualCorrectionCorrected = ""
+            model.refreshVocabularyAndAutoLearning()
+            presentSettingsToast(
+                L10n.text(en: "Correction added to extraction queue.", zh: "已将修改加入待提取队列。"),
+                kind: .success
+            )
+        case .unchanged:
+            presentSettingsToast(
+                L10n.text(en: "Original and corrected text are identical.", zh: "原文和修改后文本完全一致。"),
+                kind: .error
+            )
+        case .pendingDeletion, .ignored:
+            presentSettingsToast(
+                L10n.text(en: "Edit did not contain a clear term correction.", zh: "这条修改未检测到有效的词条纠错。"),
+                kind: .error
+            )
+        }
+    }
+
+    private func acceptSuggestion(_ suggestion: VocabularySuggestion) {
+        guard let accepted = CorrectionPendingQueue.shared.acceptSuggestion(id: suggestion.id) else {
+            return
+        }
+        let updated = VocabularyStore.upsert(
+            term: accepted.term,
+            aliases: accepted.aliases,
+            source: .autoLearned
+        )
+        applyUpdatedVocabularyEntries(updated)
+        model.refreshVocabularyAndAutoLearning()
+        presentSettingsToast(
+            L10n.text(en: "Added \"\(accepted.term)\" to vocabulary.", zh: "已将「\(accepted.term)」加入词库。"),
+            kind: .success
+        )
+    }
+
+    private func acceptAllSuggestions() {
+        let allSuggestions = model.autoVocabularySnapshot.suggestions
+        guard !allSuggestions.isEmpty else { return }
+        var addedCount = 0
+        var latestEntries = model.vocabularyEntries
+        for suggestion in allSuggestions {
+            if let accepted = CorrectionPendingQueue.shared.acceptSuggestion(id: suggestion.id) {
+                latestEntries = VocabularyStore.upsert(
+                    term: accepted.term,
+                    aliases: accepted.aliases,
+                    source: .autoLearned
+                )
+                addedCount += 1
+            }
+        }
+        applyUpdatedVocabularyEntries(latestEntries)
+        model.refreshVocabularyAndAutoLearning()
+        if addedCount > 0 {
+            presentSettingsToast(
+                L10n.text(en: "Added \(addedCount) term(s) to vocabulary.", zh: "已将 \(addedCount) 个词条加入词库。"),
+                kind: .success
+            )
         }
     }
 
@@ -5164,15 +5876,50 @@ private struct FlowLayout: Layout {
 
 private struct VocabularyChip: View {
     let title: String
+    let aliases: [String]
+    let isAutoLearned: Bool
+    let onEdit: () -> Void
     let onRemove: () -> Void
+
+    private var tooltipText: String {
+        if aliases.isEmpty {
+            return L10n.text(
+                en: "\(title) — Click to add misrecognition aliases",
+                zh: "\(title) — 点击添加常见误识别"
+            )
+        }
+        return L10n.text(
+            en: "\(title) (aliases: \(aliases.joined(separator: ", "))) — Click to edit",
+            zh: "\(title)（常见误识别：\(aliases.joined(separator: "、"))）— 点击编辑"
+        )
+    }
 
     var body: some View {
         HStack(spacing: 5) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            Button(action: onEdit) {
+                HStack(spacing: 4) {
+                    if isAutoLearned {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                    }
+
+                    Text(title)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if !aliases.isEmpty {
+                        Text("+\(aliases.count)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help(tooltipText)
 
             Button(action: onRemove) {
                 Image(systemName: "xmark")
@@ -5186,7 +5933,7 @@ private struct VocabularyChip: View {
         }
         .padding(.leading, 8)
         .padding(.trailing, 5)
-        .frame(maxWidth: 156)
+        .frame(maxWidth: 186)
         .frame(height: 24)
         .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay(
