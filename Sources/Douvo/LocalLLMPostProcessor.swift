@@ -547,6 +547,20 @@ struct LocalLLMPrefixLRUCache<Key: Hashable, Value> {
     }
 }
 
+enum LocalLLMCompletionError: LocalizedError, Sendable {
+    case runtimeUnavailable(String)
+    case modelNotDownloaded(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .runtimeUnavailable(let reason):
+            L10n.text(en: "Local MLX runtime is unavailable: \(reason)", zh: "本地 MLX 运行时不可用：\(reason)")
+        case .modelNotDownloaded(let name):
+            L10n.text(en: "Local model is not downloaded: \(name)", zh: "本地模型尚未下载：\(name)")
+        }
+    }
+}
+
 actor LocalLLMPostProcessor {
     static let shared = LocalLLMPostProcessor()
     typealias ProgressHandler = @Sendable (Double) -> Void
@@ -698,7 +712,11 @@ actor LocalLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = Self.applyPunctuationStyle(to: fallbackRawText, style: punctuationStyle)
+            let normalized = Self.applyExplicitAliasNormalizations(
+                to: fallbackRawText,
+                vocabulary: promptConfiguration.vocabulary
+            )
+            let finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
             timings.append(TraceTiming(
                 name: "correction.prepare",
                 milliseconds: Self.milliseconds(since: prepareStart),
@@ -966,6 +984,49 @@ actor LocalLLMPostProcessor {
                 debugInfo: debugInfo
             )
         }
+    }
+
+    func completeRaw(
+        instructions: String,
+        userPrompt: String,
+        model: LocalLLMModel = LocalLLMPostProcessor.configuredModel,
+        maxTokens: Int = 1024
+    ) async throws -> String {
+        if let runtimeUnavailableReason {
+            throw LocalLLMCompletionError.runtimeUnavailable(runtimeUnavailableReason)
+        }
+
+        let isDownloaded: Bool
+        if case .loaded = states[model] {
+            isDownloaded = true
+        } else {
+            isDownloaded = model.isDownloaded
+        }
+        guard isDownloaded else {
+            throw LocalLLMCompletionError.modelNotDownloaded(model.displayName)
+        }
+
+        let container = try await modelContainer(for: model)
+        cancelIdleMLXCacheReclaim()
+        let generationOutput: GenerationOutput
+        do {
+            generationOutput = try await generateResponse(
+                model: model,
+                container: container,
+                instructions: instructions,
+                userPrompt: userPrompt,
+                generationProfile: LocalLLMGenerationProfile(
+                    reasoningMode: .disabled,
+                    maxTokens: maxTokens
+                )
+            )
+        } catch {
+            Self.reclaimMLXCache(reason: "complete_raw_failed")
+            markRuntimeUnavailableIfNeeded(error)
+            throw error
+        }
+        scheduleIdleMLXCacheReclaim()
+        return generationOutput.text
     }
 
     func preload(
@@ -1797,8 +1858,28 @@ actor LocalLLMPostProcessor {
         to text: String
     ) -> String {
         guard !candidates.isEmpty else { return text }
-        return candidates.reduce(text) { output, candidate in
-            output.replacingOccurrences(of: candidate.source, with: candidate.target)
+        let sortedCandidates = candidates.enumerated().sorted { lhs, rhs in
+            if lhs.element.source.count != rhs.element.source.count {
+                return lhs.element.source.count > rhs.element.source.count
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        return sortedCandidates.reduce(text) { output, candidate in
+            if isPureASCIIWithAlphanumeric(candidate.source) {
+                let pattern = "(?<![A-Za-z0-9_])\(NSRegularExpression.escapedPattern(for: candidate.source))(?![A-Za-z0-9_])"
+                if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                    let fullRange = NSRange(output.startIndex..<output.endIndex, in: output)
+                    let escapedTarget = NSRegularExpression.escapedTemplate(for: candidate.target)
+                    return regex.stringByReplacingMatches(
+                        in: output,
+                        options: [],
+                        range: fullRange,
+                        withTemplate: escapedTarget
+                    )
+                }
+            }
+            return output.replacingOccurrences(of: candidate.source, with: candidate.target)
         }
     }
 
@@ -1824,6 +1905,31 @@ actor LocalLLMPostProcessor {
         punctuationStyle: PunctuationStyle
     ) -> String {
         fallbackText(for: rawText, vocabulary: vocabulary, punctuationStyle: punctuationStyle)
+    }
+
+    static func applyExplicitAliasNormalizations(
+        to text: String,
+        vocabulary: String
+    ) -> String {
+        let index = CompiledVocabularyIndex.cached(for: vocabulary)
+        guard index.hasAliasEntries else { return text }
+        let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
+        var candidates: [VocabularyCandidate] = []
+        var seen = Set<VocabularyCandidateKey>()
+
+        for entry in index.safeEntries {
+            guard case .alias(let aliasEntry) = entry else { continue }
+            let phrase = aliasEntry.term
+            let matches = aliasVocabularyMatches(for: aliasEntry, in: text, analysis: analysis)
+            for match in matches where match != phrase && !isInsideExactVocabularyPhrase(match, phrase: phrase, text: text) {
+                let key = VocabularyCandidateKey(source: match, target: phrase)
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                candidates.append(VocabularyCandidate(source: match, target: phrase))
+            }
+        }
+
+        return applyVocabularyCandidates(candidates, to: text)
     }
 
     static func applyCorrectionVocabularyNormalizations(
@@ -2071,6 +2177,13 @@ actor LocalLLMPostProcessor {
     }
 
     final class CompiledVocabularyIndex: @unchecked Sendable {
+        struct AliasEntry {
+            let term: String
+            let alias: String
+            let isLatinBoundary: Bool
+            let regex: NSRegularExpression?
+        }
+
         struct CodeEntry {
             let phrase: String
             let targetKey: String
@@ -2093,12 +2206,14 @@ actor LocalLLMPostProcessor {
         }
 
         enum SafeEntry {
+            case alias(AliasEntry)
             case code(CodeEntry)
             case latin(LatinEntry)
             case chinese(ChineseEntry)
 
             var phrase: String {
                 switch self {
+                case .alias(let entry): entry.term
                 case .code(let entry): entry.phrase
                 case .latin(let entry): entry.phrase
                 case .chinese(let entry): entry.phrase
@@ -2121,6 +2236,7 @@ actor LocalLLMPostProcessor {
         let formattedFullReference: String
         let safeEntries: [SafeEntry]
         let hintEntries: [HintEntry]
+        let hasAliasEntries: Bool
         let hasCodeEntries: Bool
         let hasLatinEntries: Bool
         let hasChineseEntries: Bool
@@ -2181,15 +2297,48 @@ actor LocalLLMPostProcessor {
         }
 
         private init(vocabulary: String) {
-            let phrases = LocalLLMPostProcessor.vocabularyPhrases(from: vocabulary)
+            let entries = VocabularyStore.parseEntries(from: vocabulary)
+            let phrases = entries.map(\.term)
             self.phrases = phrases
-            if !phrases.isEmpty, phrases.count <= 80, vocabulary.count <= 4000 {
-                self.formattedFullReference = phrases.map { "- \($0)" }.joined(separator: "\n")
+            if !entries.isEmpty, entries.count <= 80, vocabulary.count <= 4000 {
+                self.formattedFullReference = entries.map { entry in
+                    if entry.aliases.isEmpty {
+                        "- \(entry.term)"
+                    } else {
+                        "- \(entry.term)（常见误识别：\(entry.aliases.joined(separator: "、"))）"
+                    }
+                }.joined(separator: "\n")
             } else {
                 self.formattedFullReference = ""
             }
 
-            var safeEntries: [SafeEntry] = []
+            var aliasEntries: [AliasEntry] = []
+            for entry in entries {
+                for alias in entry.aliases {
+                    let isLatinBoundary = LocalLLMPostProcessor.isPureASCIIWithAlphanumeric(alias)
+                    let regex: NSRegularExpression?
+                    if isLatinBoundary {
+                        let tokens = alias
+                            .split(whereSeparator: \.isWhitespace)
+                            .map { NSRegularExpression.escapedPattern(for: String($0)) }
+                        let corePattern = tokens.joined(separator: "\\s+")
+                        let pattern = "(?<![A-Za-z0-9_])\(corePattern)(?![A-Za-z0-9_])"
+                        regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+                    } else {
+                        let pattern = NSRegularExpression.escapedPattern(for: alias)
+                        regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+                    }
+                    aliasEntries.append(AliasEntry(
+                        term: entry.term,
+                        alias: alias,
+                        isLatinBoundary: isLatinBoundary,
+                        regex: regex
+                    ))
+                }
+            }
+            aliasEntries.sort { $0.alias.count > $1.alias.count }
+
+            var safeEntries: [SafeEntry] = aliasEntries.map { .alias($0) }
             var hintEntries: [HintEntry] = []
             var hasCode = false
             var hasLatin = false
@@ -2287,6 +2436,7 @@ actor LocalLLMPostProcessor {
 
             self.safeEntries = safeEntries
             self.hintEntries = hintEntries
+            self.hasAliasEntries = !aliasEntries.isEmpty
             self.hasCodeEntries = hasCode
             self.hasLatinEntries = hasLatin
             self.hasChineseEntries = hasChinese
@@ -2477,6 +2627,8 @@ actor LocalLLMPostProcessor {
             let phrase = entry.phrase
             let matches: [String]
             switch entry {
+            case .alias(let aliasEntry):
+                matches = aliasVocabularyMatches(for: aliasEntry, in: text, analysis: analysis)
             case .code(let codeEntry):
                 matches = codeVocabularyMatches(for: codeEntry, in: text, analysis: analysis)
             case .latin(let latinEntry):
@@ -2554,17 +2706,33 @@ actor LocalLLMPostProcessor {
     }
 
     private static func vocabularyPhrases(from vocabulary: String) -> [String] {
-        var seen = Set<String>()
-        return vocabulary
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .filter { phrase in
-                let key = phrase.lowercased()
-                guard !seen.contains(key) else { return false }
-                seen.insert(key)
-                return true
+        VocabularyStore.canonicalTerms(from: vocabulary)
+    }
+
+    private static func isPureASCIIWithAlphanumeric(_ text: String) -> Bool {
+        var hasAlphanumeric = false
+        for scalar in text.unicodeScalars {
+            guard scalar.isASCII else { return false }
+            if CharacterSet.alphanumerics.contains(scalar) {
+                hasAlphanumeric = true
             }
+        }
+        return hasAlphanumeric
+    }
+
+    private static func aliasVocabularyMatches(
+        for entry: CompiledVocabularyIndex.AliasEntry,
+        in text: String,
+        analysis: UtteranceVocabularyAnalysis
+    ) -> [String] {
+        if entry.isLatinBoundary && !analysis.hasASCIIAlphanumerics {
+            return []
+        }
+        guard let regex = entry.regex else { return [] }
+        return regex.matches(in: text, options: [], range: analysis.fullNSRange).compactMap { match in
+            guard let matchRange = Range(match.range, in: text) else { return nil }
+            return String(text[matchRange])
+        }
     }
 
     private static func isLatinVocabularyPhrase(_ phrase: String) -> Bool {

@@ -762,6 +762,31 @@ actor RemoteLLMPostProcessor {
         )
     }
 
+    func completeRaw(
+        instructions: String,
+        userPrompt: String,
+        configuration: RemoteLLMConfiguration? = nil,
+        maxTokens: Int = 1024
+    ) async throws -> String {
+        let resolved = configuration ?? RemoteLLMSettingsStore.currentConfiguration
+        guard resolved.isConfigured else {
+            throw RemoteLLMError.notConfigured
+        }
+
+        return try await sendMultiTurnChatCompletion(
+            messages: [
+                ["role": "system", "content": instructions],
+                ["role": "user", "content": userPrompt]
+            ],
+            configuration: resolved,
+            generationProfile: LocalLLMGenerationProfile(
+                reasoningMode: .disabled,
+                maxTokens: maxTokens
+            ),
+            ttftTimeoutSeconds: min(resolved.timeoutSeconds, 15.0)
+        )
+    }
+
     func prewarmForRecording(
         promptConfiguration: LocalLLMPromptConfiguration? = nil
     ) async {
@@ -832,10 +857,13 @@ actor RemoteLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = LocalLLMPostProcessor.fallbackCorrectionText(
-                for: fallbackRawText,
-                vocabulary: "",
-                punctuationStyle: punctuationStyle
+            let normalized = LocalLLMPostProcessor.applyExplicitAliasNormalizations(
+                to: fallbackRawText,
+                vocabulary: promptConfiguration.vocabulary
+            )
+            let finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+                to: normalized,
+                style: punctuationStyle
             )
             timings.append(TraceTiming(
                 name: "correction.prepare",
@@ -1517,6 +1545,7 @@ actor RemoteLLMPostProcessor {
 }
 
 enum RemoteLLMError: LocalizedError {
+    case notConfigured
     case invalidConfiguration(String)
     case invalidResponse(String)
     case httpStatus(Int, String)
@@ -1525,6 +1554,11 @@ enum RemoteLLMError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .notConfigured:
+            L10n.text(
+                en: "Remote LLM is not configured. Base URL, Model, and API Key are required.",
+                zh: "尚未配置远端模型，请先填写 Base URL、模型名称与 API Key。"
+            )
         case .invalidConfiguration(let message):
             message
         case .invalidResponse(let message):

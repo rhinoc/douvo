@@ -398,11 +398,22 @@ enum BageshuoVocabularyStore {
         manualVocabulary: String,
         importedWords: [String]
     ) -> String {
-        let manualWords = DoubaoAndroidPersonalLexicon.words(from: manualVocabulary)
-        let allWords = DoubaoAndroidPersonalLexicon.words(
-            from: (manualWords + importedWords).joined(separator: "\n")
+        let manualEntries = VocabularyStore.parseEntries(
+            from: manualVocabulary,
+            defaultSource: .manual
         )
-        return allWords.joined(separator: "\n")
+        let importedTerms = VocabularyStore.canonicalTerms(
+            from: importedWords.joined(separator: "\n")
+        )
+        var seen = Set(manualEntries.map(\.normalizedKey))
+        var merged = manualEntries
+        for term in importedTerms {
+            let key = VocabularyEntry.normalizeKey(term)
+            guard !key.isEmpty, !seen.contains(key) else { continue }
+            seen.insert(key)
+            merged.append(VocabularyEntry(term: term, aliases: [], source: .imported))
+        }
+        return VocabularyStore.serializedVocabulary(from: merged)
     }
 }
 

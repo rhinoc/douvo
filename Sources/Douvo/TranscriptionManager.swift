@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 @MainActor
@@ -567,6 +568,7 @@ final class TranscriptionManager {
     }
 
     private func startRecording() {
+        CorrectionObserver.shared.cancelActiveObservation(commitIfPossible: true)
         let startupStartedAt = ProcessInfo.processInfo.systemUptime
         let selection = ASRProviderStore.selected
         // Capture one shared AX snapshot before Douvo shows its recording overlay,
@@ -1390,6 +1392,7 @@ final class TranscriptionManager {
 
     private func finishTranscription(with text: String) {
         let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wasSelectionEditing = selectionEditTarget != nil
         AppLog.info("Finish transcription chars=\(finalText.count)")
         isCompletingTranscription = false
         selectionEditTarget = nil
@@ -1404,7 +1407,16 @@ final class TranscriptionManager {
         appState.lastTranscript = finalText
         transcriptionTrace?.set("corrected_text", finalText)
         transcriptionTrace?.startSpan("paste.enqueue")
-        let pasteOutcome = PasteHelper.copyAndPaste(finalText)
+        let focusedSnapshot = finalText.isEmpty ? nil : FocusedAXSnapshot.capture()
+        let focusResult = focusedSnapshot.map {
+            TextInputFocusCheck.capture(from: $0, includeValueForFailureCheck: false)
+        }
+        let pasteOutcome: PasteOutcome
+        if let focusResult {
+            pasteOutcome = PasteHelper.copyAndPaste(finalText, focusResult: focusResult)
+        } else {
+            pasteOutcome = PasteHelper.copyAndPaste(finalText)
+        }
         transcriptionTrace?.finishSpan("paste.enqueue", metadata: [
             "final_chars": String(finalText.count),
             "paste_outcome": pasteOutcome.traceValue
@@ -1414,6 +1426,33 @@ final class TranscriptionManager {
             "paste_outcome": pasteOutcome.traceValue
         ])
         appState.transcript = ""
+        if pasteOutcome == .enqueuedPaste, !wasSelectionEditing, !finalText.isEmpty {
+            let editableTarget: TextInputFocusCheck.EditableTarget?
+            switch focusResult {
+            case .textInput(let target), .possibleTextInput(let target, _):
+                editableTarget = target
+            default:
+                editableTarget = nil
+            }
+            let frontmostApp = focusedSnapshot?.app ?? NSWorkspace.shared.frontmostApplication
+            CorrectionObserver.shared.startObserving(
+                insertedText: finalText,
+                target: editableTarget,
+                appName: frontmostApp?.localizedName ?? "",
+                appBundleID: frontmostApp?.bundleIdentifier ?? "",
+                isSelectionEditing: wasSelectionEditing
+            ) { [weak self] capturedEdit in
+                guard CorrectionPendingQueue.shared.enqueue(capturedEdit) else { return }
+                Task.detached(priority: .utility) { [weak self] in
+                    await VocabularyExtractionCoordinator.shared.scheduleAutoExtractionIfReady {
+                        await MainActor.run {
+                            guard let self else { return true }
+                            return self.appState.recordingState == .idle && !self.isCompletingTranscription
+                        }
+                    }
+                }
+            }
+        }
         switch pasteOutcome {
         case .copiedOnly(let reason):
             appState.errorMessage = reason == "accessibility_permission_denied"
