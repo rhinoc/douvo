@@ -231,9 +231,9 @@ final class PerfLLMPostProcessingTests: XCTestCase {
         )
         let prompt = LocalLLMPostProcessor.correctionPrompt(for: "text area 坏了", configuration: config)
 
-        let envRange = prompt.range(of: "# 当前环境")
-        let recentRange = prompt.range(of: "# 最近口述上下文")
-        let vocabRange = prompt.range(of: "# 可能的 ASR 误识别映射")
+        let envRange = prompt.range(of: "<context>")
+        let recentRange = prompt.range(of: "<recent_context>")
+        let vocabRange = prompt.range(of: "<glossary>")
         XCTAssertNotNil(envRange)
         XCTAssertNotNil(recentRange)
         XCTAssertNotNil(vocabRange)
@@ -763,16 +763,16 @@ final class PerfLLMPostProcessingTests: XCTestCase {
         // Turn 1: full system instructions + environmentContext + recentDictationContext
         XCTAssertTrue(turns[0].isFirstTurn)
         XCTAssertFalse(turns[0].instructions.isEmpty)
-        XCTAssertTrue(turns[0].userPrompt.contains("# 当前环境"))
-        XCTAssertTrue(turns[0].userPrompt.contains("# 最近口述上下文"))
+        XCTAssertTrue(turns[0].userPrompt.contains("<context>"))
+        XCTAssertTrue(turns[0].userPrompt.contains("<recent_context>"))
 
         // Turn 2 & Turn 3 (tail): skip instructions AND strip environment/recent context,
         // while still keeping per-chunk vocabulary candidates!
         for index in 1..<turns.count {
             XCTAssertFalse(turns[index].isFirstTurn)
             XCTAssertEqual(turns[index].instructions, "")
-            XCTAssertFalse(turns[index].userPrompt.contains("# 当前环境"))
-            XCTAssertFalse(turns[index].userPrompt.contains("# 最近口述上下文"))
+            XCTAssertFalse(turns[index].userPrompt.contains("<context>"))
+            XCTAssertFalse(turns[index].userPrompt.contains("<recent_context>"))
         }
         XCTAssertTrue(turns[1].userPrompt.contains("text area => textarea"))
     }

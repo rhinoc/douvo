@@ -166,10 +166,31 @@ final class RecentContextLeakGuardTests: XCTestCase {
                 environmentContext: env
             )
         )
+        XCTAssertFalse(
+            LocalLLMPostProcessor.isUsableCorrection(
+                "空指针导致的错误需要检查 `Cursor` 对象初始化，确保在 `window_title` 设置前已创建。",
+                original: "刚才那个报错好像是空指针导致的",
+                environmentContext: env
+            )
+        )
+        XCTAssertFalse(
+            LocalLLMPostProcessor.isUsableCorrection(
+                "<context>\nfrontmost_app: Cursor\n</context>",
+                original: "好的",
+                environmentContext: env
+            )
+        )
         XCTAssertTrue(
             LocalLLMPostProcessor.isUsableCorrection(
                 "检查一下 frontmost_app: Cursor 这个字段。",
                 original: "检查一下 frontmost_app: Cursor 这个字段",
+                environmentContext: env
+            )
+        )
+        XCTAssertTrue(
+            LocalLLMPostProcessor.isUsableCorrection(
+                "检查一下 window_title 这个字段。",
+                original: "检查一下 window_title 这个字段",
                 environmentContext: env
             )
         )

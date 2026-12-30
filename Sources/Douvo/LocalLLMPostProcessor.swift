@@ -3362,7 +3362,10 @@ actor LocalLLMPostProcessor {
             "frontmost_app:",
             "window_title:",
             "weekday:",
-            "timezone:"
+            "timezone:",
+            "current_time",
+            "frontmost_app",
+            "window_title"
         ]
         return fieldMarkers.contains { marker in
             lowercasedEnv.contains(marker)
@@ -3627,8 +3630,12 @@ actor LocalLLMPostProcessor {
     private static let blockedResponseFragments = [
         "<think>",
         "</think>",
+        "<context>",
+        "</context>",
         "<recent_context>",
         "</recent_context>",
+        "<glossary>",
+        "</glossary>",
         "<transcript>",
         "</transcript>",
         "thinking process:",

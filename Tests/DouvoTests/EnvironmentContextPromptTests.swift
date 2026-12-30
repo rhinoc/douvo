@@ -31,9 +31,9 @@ final class EnvironmentContextPromptTests: XCTestCase {
             configuration: configuration
         )
 
-        XCTAssertFalse(instructions.contains("# 当前环境"))
+        XCTAssertFalse(instructions.contains("<context>\n"))
         XCTAssertFalse(instructions.contains("current_time: 2026-06-28 12:30"))
-        XCTAssertTrue(userPrompt.contains("# 当前环境"))
+        XCTAssertTrue(userPrompt.contains("<context>\n"))
         XCTAssertTrue(userPrompt.contains("current_time: 2026-06-28 12:30"))
         XCTAssertTrue(userPrompt.contains("frontmost_app: Cursor"))
         XCTAssertFalse(userPrompt.contains("environment_context"))
@@ -63,9 +63,9 @@ final class EnvironmentContextPromptTests: XCTestCase {
             configuration: configuration
         )
 
-        XCTAssertFalse(instructions.contains("# 当前环境"))
+        XCTAssertFalse(instructions.contains("<context>\n"))
         XCTAssertFalse(instructions.contains("environment_context"))
-        XCTAssertFalse(userPrompt.contains("# 当前环境"))
+        XCTAssertFalse(userPrompt.contains("<context>\n"))
         XCTAssertFalse(userPrompt.contains("environment_context"))
     }
 
