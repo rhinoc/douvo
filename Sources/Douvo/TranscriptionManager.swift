@@ -114,6 +114,7 @@ final class TranscriptionManager {
     private var quietCompletionWork: DispatchWorkItem?
     private var hardCompletionWork: DispatchWorkItem?
     private var startTimeoutWork: DispatchWorkItem?
+    private var resetToIdleWork: DispatchWorkItem?
     private var completionTask: Task<Void, Never>?
     private var sessionStartTask: Task<Void, Never>?
     private var selectionEditTask: Task<SelectedTextReadResult, Never>?
@@ -594,6 +595,13 @@ final class TranscriptionManager {
             "login_status": String(describing: appState.loginStatus)
         ])
         transcriptionTrace?.startSpan("recording.user_audio")
+        resetToIdleWork?.cancel()
+        resetToIdleWork = nil
+        completionTask?.cancel()
+        completionTask = nil
+        awaitingFinalResult = false
+        isCompletingTranscription = false
+        cancelFinalTimers()
         asrResultCount = 0
         asrResultSummaryLogged = false
         asrResultProgressSamples.removeAll(keepingCapacity: true)
@@ -1524,21 +1532,30 @@ final class TranscriptionManager {
 
     private func resetToIdle(after delay: TimeInterval) {
         AppLog.info("Reset to idle scheduled delay=\(delay)")
+        resetToIdleWork?.cancel()
+        resetToIdleWork = nil
         guard delay > 0 else {
             resetToIdleNow()
             return
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            self.resetToIdleWork = nil
             self.resetToIdleNow()
         }
+        resetToIdleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func resetToIdleNow() {
         AppLog.info("Reset to idle now")
+        resetToIdleWork?.cancel()
+        resetToIdleWork = nil
         overlayPanel.hide()
         awaitingFinalResult = false
+        completionTask?.cancel()
+        completionTask = nil
         cancelActiveSession()
         selectionEditTarget = nil
         selectionEditTask?.cancel()

@@ -549,7 +549,14 @@ actor IncrementalRevisionCoordinator {
         )
         await turnClient.release()
 
-        guard LocalLLMPostProcessor.isUsableCorrection(joined, original: finalRawText) else {
+        guard LocalLLMPostProcessor.isUsableCorrection(
+            joined,
+            original: finalRawText,
+            recentDictationContext: basePromptConfiguration.recentDictationContext,
+            environmentContext: basePromptConfiguration.environmentContext,
+            selectedText: basePromptConfiguration.selectedText,
+            translationLanguage: basePromptConfiguration.translationLanguage
+        ) else {
             return .fallback(reason: "final_validation_rejected", backgroundTurns: completedBackgroundTurns)
         }
 
@@ -668,7 +675,14 @@ actor IncrementalRevisionCoordinator {
             generationProfile: profile
         )
         let cleaned = LocalLLMPostProcessor.cleanCorrectionResponse(rawResponse)
-        guard LocalLLMPostProcessor.isUsableCorrection(cleaned, original: chunk) else {
+        guard LocalLLMPostProcessor.isUsableCorrection(
+            cleaned,
+            original: chunk,
+            recentDictationContext: basePromptConfiguration.recentDictationContext,
+            environmentContext: basePromptConfiguration.environmentContext,
+            selectedText: basePromptConfiguration.selectedText,
+            translationLanguage: basePromptConfiguration.translationLanguage
+        ) else {
             throw IncrementalRevisionError.turnValidationRejected
         }
         return cleaned

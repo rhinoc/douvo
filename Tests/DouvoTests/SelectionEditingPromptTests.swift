@@ -25,7 +25,7 @@ final class SelectionEditingPromptTests: XCTestCase {
         XCTAssertTrue(userPrompt.contains("This paragraph is too verbose."))
         XCTAssertTrue(userPrompt.contains("语音编辑指令："))
         XCTAssertTrue(userPrompt.contains("make it shorter"))
-        XCTAssertFalse(userPrompt.contains("原始转写："))
+        XCTAssertFalse(userPrompt.contains("<transcript>"))
     }
 
     func testNormalPromptOmitsSelectionEditingBranch() {
@@ -42,7 +42,7 @@ final class SelectionEditingPromptTests: XCTestCase {
 
         XCTAssertFalse(instructions.contains("# 选区编辑"))
         XCTAssertTrue(instructions.contains("# 纠错"))
-        XCTAssertTrue(userPrompt.contains("原始转写："))
+        XCTAssertTrue(userPrompt.contains("<transcript>"))
         XCTAssertFalse(userPrompt.contains("选中文本："))
     }
 

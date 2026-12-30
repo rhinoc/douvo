@@ -263,6 +263,12 @@ enum SelectedTextReader {
         maxCharacters: Int,
         reason: String
     ) -> SelectedTextReadResult {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                copyFallbackSelectionOnMain(maxCharacters: maxCharacters, reason: reason)
+            }
+        }
+
         let pasteboard = NSPasteboard.general
         let snapshot = ClipboardPasteboardSnapshot(from: pasteboard)
         AppLog.info(
@@ -278,8 +284,38 @@ enum SelectedTextReader {
         return finishCopyFallback(
             pasteboard: pasteboard,
             snapshot: snapshot,
+            restoreSnapshot: snapshot,
             maxCharacters: maxCharacters
         )
+    }
+
+    @MainActor
+    private static func copyFallbackSelectionOnMain(
+        maxCharacters: Int,
+        reason: String
+    ) -> SelectedTextReadResult {
+        let pasteboard = NSPasteboard.general
+        let preservedOriginal = PasteHelper.suspendPendingRestore(in: pasteboard)
+        let snapshot = ClipboardPasteboardSnapshot(from: pasteboard)
+        AppLog.info(
+            "Selection edit copy fallback start reason=\(reason) previousChangeCount=\(snapshot.changeCount) previousItems=\(snapshot.itemCount)"
+        )
+
+        postCommandC()
+        let deadline = Date().addingTimeInterval(copyFallbackMaxDelay)
+        while pasteboard.changeCount == snapshot.changeCount, Date() < deadline {
+            RunLoop.current.run(until: min(Date().addingTimeInterval(copyFallbackPollInterval), deadline))
+        }
+
+        let didChangeClipboard = pasteboard.changeCount != snapshot.changeCount
+        let result = finishCopyFallback(
+            pasteboard: pasteboard,
+            snapshot: snapshot,
+            restoreSnapshot: preservedOriginal ?? snapshot,
+            maxCharacters: maxCharacters
+        )
+        PasteHelper.resumePendingRestore(didReplaceClipboard: didChangeClipboard)
+        return result
     }
 
     @MainActor
@@ -288,6 +324,14 @@ enum SelectedTextReader {
         reason: String
     ) async -> SelectedTextReadResult {
         let pasteboard = NSPasteboard.general
+        let preservedOriginal = PasteHelper.suspendPendingRestore(in: pasteboard)
+        var didResumePasteRestore = false
+        defer {
+            if !didResumePasteRestore {
+                PasteHelper.resumePendingRestore(didReplaceClipboard: false)
+            }
+        }
+
         let snapshot = ClipboardPasteboardSnapshot(from: pasteboard)
         AppLog.info(
             "Selection edit copy fallback async start reason=\(reason) previousChangeCount=\(snapshot.changeCount) previousItems=\(snapshot.itemCount)"
@@ -312,27 +356,37 @@ enum SelectedTextReader {
 
         if Task.isCancelled {
             let copiedChangeCount = pasteboard.changeCount
-            if copiedChangeCount != snapshot.changeCount {
+            let didChangeClipboard = copiedChangeCount != snapshot.changeCount
+            if didChangeClipboard {
                 let copiedText = pasteboard.string(forType: .string)
-                _ = snapshot.restore(
+                let targetSnapshot = preservedOriginal ?? snapshot
+                _ = targetSnapshot.restore(
                     to: pasteboard,
                     ifChangeCountIs: copiedChangeCount,
                     andStringIs: copiedText
                 )
             }
+            didResumePasteRestore = true
+            PasteHelper.resumePendingRestore(didReplaceClipboard: didChangeClipboard)
             return .none
         }
 
-        return finishCopyFallback(
+        let didChangeClipboard = pasteboard.changeCount != snapshot.changeCount
+        let result = finishCopyFallback(
             pasteboard: pasteboard,
             snapshot: snapshot,
+            restoreSnapshot: preservedOriginal ?? snapshot,
             maxCharacters: maxCharacters
         )
+        didResumePasteRestore = true
+        PasteHelper.resumePendingRestore(didReplaceClipboard: didChangeClipboard)
+        return result
     }
 
     private static func finishCopyFallback(
         pasteboard: NSPasteboard,
         snapshot: ClipboardPasteboardSnapshot,
+        restoreSnapshot: ClipboardPasteboardSnapshot,
         maxCharacters: Int
     ) -> SelectedTextReadResult {
         let copiedChangeCount = pasteboard.changeCount
@@ -343,7 +397,7 @@ enum SelectedTextReader {
 
         let copiedText = pasteboard.string(forType: .string)
         let result = validate(copiedText, maxCharacters: maxCharacters)
-        let restored = snapshot.restore(
+        let restored = restoreSnapshot.restore(
             to: pasteboard,
             ifChangeCountIs: copiedChangeCount,
             andStringIs: copiedText

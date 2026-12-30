@@ -44,7 +44,7 @@ actor RecentDictationContext {
 
         var result = ""
         for entry in eligible {
-            let separator = result.isEmpty ? "" : "\n---\n"
+            let separator = result.isEmpty ? "" : "\n"
             let candidate = result + separator + entry.text
             if candidate.count > Self.maxChars {
                 // Truncate to fit

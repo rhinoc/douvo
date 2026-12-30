@@ -43,6 +43,7 @@ private struct PromptLabConfig: Decodable {
     let outputStyleStrength: String?
     let customOutputStyleInstruction: String?
     let environmentContext: String?
+    let recentDictationContext: String?
     let userIdentity: String?
     let userIdentityFile: String?
     let selectedText: String?
@@ -76,6 +77,7 @@ private struct PromptLabConfig: Decodable {
         case outputStyleStrength
         case customOutputStyleInstruction
         case environmentContext
+        case recentDictationContext
         case userIdentity
         case userIdentityFile
         case selectedText
@@ -106,6 +108,7 @@ private struct PromptLabConfig: Decodable {
         outputStyleStrength = try container.decodeIfPresent(String.self, forKey: .outputStyleStrength)
         customOutputStyleInstruction = try container.decodeIfPresent(String.self, forKey: .customOutputStyleInstruction)
         environmentContext = try container.decodeIfPresent(String.self, forKey: .environmentContext)
+        recentDictationContext = try container.decodeIfPresent(String.self, forKey: .recentDictationContext)
         userIdentity = try container.decodeIfPresent(String.self, forKey: .userIdentity)
         userIdentityFile = try container.decodeIfPresent(String.self, forKey: .userIdentityFile)
         selectedText = try container.decodeIfPresent(String.self, forKey: .selectedText)
@@ -340,7 +343,8 @@ private struct PromptLabRunner {
             customOutputStyleInstruction: config.customOutputStyleInstruction ?? LocalLLMSettingsStore.customOutputStyleInstruction,
             environmentContext: config.environmentContext ?? "",
             userIdentity: userIdentity,
-            selectedText: config.selectedText ?? ""
+            selectedText: config.selectedText ?? "",
+            recentDictationContext: config.recentDictationContext ?? ""
         )
     }
 
