@@ -473,11 +473,17 @@ final class VocabularyExtractionTests: XCTestCase {
         let snapshot = queue.snapshot()
         XCTAssertEqual(snapshot.pendingCount, 0)
         XCTAssertEqual(snapshot.edits.first?.status, .extracted)
-        XCTAssertEqual(snapshot.suggestions.count, 1)
-        XCTAssertEqual(snapshot.suggestions.first?.term, "Douvo")
-        XCTAssertEqual(snapshot.suggestions.first?.aliases, ["豆沃"])
+        XCTAssertEqual(snapshot.recentLearned.count, 1)
+        XCTAssertEqual(snapshot.recentLearned.first?.term, "Douvo")
+        XCTAssertEqual(snapshot.recentLearned.first?.aliases, ["豆沃"])
         XCTAssertNil(snapshot.lastExtractionError)
         XCTAssertNotNil(snapshot.lastExtractionSummary)
+
+        let storedEntries = VocabularyStore.entries(defaults: defaults)
+        XCTAssertEqual(storedEntries.count, 1)
+        XCTAssertEqual(storedEntries.first?.term, "Douvo")
+        XCTAssertEqual(storedEntries.first?.aliases, ["豆沃"])
+        XCTAssertEqual(storedEntries.first?.source, .autoLearned)
 
         let isExtracting = await coordinator.currentIsExtracting()
         XCTAssertFalse(isExtracting)
@@ -663,9 +669,36 @@ final class VocabularyExtractionTests: XCTestCase {
         XCTAssertEqual(calls, 1)
         let finalSnapshot = queue.snapshot()
         XCTAssertEqual(finalSnapshot.pendingCount, 0)
-        XCTAssertEqual(finalSnapshot.suggestions.count, 1)
-        XCTAssertEqual(finalSnapshot.suggestions.first?.term, "Douvo")
-        XCTAssertEqual(finalSnapshot.suggestions.first?.aliases, ["豆沃"])
+        XCTAssertEqual(finalSnapshot.recentLearned.count, 1)
+        XCTAssertEqual(finalSnapshot.recentLearned.first?.term, "Douvo")
+        XCTAssertEqual(finalSnapshot.recentLearned.first?.aliases, ["豆沃"])
+
+        let storedEntries = VocabularyStore.entries(defaults: defaults)
+        XCTAssertEqual(storedEntries.count, 1)
+        XCTAssertEqual(storedEntries.first?.term, "Douvo")
+        XCTAssertEqual(storedEntries.first?.aliases, ["豆沃"])
+        XCTAssertEqual(storedEntries.first?.source, .autoLearned)
+    }
+
+    func testParserDropsLowConfidenceItemsForAutoLearn() throws {
+        let edit = makeEdit(
+            insertedFragment: "看看豆沃配置",
+            finalFragment: "看看Douvo配置",
+            changedBefore: "豆沃",
+            changedAfter: "Douvo"
+        )
+        let response = """
+        {"items":[{"term":"Douvo","aliases":["豆沃"],"reason":"uncertain","confidence":0.4}]}
+        """
+
+        let items = try VocabularyExtractionParser.parseAndValidate(
+            response: response,
+            edits: [edit],
+            existingEntries: [],
+            ignoredTerms: []
+        )
+
+        XCTAssertTrue(items.isEmpty)
     }
 
     // MARK: - RemoteLLMPostProcessor.completeRaw

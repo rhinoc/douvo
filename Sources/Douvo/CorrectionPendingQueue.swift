@@ -41,6 +41,7 @@ struct VocabularySuggestion: Codable, Hashable, Identifiable, Sendable {
 struct AutoVocabularyQueueSnapshot: Codable, Equatable, Sendable {
     var edits: [CapturedCorrectionEdit]
     var suggestions: [VocabularySuggestion]
+    var recentLearned: [VocabularySuggestion]
     var ignoredTerms: [String]
     var lastExtractionAt: Date?
     var lastExtractionError: String?
@@ -49,6 +50,7 @@ struct AutoVocabularyQueueSnapshot: Codable, Equatable, Sendable {
     init(
         edits: [CapturedCorrectionEdit] = [],
         suggestions: [VocabularySuggestion] = [],
+        recentLearned: [VocabularySuggestion] = [],
         ignoredTerms: [String] = [],
         lastExtractionAt: Date? = nil,
         lastExtractionError: String? = nil,
@@ -56,10 +58,32 @@ struct AutoVocabularyQueueSnapshot: Codable, Equatable, Sendable {
     ) {
         self.edits = edits
         self.suggestions = suggestions
+        self.recentLearned = recentLearned
         self.ignoredTerms = ignoredTerms
         self.lastExtractionAt = lastExtractionAt
         self.lastExtractionError = lastExtractionError
         self.lastExtractionSummary = lastExtractionSummary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case edits
+        case suggestions
+        case recentLearned
+        case ignoredTerms
+        case lastExtractionAt
+        case lastExtractionError
+        case lastExtractionSummary
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        edits = try container.decodeIfPresent([CapturedCorrectionEdit].self, forKey: .edits) ?? []
+        suggestions = try container.decodeIfPresent([VocabularySuggestion].self, forKey: .suggestions) ?? []
+        recentLearned = try container.decodeIfPresent([VocabularySuggestion].self, forKey: .recentLearned) ?? []
+        ignoredTerms = try container.decodeIfPresent([String].self, forKey: .ignoredTerms) ?? []
+        lastExtractionAt = try container.decodeIfPresent(Date.self, forKey: .lastExtractionAt)
+        lastExtractionError = try container.decodeIfPresent(String.self, forKey: .lastExtractionError)
+        lastExtractionSummary = try container.decodeIfPresent(String.self, forKey: .lastExtractionSummary)
     }
 
     var pendingEdits: [CapturedCorrectionEdit] {
@@ -317,6 +341,126 @@ final class CorrectionPendingQueue: @unchecked Sendable {
             notifyIfNeeded()
         }
         return accepted
+    }
+
+    func recordAutoLearnedExtraction(
+        editIDs: [UUID],
+        learnedItems: [VocabularySuggestion],
+        summary: String
+    ) {
+        lock.withLock {
+            let idSet = Set(editIDs)
+            for index in state.edits.indices where idSet.contains(state.edits[index].id) {
+                state.edits[index].status = .extracted
+            }
+
+            state.lastExtractionAt = Date()
+            state.lastExtractionError = nil
+            state.lastExtractionSummary = summary
+
+            for item in learnedItems {
+                let cleanedTerm = item.term.trimmingCharacters(in: .whitespacesAndNewlines)
+                let termKey = VocabularyEntry.normalizeKey(cleanedTerm)
+                guard !cleanedTerm.isEmpty, !termKey.isEmpty else { continue }
+                let normalizedAliases = Self.normalizedAliases(item.aliases, excludingTermKey: termKey)
+
+                if let existingIndex = state.recentLearned.firstIndex(where: {
+                    VocabularyEntry.normalizeKey($0.term) == termKey
+                }) {
+                    var merged = state.recentLearned[existingIndex]
+                    merged.aliases = Self.normalizedAliases(
+                        merged.aliases + normalizedAliases,
+                        excludingTermKey: termKey
+                    )
+                    merged.occurrenceCount += max(1, item.occurrenceCount)
+                    merged.confidence = max(merged.confidence, item.confidence)
+                    merged.createdAt = Date()
+                    state.recentLearned[existingIndex] = merged
+                } else {
+                    state.recentLearned.append(
+                        VocabularySuggestion(
+                            id: item.id,
+                            term: cleanedTerm,
+                            aliases: normalizedAliases,
+                            reason: item.reason,
+                            confidence: item.confidence,
+                            evidenceBefore: item.evidenceBefore,
+                            evidenceAfter: item.evidenceAfter,
+                            occurrenceCount: max(1, item.occurrenceCount),
+                            createdAt: item.createdAt
+                        )
+                    )
+                }
+            }
+
+            if state.recentLearned.count > maxSuggestions {
+                state.recentLearned.removeFirst(state.recentLearned.count - maxSuggestions)
+            }
+            Self.persistToDisk(state, at: fileURL)
+        }
+
+        notifyIfNeeded()
+    }
+
+    func addIgnoredTerm(_ term: String) {
+        let key = VocabularyEntry.normalizeKey(term)
+        guard !key.isEmpty else { return }
+
+        let changed: Bool = lock.withLock {
+            var didChange = false
+            if !state.ignoredTerms.contains(where: { VocabularyEntry.normalizeKey($0) == key }) {
+                state.ignoredTerms.append(key)
+                didChange = true
+            }
+            let prevRecentCount = state.recentLearned.count
+            state.recentLearned.removeAll { VocabularyEntry.normalizeKey($0.term) == key }
+            if state.recentLearned.count != prevRecentCount {
+                didChange = true
+            }
+            let prevSuggestionCount = state.suggestions.count
+            state.suggestions.removeAll { VocabularyEntry.normalizeKey($0.term) == key }
+            if state.suggestions.count != prevSuggestionCount {
+                didChange = true
+            }
+            if didChange {
+                Self.persistToDisk(state, at: fileURL)
+            }
+            return didChange
+        }
+
+        if changed {
+            notifyIfNeeded()
+        }
+    }
+
+    func removeIgnoredTerm(_ term: String) {
+        let key = VocabularyEntry.normalizeKey(term)
+        guard !key.isEmpty else { return }
+
+        let changed: Bool = lock.withLock {
+            let before = state.ignoredTerms.count
+            state.ignoredTerms.removeAll { VocabularyEntry.normalizeKey($0) == key }
+            guard state.ignoredTerms.count != before else { return false }
+            Self.persistToDisk(state, at: fileURL)
+            return true
+        }
+
+        if changed {
+            notifyIfNeeded()
+        }
+    }
+
+    func clearRecentLearned() {
+        let changed: Bool = lock.withLock {
+            guard !state.recentLearned.isEmpty else { return false }
+            state.recentLearned.removeAll()
+            Self.persistToDisk(state, at: fileURL)
+            return true
+        }
+
+        if changed {
+            notifyIfNeeded()
+        }
     }
 
     func ignoreSuggestion(id: UUID) {

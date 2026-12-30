@@ -857,10 +857,13 @@ actor RemoteLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = LocalLLMPostProcessor.fallbackCorrectionText(
-                for: fallbackRawText,
-                vocabulary: "",
-                punctuationStyle: punctuationStyle
+            let normalized = LocalLLMPostProcessor.applyExplicitAliasNormalizations(
+                to: fallbackRawText,
+                vocabulary: promptConfiguration.vocabulary
+            )
+            let finalText = LocalLLMPostProcessor.applyCorrectionPunctuationStyle(
+                to: normalized,
+                style: punctuationStyle
             )
             timings.append(TraceTiming(
                 name: "correction.prepare",

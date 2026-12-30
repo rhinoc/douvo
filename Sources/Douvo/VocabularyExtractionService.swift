@@ -246,6 +246,7 @@ enum VocabularyExtractionParser {
         var occurrenceCount: Int
     }
 
+    private static let minimumAutoLearnConfidence = 0.65
     private static let outerQuoteCharacters = CharacterSet(charactersIn: "\"'`“”‘’")
     private static let disallowedTermPunctuation = CharacterSet(charactersIn: "。！？；，、?!;,")
 
@@ -294,6 +295,7 @@ enum VocabularyExtractionParser {
             }
 
             let confidence = clampedConfidence(item.confidence)
+            guard confidence >= minimumAutoLearnConfidence else { continue }
             let reason = sanitizeSingleLine(item.reason ?? "")
             let evidenceBefore = preferredEvidence(primaryEdit.insertedFragment, fallback: primaryEdit.changedBefore)
             let evidenceAfter = preferredEvidence(primaryEdit.finalFragment, fallback: primaryEdit.changedAfter)
@@ -718,6 +720,7 @@ actor VocabularyExtractionCoordinator {
     private let queue: CorrectionPendingQueue
     private let llmClient: any VocabularyExtractionLLMClient
     private let existingEntriesProvider: @Sendable () -> [VocabularyEntry]
+    private let applyLearnedEntries: @Sendable ([VocabularySuggestion]) -> Void
     private let settingsSuiteName: String?
     private let autoTriggerDelayNanoseconds: UInt64
 
@@ -729,12 +732,29 @@ actor VocabularyExtractionCoordinator {
         queue: CorrectionPendingQueue = .shared,
         llmClient: any VocabularyExtractionLLMClient = DouvoVocabularyExtractionLLMClient(),
         existingEntriesProvider: @escaping @Sendable () -> [VocabularyEntry] = { VocabularyStore.entries() },
+        applyLearnedEntries: (@Sendable ([VocabularySuggestion]) -> Void)? = nil,
         settingsSuiteName: String? = nil,
         autoTriggerDelayNanoseconds: UInt64 = 3_000_000_000
     ) {
         self.queue = queue
         self.llmClient = llmClient
         self.existingEntriesProvider = existingEntriesProvider
+        if let applyLearnedEntries {
+            self.applyLearnedEntries = applyLearnedEntries
+        } else {
+            let suiteName = settingsSuiteName
+            self.applyLearnedEntries = { learned in
+                let defaults = suiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+                for item in learned {
+                    VocabularyStore.upsert(
+                        term: item.term,
+                        aliases: item.aliases,
+                        source: .autoLearned,
+                        defaults: defaults
+                    )
+                }
+            }
+        }
         self.settingsSuiteName = settingsSuiteName
         self.autoTriggerDelayNanoseconds = autoTriggerDelayNanoseconds
     }
@@ -880,38 +900,41 @@ actor VocabularyExtractionCoordinator {
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt
             )
-            let suggestions = try VocabularyExtractionParser.parseAndValidate(
+            let learned = try VocabularyExtractionParser.parseAndValidate(
                 response: response,
                 edits: claimed,
                 existingEntries: existingEntries,
                 ignoredTerms: ignoredTerms
             )
 
+            if !learned.isEmpty {
+                applyLearnedEntries(learned)
+            }
+
             let summary: String
-            if suggestions.isEmpty {
+            if learned.isEmpty {
                 summary = L10n.text(
-                    en: "Analyzed \(claimed.count) edits; no new vocabulary terms found.",
-                    zh: "已分析 \(claimed.count) 条修改记录，未发现新的词库候选。"
+                    en: "Analyzed \(claimed.count) edit(s); no new vocabulary terms found.",
+                    zh: "已分析 \(claimed.count) 条修改记录，未发现新的词库词条。"
                 )
             } else {
                 summary = L10n.text(
-                    en: "Analyzed \(claimed.count) edits and extracted \(suggestions.count) suggestion(s).",
-                    zh: "已分析 \(claimed.count) 条修改记录，提炼出 \(suggestions.count) 条候选词。"
+                    en: "Analyzed \(claimed.count) edit(s) and added \(learned.count) term(s) to vocabulary.",
+                    zh: "已分析 \(claimed.count) 条修改记录，自动加入 \(learned.count) 个词条到词库。"
                 )
             }
 
-            queue.completeExtraction(
+            queue.recordAutoLearnedExtraction(
                 editIDs: editIDs,
-                newSuggestions: suggestions,
-                existingEntries: existingEntries,
+                learnedItems: learned,
                 summary: summary
             )
 
-            AppLog.info("Vocabulary extraction done trigger=\(trigger.rawValue) edits=\(claimed.count) suggestions=\(suggestions.count)")
+            AppLog.info("Vocabulary extraction done trigger=\(trigger.rawValue) edits=\(claimed.count) learned=\(learned.count)")
 
             return VocabularyExtractionOutcome(
                 processedEditCount: claimed.count,
-                addedSuggestionCount: suggestions.count,
+                addedSuggestionCount: learned.count,
                 skippedReason: nil,
                 errorDescription: nil
             )

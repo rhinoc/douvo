@@ -938,9 +938,6 @@ private struct SettingsPanelView: View {
     @State private var manualCorrectionOriginal = ""
     @State private var manualCorrectionCorrected = ""
     @State private var isManualCorrectionExpanded = false
-    @State private var editingSuggestion: VocabularySuggestion?
-    @State private var editingSuggestionTermDraft = ""
-    @State private var editingSuggestionAliasesDraft = ""
     @State private var customOutputStyleEditorHeight: CGFloat = 82
     @State private var userIdentityEditorHeight: CGFloat = 92
     @State private var incrementalSystemPromptEditorHeight: CGFloat = 118
@@ -1689,6 +1686,22 @@ private struct SettingsPanelView: View {
                         height: nil
                     ) {
                         vocabularyChipEditor
+                    }
+
+                    settingsDivider()
+
+                    correctionListRow(
+                        L10n.text(en: "Auto-Learn Vocabulary", zh: "自动学习词库"),
+                        help: L10n.text(
+                            en: "Automatically captures corrections you make after dictation and periodically extracts reusable terms into your vocabulary. Remove any auto-learned term (✨) to prevent it from being learned again.",
+                            zh: "自动记录你在语音输入后的手动修正，累计后自动提炼专名和常见误识别加入词库。删除带 ✨ 标记的自动词条后将不再重复学习。"
+                        ),
+                        contentAlignment: .trailing
+                    ) {
+                        Toggle("", isOn: autoVocabularyEnabledBinding)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
 
                     settingsDivider()
@@ -2907,27 +2920,6 @@ private struct SettingsPanelView: View {
             .font(.system(size: 11))
             .foregroundColor(.secondary)
             .frame(width: Self.correctionContentWidth, alignment: .leading)
-
-            if !model.autoVocabularySnapshot.suggestions.isEmpty {
-                Button {
-                    selectedTab = .diagnose
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(
-                            L10n.text(
-                                en: "\(model.autoVocabularySnapshot.suggestions.count) learned term suggestions ready — Review in Diagnose",
-                                zh: "发现 \(model.autoVocabularySnapshot.suggestions.count) 个待确认词条 — 前往诊断页审核"
-                            )
-                        )
-                        .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundColor(.accentColor)
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-            }
         }
     }
 
@@ -2996,6 +2988,7 @@ private struct SettingsPanelView: View {
 
         var updated = model.vocabularyEntries
         for entry in parsed {
+            CorrectionPendingQueue.shared.removeIgnoredTerm(entry.term)
             updated = VocabularyStore.upsert(
                 term: entry.term,
                 aliases: entry.aliases,
@@ -3008,6 +3001,9 @@ private struct SettingsPanelView: View {
     }
 
     private func removeVocabularyEntry(_ entry: VocabularyEntry) {
+        if entry.source == .autoLearned {
+            CorrectionPendingQueue.shared.addIgnoredTerm(entry.term)
+        }
         let updated = VocabularyStore.remove(term: entry.term)
         applyUpdatedVocabularyEntries(updated)
     }
@@ -3694,11 +3690,11 @@ private struct SettingsPanelView: View {
     private var autoVocabularySection: some View {
         let snapshot = model.autoVocabularySnapshot
         let pendingEdits = snapshot.pendingEdits
-        let suggestions = snapshot.suggestions
+        let recentLearned = snapshot.recentLearned
 
         return VStack(alignment: .leading, spacing: Self.settingsGroupSpacing) {
             HStack(spacing: 8) {
-                settingsTitle(L10n.text(en: "Auto Vocabulary Learning", zh: "自动词库学习"))
+                settingsTitle(L10n.text(en: "Auto Vocabulary Debug", zh: "自动词库调试"))
 
                 Spacer(minLength: 8)
 
@@ -3711,26 +3707,10 @@ private struct SettingsPanelView: View {
 
             settingsSection {
                 settingsListRow(
-                    L10n.text(en: "Capture Edits", zh: "记录输入修改"),
+                    L10n.text(en: "Batch Trigger", zh: "攒批触发"),
                     help: L10n.text(
-                        en: "Automatically observes corrections you make right after dictation in editable text fields. Skips password fields and terminals.",
-                        zh: "在语音插入文本后自动观测你在输入框中的手动修改；自动跳过密码框和终端。"
-                    ),
-                    height: 44
-                ) {
-                    Toggle("", isOn: autoVocabularyEnabledBinding)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                }
-
-                settingsDivider()
-
-                settingsListRow(
-                    L10n.text(en: "Auto Batch Extract", zh: "累计自动提取"),
-                    help: L10n.text(
-                        en: "When captured edits reach the batch threshold and Douvo is idle, automatically run AI extraction to suggest new terms.",
-                        zh: "当累计修改条数达到阈值且系统空闲时，自动调用 AI 批量提取候选词条。"
+                        en: "Automatically runs background AI extraction once pending edits reach this count while Douvo is idle.",
+                        zh: "当待提取修改达到此条数且系统空闲时，后台自动触发 AI 提取并直接写入词库。"
                     ),
                     height: 44
                 ) {
@@ -3757,8 +3737,8 @@ private struct SettingsPanelView: View {
                 settingsListRow(
                     L10n.text(en: "Extraction Queue", zh: "提取队列"),
                     help: L10n.text(
-                        en: "Trigger AI vocabulary extraction immediately from all pending captured edits.",
-                        zh: "立即将当前待提取的修改记录交给 AI 批量提取词库建议。"
+                        en: "Manually run AI vocabulary extraction immediately on all pending edits without waiting for the batch threshold.",
+                        zh: "无需等待攒满阈值，立即把当前待提取的修改交给 AI 提取并写入词库。"
                     ),
                     height: nil
                 ) {
@@ -3766,8 +3746,8 @@ private struct SettingsPanelView: View {
                         HStack(spacing: 8) {
                             Text(
                                 L10n.text(
-                                    en: "Pending: \(pendingEdits.count) · Suggestions: \(suggestions.count)",
-                                    zh: "待提取：\(pendingEdits.count) 条 · 待确认：\(suggestions.count) 条"
+                                    en: "Pending: \(pendingEdits.count)",
+                                    zh: "待提取：\(pendingEdits.count) 条"
                                 )
                             )
                             .font(.system(size: 11, weight: .medium))
@@ -3905,7 +3885,7 @@ private struct SettingsPanelView: View {
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12))
 
-                                Button(L10n.text(en: "Record", zh: "记录修改")) {
+                                Button(L10n.text(en: "Record", zh: "加入队列")) {
                                     recordManualCorrectionEdit()
                                 }
                                 .focusable(false)
@@ -3917,7 +3897,7 @@ private struct SettingsPanelView: View {
                         }
                         .padding(.top, 6)
                     } label: {
-                        Text(L10n.text(en: "Record Correction Manually (for Terminal / Electron)", zh: "手动记录纠错（适用于终端 / 无法读取的输入框）"))
+                        Text(L10n.text(en: "Record Test / Manual Edit", zh: "手动录入修改记录（调试用）"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(.primary)
                     }
@@ -3925,39 +3905,60 @@ private struct SettingsPanelView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
 
-                if !suggestions.isEmpty {
+                if !recentLearned.isEmpty {
                     settingsDivider()
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Text(
                                 L10n.text(
-                                    en: "Pending Suggestions (\(suggestions.count))",
-                                    zh: "待确认词条建议（\(suggestions.count)）"
+                                    en: "Recently Auto-Learned (\(recentLearned.count))",
+                                    zh: "最近自动学到的词条（\(recentLearned.count)）"
                                 )
                             )
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
 
                             Spacer(minLength: 0)
 
-                            if suggestions.count > 1 {
-                                Button(L10n.text(en: "Add All", zh: "全部加入")) {
-                                    acceptAllSuggestions()
-                                }
-                                .focusable(false)
-                                .controlSize(.small)
-                            }
-
-                            Button(L10n.text(en: "Clear", zh: "清空")) {
-                                CorrectionPendingQueue.shared.clearSuggestions()
+                            Button(L10n.text(en: "Clear Log", zh: "清空记录")) {
+                                CorrectionPendingQueue.shared.clearRecentLearned()
                                 model.refreshVocabularyAndAutoLearning()
                             }
                             .focusable(false)
                             .controlSize(.small)
                         }
 
-                        ForEach(suggestions) { suggestion in
-                            suggestionRow(suggestion)
+                        ForEach(Array(recentLearned.suffix(6).reversed())) { item in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.term)
+                                            .font(.system(size: 12, weight: .semibold))
+                                        if !item.aliases.isEmpty {
+                                            Text("<= \(item.aliases.joined(separator: ", "))")
+                                                .font(.system(size: 11))
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        }
+                                    }
+                                    if !item.reason.isEmpty {
+                                        Text(item.reason)
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Button(L10n.text(en: "Undo", zh: "撤销")) {
+                                    undoAutoLearnedItem(item)
+                                }
+                                .focusable(false)
+                                .controlSize(.small)
+                            }
+                            .padding(.vertical, 2)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -3968,14 +3969,14 @@ private struct SettingsPanelView: View {
                     settingsDivider()
 
                     settingsListRow(
-                        L10n.text(en: "Ignored Terms", zh: "已忽略词条"),
+                        L10n.text(en: "Suppressed Terms", zh: "已屏蔽词条"),
                         height: 38
                     ) {
                         HStack(spacing: 8) {
                             Text(
                                 L10n.text(
-                                    en: "\(snapshot.ignoredTerms.count) ignored",
-                                    zh: "已忽略 \(snapshot.ignoredTerms.count) 个"
+                                    en: "\(snapshot.ignoredTerms.count) suppressed",
+                                    zh: "已屏蔽 \(snapshot.ignoredTerms.count) 个"
                                 )
                             )
                             .font(.system(size: 11))
@@ -3992,149 +3993,6 @@ private struct SettingsPanelView: View {
                 }
             }
         }
-    }
-
-    private func suggestionRow(_ suggestion: VocabularySuggestion) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(suggestion.term)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.primary)
-
-                if !suggestion.reason.isEmpty {
-                    Text(suggestion.reason)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                }
-
-                Spacer(minLength: 4)
-
-                Button(L10n.text(en: "Add", zh: "加入词库")) {
-                    acceptSuggestion(suggestion)
-                }
-                .focusable(false)
-                .controlSize(.small)
-
-                Button(L10n.text(en: "Edit", zh: "编辑")) {
-                    editingSuggestionTermDraft = suggestion.term
-                    editingSuggestionAliasesDraft = suggestion.aliases.joined(separator: ", ")
-                    editingSuggestion = suggestion
-                }
-                .focusable(false)
-                .controlSize(.small)
-                .popover(
-                    isPresented: Binding(
-                        get: { editingSuggestion?.id == suggestion.id },
-                        set: { isPresented in
-                            if !isPresented, editingSuggestion?.id == suggestion.id {
-                                editingSuggestion = nil
-                            }
-                        }
-                    ),
-                    arrowEdge: .bottom
-                ) {
-                    suggestionEditorPopover(for: suggestion)
-                }
-
-                Button(L10n.text(en: "Ignore", zh: "忽略")) {
-                    CorrectionPendingQueue.shared.ignoreSuggestion(id: suggestion.id)
-                    model.refreshVocabularyAndAutoLearning()
-                }
-                .focusable(false)
-                .controlSize(.small)
-            }
-
-            if !suggestion.aliases.isEmpty {
-                Text(
-                    L10n.text(
-                        en: "Aliases: \(suggestion.aliases.joined(separator: ", "))",
-                        zh: "常见误识别：\(suggestion.aliases.joined(separator: "、"))"
-                    )
-                )
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-            }
-
-            if !suggestion.evidenceBefore.isEmpty || !suggestion.evidenceAfter.isEmpty {
-                Text("\(suggestion.evidenceBefore) → \(suggestion.evidenceAfter)")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-        }
-        .padding(8)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-    }
-
-    private func suggestionEditorPopover(for suggestion: VocabularySuggestion) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L10n.text(en: "Review & Add Term", zh: "编辑并加入词库"))
-                .font(.system(size: 12, weight: .semibold))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.text(en: "Term", zh: "标准词条"))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                TextField(L10n.text(en: "Term", zh: "标准词条"), text: $editingSuggestionTermDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12))
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.text(en: "Common Misrecognitions (comma-separated)", zh: "常见误识别（逗号分隔）"))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                TextField(
-                    L10n.text(en: "e.g. cloud code, 克劳德", zh: "例如：cloud code, 克劳德"),
-                    text: $editingSuggestionAliasesDraft
-                )
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
-            }
-
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                Button(L10n.text(en: "Cancel", zh: "取消")) {
-                    editingSuggestion = nil
-                }
-                .focusable(false)
-
-                Button(L10n.text(en: "Add to Vocabulary", zh: "加入词库")) {
-                    let aliases = Self.parseAliasDraft(editingSuggestionAliasesDraft)
-                    if let accepted = CorrectionPendingQueue.shared.acceptSuggestion(
-                        id: suggestion.id,
-                        editedTerm: editingSuggestionTermDraft,
-                        editedAliases: aliases
-                    ) {
-                        let updated = VocabularyStore.upsert(
-                            term: accepted.term,
-                            aliases: accepted.aliases,
-                            source: .autoLearned
-                        )
-                        applyUpdatedVocabularyEntries(updated)
-                        presentSettingsToast(
-                            L10n.text(en: "Added \"\(accepted.term)\" to vocabulary.", zh: "已将「\(accepted.term)」加入词库。"),
-                            kind: .success
-                        )
-                    }
-                    editingSuggestion = nil
-                    model.refreshVocabularyAndAutoLearning()
-                }
-                .keyboardShortcut(.defaultAction)
-                .focusable(false)
-                .disabled(editingSuggestionTermDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(12)
-        .frame(width: 260)
     }
 
     private func runManualVocabularyExtraction() {
@@ -4158,8 +4016,8 @@ private struct SettingsPanelView: View {
                 } else if outcome.addedSuggestionCount > 0 {
                     presentSettingsToast(
                         L10n.text(
-                            en: "Extracted \(outcome.addedSuggestionCount) term suggestion(s) from \(outcome.processedEditCount) edit(s).",
-                            zh: "已从 \(outcome.processedEditCount) 条修改中提取 \(outcome.addedSuggestionCount) 个候选词条。"
+                            en: "Added \(outcome.addedSuggestionCount) term(s) to vocabulary from \(outcome.processedEditCount) edit(s).",
+                            zh: "已从 \(outcome.processedEditCount) 条修改中自动加入 \(outcome.addedSuggestionCount) 个词条到词库。"
                         ),
                         kind: .success
                     )
@@ -4205,46 +4063,15 @@ private struct SettingsPanelView: View {
         }
     }
 
-    private func acceptSuggestion(_ suggestion: VocabularySuggestion) {
-        guard let accepted = CorrectionPendingQueue.shared.acceptSuggestion(id: suggestion.id) else {
-            return
-        }
-        let updated = VocabularyStore.upsert(
-            term: accepted.term,
-            aliases: accepted.aliases,
-            source: .autoLearned
-        )
+    private func undoAutoLearnedItem(_ item: VocabularySuggestion) {
+        CorrectionPendingQueue.shared.addIgnoredTerm(item.term)
+        let updated = VocabularyStore.remove(term: item.term)
         applyUpdatedVocabularyEntries(updated)
         model.refreshVocabularyAndAutoLearning()
         presentSettingsToast(
-            L10n.text(en: "Added \"\(accepted.term)\" to vocabulary.", zh: "已将「\(accepted.term)」加入词库。"),
+            L10n.text(en: "Removed \"\(item.term)\" and suppressed future learning.", zh: "已撤销「\(item.term)」并屏蔽后续重复学习。"),
             kind: .success
         )
-    }
-
-    private func acceptAllSuggestions() {
-        let allSuggestions = model.autoVocabularySnapshot.suggestions
-        guard !allSuggestions.isEmpty else { return }
-        var addedCount = 0
-        var latestEntries = model.vocabularyEntries
-        for suggestion in allSuggestions {
-            if let accepted = CorrectionPendingQueue.shared.acceptSuggestion(id: suggestion.id) {
-                latestEntries = VocabularyStore.upsert(
-                    term: accepted.term,
-                    aliases: accepted.aliases,
-                    source: .autoLearned
-                )
-                addedCount += 1
-            }
-        }
-        applyUpdatedVocabularyEntries(latestEntries)
-        model.refreshVocabularyAndAutoLearning()
-        if addedCount > 0 {
-            presentSettingsToast(
-                L10n.text(en: "Added \(addedCount) term(s) to vocabulary.", zh: "已将 \(addedCount) 个词条加入词库。"),
-                kind: .success
-            )
-        }
     }
 
     private func canRunASRDemo(_ provider: ASRProvider) -> Bool {

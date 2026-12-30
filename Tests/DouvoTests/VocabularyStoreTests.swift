@@ -347,4 +347,23 @@ final class VocabularyStoreTests: XCTestCase {
         XCTAssertFalse(instructions.contains("- SwiftUI（"))
         XCTAssertTrue(instructions.contains("- 豆包（常见误识别：豆抱）"))
     }
+
+    func testExplicitAliasNormalizationAppliesAliasesOnlyWithoutFuzzyGuesses() {
+        let vocabulary = """
+        Claude Code <= cloud code
+        豆包 <= 豆抱
+        设置页
+        textarea
+        """
+        let input = "用 cloud code 和豆抱打开树枝叶的 text area"
+
+        let result = LocalLLMPostProcessor.applyExplicitAliasNormalizations(
+            to: input,
+            vocabulary: vocabulary
+        )
+
+        // Confirmed explicit aliases apply deterministically even when AI post-processing is disabled.
+        // Fuzzy pinyin ("树枝叶" -> "设置页") and split-Latin ("text area" -> "textarea") remain untouched.
+        XCTAssertEqual(result, "用 Claude Code 和豆包打开树枝叶的 text area")
+    }
 }

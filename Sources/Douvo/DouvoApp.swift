@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsPanel: ShortcutCapturePanel!
     private var localLLMDownloadManager: LocalLLMDownloadManager!
     private var loginStatusCancellable: AnyCancellable?
+    private var vocabularyChangeObserver: NSObjectProtocol?
     private var bageshuoVocabularySyncTask: Task<Void, Never>?
     private var bageshuoVocabularySyncPending = false
     private var cachedProviderLoginStatuses: [ASRProvider: LoginStatus] = [.android: .loggedIn]
@@ -93,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupWebView()
         setupHotkey()
         observeLoginStatus()
+        observeVocabularyChanges()
         setupTranscription()
         sessionRenewalManager.start()
         requestMicrophonePermission()
@@ -106,6 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let vocabularyChangeObserver {
+            NotificationCenter.default.removeObserver(vocabularyChangeObserver)
+            self.vocabularyChangeObserver = nil
+        }
         CorrectionObserver.shared.cancelActiveObservation(commitIfPossible: true)
         sessionRenewalManager?.stop()
     }
@@ -367,6 +373,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return appState.$loginStatus.dropFirst().sink(receiveValue: onChange)
         }
         return appState.$loginStatus.sink(receiveValue: onChange)
+    }
+
+    private func observeVocabularyChanges() {
+        vocabularyChangeObserver = NotificationCenter.default.addObserver(
+            forName: .douvoVocabularyDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.synchronizeBageshuoVocabularyIfSelected(reason: "vocabulary-changed")
+            }
+        }
     }
 
     private func setupTranscription() {

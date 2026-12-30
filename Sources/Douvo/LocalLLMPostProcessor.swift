@@ -710,7 +710,11 @@ actor LocalLLMPostProcessor {
         }
 
         guard shouldRun else {
-            let finalText = Self.applyPunctuationStyle(to: fallbackRawText, style: punctuationStyle)
+            let normalized = Self.applyExplicitAliasNormalizations(
+                to: fallbackRawText,
+                vocabulary: promptConfiguration.vocabulary
+            )
+            let finalText = Self.applyPunctuationStyle(to: normalized, style: punctuationStyle)
             timings.append(TraceTiming(
                 name: "correction.prepare",
                 milliseconds: Self.milliseconds(since: prepareStart),
@@ -1897,6 +1901,31 @@ actor LocalLLMPostProcessor {
         fallbackText(for: rawText, vocabulary: vocabulary, punctuationStyle: punctuationStyle)
     }
 
+    static func applyExplicitAliasNormalizations(
+        to text: String,
+        vocabulary: String
+    ) -> String {
+        let index = CompiledVocabularyIndex.cached(for: vocabulary)
+        guard index.hasAliasEntries else { return text }
+        let analysis = UtteranceVocabularyAnalysis(text: text, index: index)
+        var candidates: [VocabularyCandidate] = []
+        var seen = Set<VocabularyCandidateKey>()
+
+        for entry in index.safeEntries {
+            guard case .alias(let aliasEntry) = entry else { continue }
+            let phrase = aliasEntry.term
+            let matches = aliasVocabularyMatches(for: aliasEntry, in: text, analysis: analysis)
+            for match in matches where match != phrase && !isInsideExactVocabularyPhrase(match, phrase: phrase, text: text) {
+                let key = VocabularyCandidateKey(source: match, target: phrase)
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                candidates.append(VocabularyCandidate(source: match, target: phrase))
+            }
+        }
+
+        return applyVocabularyCandidates(candidates, to: text)
+    }
+
     static func applyCorrectionVocabularyNormalizations(
         to text: String,
         vocabulary: String
@@ -2201,6 +2230,7 @@ actor LocalLLMPostProcessor {
         let formattedFullReference: String
         let safeEntries: [SafeEntry]
         let hintEntries: [HintEntry]
+        let hasAliasEntries: Bool
         let hasCodeEntries: Bool
         let hasLatinEntries: Bool
         let hasChineseEntries: Bool
@@ -2400,6 +2430,7 @@ actor LocalLLMPostProcessor {
 
             self.safeEntries = safeEntries
             self.hintEntries = hintEntries
+            self.hasAliasEntries = !aliasEntries.isEmpty
             self.hasCodeEntries = hasCode
             self.hasLatinEntries = hasLatin
             self.hasChineseEntries = hasChinese
